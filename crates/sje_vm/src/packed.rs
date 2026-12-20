@@ -1561,7 +1561,9 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             ..
         } => reg == obj || reg == key || reg == val,
 
-        Instr::DynamicImport { spec, opts, .. } => reg == spec || (opts != u16::MAX && reg == opts),
+        Instr::DynamicImport { spec, opts, .. } | Instr::DynamicImportSource { spec, opts, .. } => {
+            reg == spec || (opts != u16::MAX && reg == opts)
+        }
         Instr::ResolveWith { objs, count, .. } => reg_in_range(reg, objs, count),
         Instr::NewArray { start, count, .. } => reg_in_range(reg, start, count),
         Instr::CallKnown {
@@ -1693,6 +1695,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::NewRegExp { dst, .. }
         | Instr::ImportModule { dst, .. }
         | Instr::DynamicImport { dst, .. }
+        | Instr::DynamicImportSource { dst, .. }
         | Instr::LoadImportMeta { dst } => reg == dst,
         Instr::GetWithBinding { dst, .. } | Instr::ResolveWith { dst, .. } => reg == dst,
         Instr::IterStep {
@@ -2046,7 +2049,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             ..
         } => Some(reg_bit(obj, num_regs)? | reg_bit(key, num_regs)? | reg_bit(val, num_regs)?),
 
-        Instr::DynamicImport { spec, opts, .. } => {
+        Instr::DynamicImport { spec, opts, .. } | Instr::DynamicImportSource { spec, opts, .. } => {
             let mut m = reg_bit(spec, num_regs)?;
             if opts != u16::MAX {
                 m |= reg_bit(opts, num_regs)?;
@@ -2189,6 +2192,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::NewRegExp { dst, .. }
         | Instr::ImportModule { dst, .. }
         | Instr::DynamicImport { dst, .. }
+        | Instr::DynamicImportSource { dst, .. }
         | Instr::LoadImportMeta { dst } => reg_bit(dst, num_regs),
 
         Instr::Inc { reg } | Instr::Dec { reg } => reg_bit(reg, num_regs),

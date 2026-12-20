@@ -1215,6 +1215,8 @@ impl Heap {
         // or overridden Iterator.prototype.next.
         if let Some(aid) = iterable.as_arr_id()
             && self.array_iterates_by_default(aid)
+            // A hole reads through the prototype chain below.
+            && !self.get_array(aid).elements.iter().any(|v| v.is_empty())
         {
             return Ok(self.get_array(aid).elements.clone());
         }
@@ -1794,6 +1796,11 @@ fn string_iterator(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "String.prototype[Symbol.iterator] called on null or undefined",
+        ));
+    }
     let sid = heap.to_string_checked(invoker, this_val)?;
     let it = heap.alloc_string_iterator(sid);
     Ok(JsValue::from_obj_id(it))

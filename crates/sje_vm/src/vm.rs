@@ -13,14 +13,14 @@ use sje_compiler::{
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
     GeneratorStatus, GlobalDeclarationNames, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker,
-    JsObject, JsResult, MethodKind, NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey,
-    PropKind, ShapeIc, UpvalueId, from_usize_len,
+    JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction,
+    PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId, from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
 use smallvec::SmallVec;
 
-use crate::module_record::{ModuleLinkRecord, ModuleRecords, SourceRecord};
+use crate::module_record::{ExportTarget, ModuleLinkRecord, ModuleRecords, SourceRecord};
 use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND,
     OP_BIT_NOT, OP_BIT_OR, OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD,
@@ -1103,6 +1103,7 @@ impl Vm {
             self.rollback_modules(&newly_cached);
             return Err(err);
         }
+        self.init_module_namespaces(heap, &newly_cached);
         self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
         if heap.has_pending_microtask_work() {
             heap.drain_microtasks(self)?;
@@ -1152,6 +1153,31 @@ impl Vm {
         linked
             .iter()
             .try_for_each(|m| self.module_records.check_links(&m.key))
+    }
+
+    /// Sets the exports of the namespace object of each newly linked module from the
+    /// resolved exports of the module graph.
+    fn init_module_namespaces(&self, heap: &mut Heap, newly_cached: &[(String, ObjId)]) {
+        for (key, ns) in newly_cached {
+            let exports = self
+                .module_records
+                .namespace_exports(key)
+                .into_iter()
+                .filter_map(|(name, target)| {
+                    let binding = match target {
+                        ExportTarget::Local { module, name } => ModuleBinding::Local {
+                            module: *self.module_cache.get(module)?,
+                            name: heap.intern(name),
+                        },
+                        ExportTarget::Namespace(module) => {
+                            ModuleBinding::Namespace(*self.module_cache.get(module)?)
+                        }
+                    };
+                    Some((heap.intern(name), binding))
+                })
+                .collect();
+            heap.set_module_exports(*ns, exports);
+        }
     }
 
     fn link_module_deps(
@@ -1206,7 +1232,7 @@ impl Vm {
             ModuleSource::Json(text) | ModuleSource::Source(text) => {
                 let parsed = sje_runtime::json::json_parse(heap, &text)?;
                 let def_key = heap.intern("default");
-                heap.set_object_prop(ns, def_key, parsed);
+                heap.set_module_binding(ns, def_key, parsed);
                 self.module_records
                     .insert(key, ModuleLinkRecord::Synthetic(vec!["default".to_owned()]));
                 self.module_states
@@ -1218,7 +1244,7 @@ impl Vm {
                 let mut names = Vec::new();
                 for (name, value) in init(heap)? {
                     let name_id = heap.intern(&name);
-                    heap.set_object_prop(ns, name_id, value);
+                    heap.set_module_binding(ns, name_id, value);
                     names.push(name);
                 }
                 self.module_records
@@ -1345,10 +1371,34 @@ impl Vm {
             self.rollback_modules(&newly_cached);
             return Err(err);
         }
+        self.init_module_namespaces(heap, &newly_cached);
         if !linked.is_empty() {
             self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
         }
         Ok(ns)
+    }
+
+    /// Loads the module that `spec` names for a source phase import, and returns the error of
+    /// the import. JavaScript and JSON modules have no source object (ECMA-262 GetModuleSource of
+    /// a Source Text Module Record), so the import fails with a `SyntaxError` when the module
+    /// loads. The module is not linked or evaluated.
+    fn load_module_source(&mut self, spec: &str) -> JsError {
+        let key = match self.resolve_module_key(spec, self.current_module_key()) {
+            Ok(key) => key,
+            Err(err) => return err,
+        };
+        if !self.module_cache.contains_key(&key) {
+            let source = match self.virtual_modules.get(&key) {
+                Some(source) => Ok(source),
+                None => self.module_loader.load(&key),
+            };
+            if let Err(err) = source {
+                return err;
+            }
+        }
+        JsError::syntax_error(format!(
+            "The module '{spec}' has no source representation for a source phase import"
+        ))
     }
 
     fn call_module_proto(
@@ -5014,15 +5064,15 @@ impl Vm {
             Instr::ObjectKeys { dst, obj } => {
                 let target = self.regs[base + obj as usize];
                 let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
+                    if heap.is_module_namespace(oid) {
+                        heap.check_module_exports_initialized(oid)?;
+                    }
                     heap.object_own_keys_mut(oid)
                         .into_iter()
                         .map(JsValue::from_str_id)
                         .collect()
                 } else if let Some(aid) = target.as_arr_id() {
-                    let len = heap.get_array(aid).elements.len();
-                    (0..len)
-                        .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-                        .collect()
+                    heap.array_enumerable_index_keys(aid)
                 } else {
                     heap.extra_props_enumerable_keys(target)
                         .unwrap_or_default()
@@ -5572,6 +5622,21 @@ impl Vm {
                 }
                 Ok(None)
             }
+            Instr::DynamicImportSource { dst, spec, .. } => {
+                let spec_val = self.regs[base + spec as usize];
+                let spec_res = heap
+                    .to_string_checked(self, spec_val)
+                    .map(|spec_sid| heap.get_str(spec_sid).to_owned());
+                let pid = heap.alloc_promise();
+                self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
+                let err = match spec_res {
+                    Ok(spec_str) => self.load_module_source(&spec_str),
+                    Err(e) => e,
+                };
+                let ev = error_to_js_value(heap, err);
+                heap.reject_promise(pid, ev);
+                Ok(None)
+            }
             Instr::LoadImportMeta { dst } => {
                 let key = self
                     .current_module_key()
@@ -5595,30 +5660,13 @@ impl Vm {
                 let key = self.prepared.str_ids[name as usize];
                 let v = self.regs[base + val as usize];
                 if let Some(ns) = self.frame_module_exports(frame_idx) {
-                    heap.set_object_prop(ns, key, v);
+                    heap.set_module_binding(ns, key, v);
                 }
                 Ok(None)
             }
-            Instr::ReexportBinding { name, ns, src_name } => {
-                let key = self.prepared.str_ids[name as usize];
-                let src_key = self.prepared.str_ids[src_name as usize];
-                let src_val = self.regs[base + ns as usize];
-                if let Some(src_oid) = src_val.as_obj_id()
-                    && let Some(dst_oid) = self.frame_module_exports(frame_idx)
-                {
-                    heap.add_module_reexport(dst_oid, key, src_oid, src_key);
-                }
-                Ok(None)
-            }
-            Instr::ExportStar { ns } => {
-                let src_val = self.regs[base + ns as usize];
-                if let Some(src_oid) = src_val.as_obj_id()
-                    && let Some(dst_oid) = self.frame_module_exports(frame_idx)
-                {
-                    heap.add_module_export_star(dst_oid, src_oid);
-                }
-                Ok(None)
-            }
+            // Module linking resolves re-exported names, so the compiler no longer emits these
+            // instructions. They have no effect in previously serialized code.
+            Instr::ReexportBinding { .. } | Instr::ExportStar { .. } => Ok(None),
             _ => unreachable!("unexpected instruction routed to exec_cold_instr: {instr:?}"),
         }
     }

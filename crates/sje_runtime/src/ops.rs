@@ -248,7 +248,8 @@ impl Heap {
             }
             if elems.len() == 1 {
                 let first = elems[0];
-                if first.is_nullish() {
+                // A hole joins to the empty string, like `null` and `undefined`.
+                if first.is_nullish() || first.is_empty() {
                     return 0.0;
                 }
                 return self.to_number(first);
@@ -1385,11 +1386,7 @@ impl Heap {
             }
             if let PropKey::Str(key) = pkey
                 && obj.has_exotic()
-                && matches!(
-                    obj.exotic(),
-                    Some(crate::exotic::ExoticObject::ModuleNamespace(_))
-                )
-                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
+                && let Some(val) = self.module_export_get(oid, key)?
             {
                 return Ok(val);
             }
@@ -2079,6 +2076,10 @@ impl Heap {
         }
         if self.is_proxy_obj(obj_id) {
             return self.proxy_set(invoker, obj_id, pkey, value, receiver);
+        }
+        if self.is_module_namespace(obj_id) {
+            // `[[Set]]` of a module namespace object always fails.
+            return Ok(false);
         }
         if let PropKey::Str(key) = pkey
             && matches!(
@@ -2885,7 +2886,7 @@ impl Heap {
             }
             let arr = self.get_array_mut(aid);
             if (idx as usize) < arr.elements.len() {
-                arr.elements[idx as usize] = JsValue::UNDEFINED;
+                arr.elements[idx as usize] = JsValue::EMPTY;
             }
             return true;
         }
@@ -2905,7 +2906,7 @@ impl Heap {
             {
                 let arr = self.get_array_mut(aid);
                 if idx < arr.elements.len() {
-                    arr.elements[idx] = JsValue::UNDEFINED;
+                    arr.elements[idx] = JsValue::EMPTY;
                 }
             }
             return true;

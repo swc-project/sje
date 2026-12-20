@@ -881,7 +881,11 @@ pub(crate) fn index_of(
             let end = len.min(elems.len() as u64);
             while k < end {
                 let v = elems[k as usize];
-                if !v.is_empty() && heap.strict_eq(v, target) {
+                if v.is_empty() {
+                    // A hole may be inherited; check the rest with `HasProperty`.
+                    break;
+                }
+                if heap.strict_eq(v, target) {
                     return Ok(index_value(k));
                 }
                 k += 1;

@@ -1118,12 +1118,9 @@ fn install_extended_array(heap: &mut Heap) {
 fn install_extended_string(heap: &mut Heap) {
     let proto = heap.protos.string_proto;
     let extra: &[(&str, u16, NativeFn)] = &[
-        ("isWellFormed", 0, |_, _, _, _| Ok(JsValue::TRUE)),
-        ("toWellFormed", 0, |h, inv, t, _| {
-            let sid = h.to_string_checked(inv, t)?;
-            Ok(JsValue::from_str_id(sid))
-        }),
-        ("normalize", 1, |h, inv, t, a| {
+        ("isWellFormed", 0, crate::string_proto::is_well_formed),
+        ("toWellFormed", 0, crate::string_proto::to_well_formed),
+        ("normalize", 0, |h, inv, t, a| {
             if t.is_nullish() {
                 return Err(JsError::type_error(
                     "String.prototype.normalize called on null or undefined",
@@ -1158,20 +1155,7 @@ fn install_extended_string(heap: &mut Heap) {
             };
             Ok(JsValue::from_str_id(h.alloc_string(normalized)))
         }),
-        ("localeCompare", 1, |h, inv, t, a| {
-            let s1 = h.to_string_checked(inv, t)?;
-            let root_len = h.temp_roots.len();
-            h.temp_roots.push(JsValue::from_str_id(s1));
-            let s2_res = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED));
-            h.temp_roots.truncate(root_len);
-            let s2 = s2_res?;
-            let ord = match h.get_str(s1).cmp(h.get_str(s2)) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            };
-            Ok(JsValue::from_i32(ord))
-        }),
+        ("localeCompare", 1, crate::string_proto::locale_compare),
         ("valueOf", 0, |h, _, t, _| {
             Ok(JsValue::from_str_id(
                 h.this_string_value(t, "String.prototype.valueOf")?,
@@ -1202,17 +1186,18 @@ fn string_raw(
     let res = (|| -> JsResult<JsValue> {
         let k_len = h.well_known.length;
         let len_v = h.get_property_invoker(inv, raw, k_len)?;
-        let lit_count = h.to_uint32_val(len_v) as usize;
+        let lit_count = crate::regexp_protocol::to_length(h, inv, len_v)?;
         if lit_count == 0 {
             return Ok(JsValue::from_str_id(h.well_known.empty));
         }
         let mut out = String::new();
         for i in 0..lit_count {
-            let seg = h.get_element_invoker(inv, raw, JsValue::from_i32(i as i32))?;
+            let seg = h.get_element_invoker(inv, raw, JsValue::from_number(i as f64))?;
             let sid = h.to_string_checked(inv, seg)?;
             out.push_str(h.get_str(sid));
-            if i + 1 < lit_count && i + 1 < a.len() {
-                let sub_sid = h.to_string_checked(inv, a[i + 1])?;
+            let next = (i + 1) as usize;
+            if i + 1 < lit_count && next < a.len() {
+                let sub_sid = h.to_string_checked(inv, a[next])?;
                 out.push_str(h.get_str(sub_sid));
             }
         }

@@ -720,6 +720,13 @@ pub enum Instr {
         spec: u16,
         opts: u16,
     } = 105,
+    /// `import.source(spec, opts)`: `dst` is a promise for the source of the module that
+    /// `spec` names. `opts` is `u16::MAX` when there is no options argument.
+    DynamicImportSource {
+        dst: u16,
+        spec: u16,
+        opts: u16,
+    } = 210,
     LoadImportMeta {
         dst: u16,
     } = 106,

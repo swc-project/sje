@@ -372,6 +372,10 @@ impl Heap {
             if self.is_proxy_obj(oid) {
                 return self.proxy_set(invoker, oid, key, val, receiver);
             }
+            if self.is_module_namespace(oid) {
+                // `[[Set]]` of a module namespace object always fails.
+                return Ok(false);
+            }
             if let PropKey::Str(s) = key
                 && matches!(
                     self.get_object(oid).exotic(),
@@ -462,7 +466,8 @@ impl Heap {
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     let mutable = !arr.frozen;
-                    return (idx < arr.elements.len()).then_some(PropAttrs {
+                    let present = arr.elements.get(idx).is_some_and(|v| !v.is_empty());
+                    return present.then_some(PropAttrs {
                         kind: PropKind::Data { writable: mutable },
                         enumerable: true,
                         configurable: mutable,
@@ -533,6 +538,46 @@ impl Heap {
             return self.get_own_prop_attrs(extra, key);
         }
         None
+    }
+
+    /// Returns the attributes of the own property `key` of any object `target`, as
+    /// its `[[GetOwnProperty]]` internal method reports them. A `Proxy` runs its
+    /// `getOwnPropertyDescriptor` trap. Returns `None` for a primitive `target`.
+    ///
+    /// The accessor functions in the result are not rooted.
+    pub(crate) fn get_own_prop_attrs_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        key: PropKey,
+    ) -> JsResult<Option<PropAttrs>> {
+        let Some(oid) = target.as_obj_id() else {
+            return Ok(self.get_own_prop_attrs_val(target, key));
+        };
+        if !self.is_proxy_obj(oid) {
+            self.check_module_export_initialized(oid, key)?;
+            return Ok(self.get_own_prop_attrs(oid, key));
+        }
+        let desc = self.proxy_get_own_property_descriptor(invoker, oid, key)?;
+        if desc.is_undefined() {
+            return Ok(None);
+        }
+        let desc = self.to_property_descriptor(invoker, desc)?;
+        let kind = if desc.get.is_some() || desc.set.is_some() {
+            PropKind::Accessor {
+                get: desc.get.unwrap_or(JsValue::UNDEFINED),
+                set: desc.set.unwrap_or(JsValue::UNDEFINED),
+            }
+        } else {
+            PropKind::Data {
+                writable: desc.writable.unwrap_or(false),
+            }
+        };
+        Ok(Some(PropAttrs {
+            kind,
+            enumerable: desc.enumerable.unwrap_or(false),
+            configurable: desc.configurable.unwrap_or(false),
+        }))
     }
 
     /// Returns whether `key` names the built-in `prototype` own property of the
@@ -933,6 +978,15 @@ impl Heap {
                 })();
                 self.truncate_temp_roots(root_mark);
                 return res;
+            }
+            if let PropKey::Str(s) = key
+                && self.is_module_namespace(recv_oid)
+            {
+                // `[[DefineOwnProperty]]` of the namespace accepts only the current value
+                // of an export.
+                return Ok(self
+                    .module_export_get(recv_oid, s)?
+                    .is_some_and(|current| self.same_value(current, val)));
             }
             if let PropKey::Str(s) = key
                 && matches!(
@@ -2125,7 +2179,7 @@ impl Heap {
                 if s == self.well_known.length {
                     let arr = self.get_array(aid);
                     let len = arr.elements.len();
-                    let writable = arr.length_writable;
+                    let writable = arr.length_writable && !arr.frozen;
                     return Ok(JsValue::from_obj_id(self.alloc_data_descriptor_obj(
                         JsValue::from_number(len as f64),
                         writable,
@@ -2146,7 +2200,7 @@ impl Heap {
                     let arr = self.get_array(aid);
                     let elem = arr.elements.get(idx).copied().filter(|v| !v.is_empty());
                     let mutable = !arr.frozen;
-                    return Ok(match elem {
+                    return Ok(match elem.filter(|v| !v.is_empty()) {
                         Some(val) => JsValue::from_obj_id(
                             self.alloc_data_descriptor_obj(val, mutable, true, mutable),
                         ),
@@ -2259,6 +2313,16 @@ impl Heap {
             return self.proxy_get_own_property_descriptor(invoker, oid, key);
         }
         if let PropKey::Str(k) = key
+            && self.is_module_namespace(oid)
+        {
+            return Ok(match self.module_export_get(oid, k)? {
+                Some(value) => {
+                    JsValue::from_obj_id(self.alloc_data_descriptor_obj(value, true, true, false))
+                }
+                None => JsValue::UNDEFINED,
+            });
+        }
+        if let PropKey::Str(k) = key
             && matches!(
                 self.get_object(oid).exotic(),
                 Some(ExoticObject::TypedArray(_))
@@ -2358,6 +2422,9 @@ impl Heap {
                 return Ok(!self
                     .proxy_get_own_property_descriptor(invoker, oid, PropKey::Str(key))?
                     .is_undefined());
+            }
+            if self.is_module_namespace(oid) {
+                return Ok(self.module_export_get(oid, key)?.is_some());
             }
             return Ok(self.has_own_object_prop(oid, key));
         }
@@ -2509,6 +2576,11 @@ impl Heap {
                 self.push_temp_root(desc_obj);
                 return self.proxy_define_property(invoker, oid, key, desc_obj);
             }
+            if let (Some(oid), PropKey::Str(s)) = (target.as_obj_id(), key)
+                && self.is_module_namespace(oid)
+            {
+                return self.module_namespace_define_own_property(oid, s, &desc);
+            }
             let is_accessor = get.is_some() || set.is_some();
             if let Some(oid) = target.as_obj_id() {
                 return self.object_define_own_property_invoker(
@@ -2561,8 +2633,10 @@ impl Heap {
                     }
                     if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                         let arr = self.get_array(aid);
-                        let exists = idx < arr.elements.len();
-                        if !exists && (!arr.length_writable || !arr.extensible) {
+                        // A hole is in bounds but is not an own property.
+                        let in_bounds = idx < arr.elements.len();
+                        let exists = in_bounds && !arr.elements[idx].is_empty();
+                        if (!in_bounds && !arr.length_writable) || (!exists && !arr.extensible) {
                             return Ok(false);
                         }
                         let has_extra_desc = self
@@ -2580,11 +2654,13 @@ impl Heap {
                                     && configurable == Some(true)
                             };
                         if !has_extra_desc && keeps_default_attrs {
-                            if !exists {
+                            if !in_bounds {
                                 self.resize_array_elements(aid, idx + 1)?;
                             }
                             if let Some(v) = value {
                                 self.get_array_mut(aid).elements[idx] = v;
+                            } else if !exists {
+                                self.get_array_mut(aid).elements[idx] = JsValue::UNDEFINED;
                             }
                             return Ok(true);
                         }
@@ -2810,15 +2886,13 @@ impl Heap {
         aid: ArrId,
         idx: usize,
     ) -> JsResult<JsValue> {
-        if self.get_array(aid).extra_props.is_some() {
+        let arr = self.get_array(aid);
+        let elem = arr.elements.get(idx).copied();
+        // A hole reads through the prototype chain.
+        if arr.extra_props.is_some() || elem.is_some_and(JsValue::is_empty) {
             return self.array_get_index(invoker, aid, idx);
         }
-        Ok(self
-            .get_array(aid)
-            .elements
-            .get(idx)
-            .copied()
-            .unwrap_or(JsValue::UNDEFINED))
+        Ok(elem.unwrap_or(JsValue::UNDEFINED))
     }
 
     /// Reads elements `start..end` of array `aid`, honoring indexed accessors
@@ -2828,15 +2902,19 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         aid: ArrId,
         start: usize,
-        end: usize,
+        mut end: usize,
     ) -> JsResult<Vec<JsValue>> {
         if self.get_array(aid).extra_props.is_none() {
             let elems = &self.get_array(aid).elements;
-            let clamped_end = end.min(elems.len());
-            if start >= clamped_end {
+            end = end.min(elems.len());
+            if start >= end {
                 return Ok(Vec::new());
             }
-            return Ok(elems[start..clamped_end].to_vec());
+            let elems = &elems[start..end];
+            // A hole reads through the prototype chain below.
+            if !elems.iter().any(|v| v.is_empty()) {
+                return Ok(elems.to_vec());
+            }
         }
         let root_len = self.temp_roots.len();
         let res = (|| {
@@ -2850,6 +2928,29 @@ impl Heap {
         })();
         self.temp_roots.truncate(root_len);
         res
+    }
+
+    /// Returns the enumerable own index keys of array `aid` in ascending order, as
+    /// strings. Holes and non-enumerable index properties are skipped.
+    pub fn array_enumerable_index_keys(&mut self, aid: ArrId) -> Vec<JsValue> {
+        let len = self.get_array(aid).elements.len();
+        let has_extra = self.get_array(aid).extra_props.is_some();
+        let target = JsValue::from_arr_id(aid);
+        let mut keys = Vec::with_capacity(len);
+        for i in 0..len {
+            if has_extra {
+                let key = self.intern(&i.to_string());
+                if self
+                    .get_own_prop_attrs_val(target, PropKey::Str(key))
+                    .is_some_and(|a| a.enumerable)
+                {
+                    keys.push(JsValue::from_str_id(key));
+                }
+            } else if !self.get_array(aid).elements[i].is_empty() {
+                keys.push(JsValue::from_str_id(self.alloc_string(i.to_string())));
+            }
+        }
+        keys
     }
 
     /// Reads all elements `0..len` of array `aid`, honoring indexed accessors
