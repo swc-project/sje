@@ -6963,6 +6963,11 @@ mod tests {
         );
         assert_eq!(out, "true");
 
+        let out = run_js(
+            "let called = false; function C() { called = true; } let name = ''; try { Array.from.call(C, { [Symbol.iterator]: 1 }); } catch (e) { name = e.name; } [name, called].join();",
+        );
+        assert_eq!(out, "TypeError,false");
+
         let out = run_js_err_name("Array.from([], null);");
         assert_eq!(out, "TypeError");
 

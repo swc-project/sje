@@ -1238,6 +1238,12 @@ pub(crate) fn from(
         let k_iter = PropKey::Sym(heap.well_known_symbols.iterator);
         let using_iterator = heap.get_prop_key_invoker(inv, items, k_iter)?;
         if !using_iterator.is_nullish() {
+            // `GetMethod` rejects a non-callable method before `Construct(C)`.
+            if !heap.is_callable_val(using_iterator) {
+                return Err(JsError::type_error(
+                    "Array.from: @@iterator is not a function",
+                ));
+            }
             heap.push_temp_root(using_iterator);
             return from_iterable(heap, inv, this, items, using_iterator, map_fn, this_arg);
         }
@@ -1296,7 +1302,7 @@ fn from_array(
 }
 
 /// The iterable branch of `Array.from`, which iterates `items` with the
-/// `@@iterator` method `method`.
+/// callable `@@iterator` method `method`.
 fn from_iterable(
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -1307,11 +1313,6 @@ fn from_iterable(
     this_arg: JsValue,
 ) -> JsResult<JsValue> {
     let a = construct_or_array_create(heap, inv, c, None)?;
-    if !heap.is_callable_val(method) {
-        return Err(JsError::type_error(
-            "Array.from: @@iterator is not a function",
-        ));
-    }
     let iter = inv.invoke(heap, method, items, &[])?;
     if !iter.is_object_like() {
         return Err(JsError::type_error("Iterator result is not an object"));
