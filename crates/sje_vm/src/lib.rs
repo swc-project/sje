@@ -6557,6 +6557,17 @@ mod tests {
     }
 
     #[test]
+    fn array_prototype_properties() {
+        let out = run_js("delete Array.prototype.every; [typeof [].every, 'every' in []].join();");
+        assert_eq!(out, "undefined,false");
+
+        let out = run_js(
+            "Object.defineProperty(Array.prototype, 'map', { get() { return () => 'g'; } }); [1].map();",
+        );
+        assert_eq!(out, "g");
+    }
+
+    #[test]
     fn vm_proto_transition_and_global_ic_invalidation() {
         let out = run_js(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction step(p, d) { return p.add(d); }\nconst d = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 5; i++) p = step(p, d);\nPoint.prototype.add = function(o) { return new Point(this.x + o.x * 10, this.y + o.y * 10); };\np = step(p, d);\np.add = function(o) { return new Point(this.x - o.x, this.y - o.y); };\nconst q = step(p, d);\n[p.x, p.y, q.x, q.y].join(',');",
