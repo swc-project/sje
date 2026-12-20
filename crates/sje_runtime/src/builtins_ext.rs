@@ -1186,17 +1186,18 @@ fn string_raw(
     let res = (|| -> JsResult<JsValue> {
         let k_len = h.well_known.length;
         let len_v = h.get_property_invoker(inv, raw, k_len)?;
-        let lit_count = h.to_uint32_val(len_v) as usize;
+        let lit_count = crate::regexp_protocol::to_length(h, inv, len_v)?;
         if lit_count == 0 {
             return Ok(JsValue::from_str_id(h.well_known.empty));
         }
         let mut out = String::new();
         for i in 0..lit_count {
-            let seg = h.get_element_invoker(inv, raw, JsValue::from_i32(i as i32))?;
+            let seg = h.get_element_invoker(inv, raw, JsValue::from_number(i as f64))?;
             let sid = h.to_string_checked(inv, seg)?;
             out.push_str(h.get_str(sid));
-            if i + 1 < lit_count && i + 1 < a.len() {
-                let sub_sid = h.to_string_checked(inv, a[i + 1])?;
+            let next = (i + 1) as usize;
+            if i + 1 < lit_count && next < a.len() {
+                let sub_sid = h.to_string_checked(inv, a[next])?;
                 out.push_str(h.get_str(sub_sid));
             }
         }

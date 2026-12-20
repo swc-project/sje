@@ -9469,6 +9469,27 @@ mod tests {
     }
 
     #[test]
+    fn string_constructor_function_coercion() {
+        let out = run_js("String.fromCharCode({ valueOf() { return 65; } })");
+        assert_eq!(out, "A");
+
+        let out = run_js_err_name("String.fromCharCode(1n)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("String.fromCodePoint(Symbol())");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("String.fromCodePoint({ valueOf() { return 66; } })");
+        assert_eq!(out, "B");
+
+        let out = run_js("String.raw({ raw: { length: -1 } }).length");
+        assert_eq!(out, "0");
+
+        let out = run_js_err_name("String.raw({ raw: { length: Symbol() } })");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn string_prototype_coercion() {
         let out = run_js("'lego'.charAt({ valueOf() { return 1; } })");
         assert_eq!(out, "e");

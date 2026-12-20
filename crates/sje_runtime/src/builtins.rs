@@ -1846,13 +1846,20 @@ fn builtin_string_call(
 
 fn string_from_char_code(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mut units = Vec::with_capacity(args.len());
     for &arg in args {
-        units.push(heap.to_uint32_val(arg) as u16);
+        let unit = match arg.as_i32() {
+            Some(i) => i as u16,
+            None => {
+                let n = heap.to_number_checked(invoker, arg)?;
+                heap.to_uint32_val(JsValue::from_number(n)) as u16
+            }
+        };
+        units.push(unit);
     }
     let s = String::from_utf16_lossy(&units);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
@@ -1860,13 +1867,13 @@ fn string_from_char_code(
 
 fn string_from_code_point(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mut out = String::with_capacity(args.len());
     for &arg in args {
-        let cp = heap.to_number(arg);
+        let cp = heap.to_number_checked(invoker, arg)?;
         if !cp.is_finite() || cp.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&cp) {
             return Err(JsError::range_error("Invalid code point"));
         }
