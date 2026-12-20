@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
-    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseReaction, PromiseStatus},
+    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -1588,6 +1588,12 @@ pub struct Heap {
     pub protos: BuiltinPrototypes,
     /// The abstract `Iterator` constructor, which only subclasses can construct.
     pub iterator_ctor: Option<ObjId>,
+    /// The intrinsic `%Promise%` constructor.
+    pub promise_ctor: Option<ObjId>,
+    /// Native getter installed as the intrinsic `%Promise%[@@species]` accessor.
+    pub promise_species_getter: Option<NativeFnId>,
+    /// The intrinsic `%Promise.prototype.then%` function.
+    pub promise_then_fn: Option<NativeFnId>,
     pub object_ctor: Option<ObjId>,
     pub array_buffer_ctor: Option<ObjId>,
     pub shared_array_buffer_ctor: Option<ObjId>,
@@ -1878,6 +1884,9 @@ impl Heap {
             },
             object_ctor: None,
             iterator_ctor: None,
+            promise_ctor: None,
+            promise_species_getter: None,
+            promise_then_fn: None,
             array_buffer_ctor: None,
             shared_array_buffer_ctor: None,
             array_ctor: None,
@@ -2674,8 +2683,9 @@ impl Heap {
     /// Makes `ctor` a built-in function object with the native behavior in
     /// `slots`.
     ///
-    /// The object gets `Function.prototype` as its `[[Prototype]]` and own
-    /// `length` and `name` properties from the arity and name of `slots.call`.
+    /// The object gets own `length` and `name` properties from `slots.call`.
+    /// Its `[[Prototype]]` is `Function.prototype`, except for
+    /// `Function.prototype` itself, which inherits from `Object.prototype`.
     /// When `proto` is given, `ctor.prototype` and `proto.constructor` link the
     /// two objects with the attributes of built-in constructors.
     pub fn init_builtin_function(
@@ -2685,7 +2695,9 @@ impl Heap {
         proto: Option<ObjId>,
     ) {
         self.get_object_mut(ctor).rare_mut().native_call = Some(slots);
-        self.set_object_prototype(ctor, Some(self.protos.function_proto));
+        if ctor != self.protos.function_proto {
+            self.set_object_prototype(ctor, Some(self.protos.function_proto));
+        }
         let entry = self.native_fn(slots.call);
         let props = [
             (
@@ -5508,7 +5520,10 @@ impl Heap {
         {
             worklist.push(JsValue::from_obj_id(oid));
         }
-        for oid in [self.object_ctor, self.iterator_ctor].into_iter().flatten() {
+        for oid in [self.object_ctor, self.iterator_ctor, self.promise_ctor]
+            .into_iter()
+            .flatten()
+        {
             worklist.push(JsValue::from_obj_id(oid));
         }
         if let Some(oid) = self.array_ctor {
@@ -5538,49 +5553,7 @@ impl Heap {
         }
 
         for mt in &self.microtasks {
-            match mt {
-                Microtask::PromiseReaction {
-                    promise_id,
-                    reaction,
-                } => {
-                    worklist.push(JsValue::from_obj_id(*promise_id));
-                    match reaction {
-                        PromiseReaction::Then {
-                            on_fulfilled,
-                            on_rejected,
-                            target_promise,
-                        } => {
-                            if let Some(f) = on_fulfilled {
-                                worklist.push(*f);
-                            }
-                            if let Some(f) = on_rejected {
-                                worklist.push(*f);
-                            }
-                            worklist.push(JsValue::from_obj_id(*target_promise));
-                        }
-                        PromiseReaction::ResumeAsync {
-                            gen_obj,
-                            promise_id: p,
-                        }
-                        | PromiseReaction::AsyncGenReturn {
-                            gen_obj,
-                            promise_id: p,
-                        } => {
-                            worklist.push(JsValue::from_obj_id(*gen_obj));
-                            worklist.push(JsValue::from_obj_id(*p));
-                        }
-                    }
-                }
-                Microtask::Invoke {
-                    callee,
-                    this_val,
-                    args,
-                } => {
-                    worklist.push(*callee);
-                    worklist.push(*this_val);
-                    worklist.extend(args.iter().copied());
-                }
-            }
+            mt.for_each_value(|v| worklist.push(v));
         }
 
         loop {
@@ -5670,35 +5643,7 @@ impl Heap {
                                             PromiseStatus::Pending => {}
                                         }
                                         for r in &p.reactions {
-                                            match r {
-                                                PromiseReaction::Then {
-                                                    on_fulfilled,
-                                                    on_rejected,
-                                                    target_promise,
-                                                } => {
-                                                    if let Some(f) = on_fulfilled {
-                                                        worklist.push(*f);
-                                                    }
-                                                    if let Some(f) = on_rejected {
-                                                        worklist.push(*f);
-                                                    }
-                                                    worklist.push(JsValue::from_obj_id(
-                                                        *target_promise,
-                                                    ));
-                                                }
-                                                PromiseReaction::ResumeAsync {
-                                                    gen_obj,
-                                                    promise_id,
-                                                }
-                                                | PromiseReaction::AsyncGenReturn {
-                                                    gen_obj,
-                                                    promise_id,
-                                                } => {
-                                                    worklist.push(JsValue::from_obj_id(*gen_obj));
-                                                    worklist
-                                                        .push(JsValue::from_obj_id(*promise_id));
-                                                }
-                                            }
+                                            r.for_each_value(|v| worklist.push(v));
                                         }
                                     }
                                     ExoticObject::ArrayIterator { target, .. } => {

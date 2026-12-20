@@ -36,7 +36,7 @@ pub use heap::{
     PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
-pub use ops::{PrimitiveHint, RelationalOp, from_usize_len};
+pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::{MethodKind, ProxyState};
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
 pub use shape::{IC_UNINITIALIZED, Shape, ShapeIc, ShapeTable};

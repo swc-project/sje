@@ -2021,16 +2021,9 @@ fn instr_may_run_js_with_known_slice(instr: Instr, known: &[KnownVal]) -> bool {
         | Instr::Shr { lhs, rhs, .. }
         | Instr::Ushr { lhs, rhs, .. }
         | Instr::Eq { lhs, rhs, .. }
-        | Instr::Ne { lhs, rhs, .. }
-        | Instr::Lt { lhs, rhs, .. }
-        | Instr::Le { lhs, rhs, .. }
-        | Instr::Gt { lhs, rhs, .. }
-        | Instr::Ge { lhs, rhs, .. }
-        | Instr::LtJumpFalse { lhs, rhs, .. }
-        | Instr::LeJumpFalse { lhs, rhs, .. } => {
+        | Instr::Ne { lhs, rhs, .. } => {
             !(get(lhs).is_non_object_prim() && get(rhs).is_non_object_prim())
         }
-        Instr::LtIntImmJumpFalse { lhs, .. } => !get(lhs).is_non_object_prim(),
         Instr::ToElemKey { key, .. } => !get(key).is_non_object_prim(),
         Instr::AddIntImm { lhs: src, .. }
         | Instr::SubIntImm { lhs: src, .. }
@@ -2327,10 +2320,8 @@ enum Helper {
     Eq,
     Lt,
     Le,
-    /// `lhs > rhs`, called with the operands swapped as `(rhs, lhs)`.
-    GtSwapped,
-    /// `lhs >= rhs`, called with the operands swapped as `(rhs, lhs)`.
-    GeSwapped,
+    Gt,
+    Ge,
     In,
     InstanceOf,
     GetGlobal,
@@ -2515,10 +2506,10 @@ impl HelperTable {
             Helper::TypeOf => ("sje_rt_typeof", &[ptr_ty, i64t], Some(i64t)),
             Helper::StrictEq => ("sje_rt_strict_eq", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::Eq => ("sje_rt_eq", &[ptr_ty, i64t, i64t], Some(i64t)),
+            Helper::Gt => ("sje_rt_gt", &[ptr_ty, i64t, i64t], Some(i64t)),
+            Helper::Ge => ("sje_rt_ge", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::Lt => ("sje_rt_lt", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::Le => ("sje_rt_le", &[ptr_ty, i64t, i64t], Some(i64t)),
-            Helper::GtSwapped => ("sje_rt_gt_swapped", &[ptr_ty, i64t, i64t], Some(i64t)),
-            Helper::GeSwapped => ("sje_rt_ge_swapped", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::In => ("sje_rt_in", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::InstanceOf => ("sje_rt_instanceof", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::GetGlobal => ("sje_rt_get_global", &[ptr_ty, i32t], Some(i64t)),
@@ -6894,22 +6885,6 @@ fn lower_function(
                 if dst == Some(cond_reg) && !live_out.contains_or_unknown(pc + 1, cond_reg) {
                     let tgt = pc_blocks[target as usize].unwrap();
                     let is_backedge = target as usize <= pc + 1;
-                    // A relational comparison can call `ToPrimitive` on an object
-                    // operand, so it roots the registers of its own instruction. That
-                    // set also covers the registers that the loop back-edge GC poll
-                    // of the fused jump needs, because the condition register is dead.
-                    let cmp_may_run_js = may_run_js(instr);
-                    if cmp_may_run_js
-                        && (is_backedge
-                            || cold_fallback
-                            || instr_may_run_js_with_known(instr, known))
-                    {
-                        roots.begin(&mut b, pc, instr);
-                    } else if cmp_may_run_js {
-                        roots.skip(pc, instr);
-                    } else if is_backedge {
-                        roots.begin(&mut b, pc + 1, proto.code[pc + 1]);
-                    }
                     let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                     let (fall, fall_is_pc_block) =
                         next_fall_block(&mut b, pc_blocks, pc + 2, code_len);
@@ -6918,25 +6893,30 @@ fn lower_function(
                     } else {
                         (fall, branch_tgt)
                     };
+                    if may_run_js(instr) {
+                        roots.begin(&mut b, pc, instr);
+                    }
                     match instr {
                         Instr::Lt { lhs, rhs, .. } => {
                             let h = refs.helper(b.func, Helper::Lt)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
                             if cold_site {
-                                let cond = emit_js_cmp_call(
+                                let cond = emit_relational_cmp(
                                     &mut b,
                                     &roots,
+                                    &mut exc_block,
                                     ctx_val,
                                     a,
                                     c,
                                     h,
-                                    &mut exc_block,
                                 );
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
                                 emit_float_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
                                     a,
                                     c,
@@ -6946,12 +6926,12 @@ fn lower_function(
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             } else {
                                 emit_int_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
                                     a,
                                     c,
@@ -6961,8 +6941,6 @@ fn lower_function(
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             }
                         }
@@ -6971,19 +6949,21 @@ fn lower_function(
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
                             if cold_site {
-                                let cond = emit_js_cmp_call(
+                                let cond = emit_relational_cmp(
                                     &mut b,
                                     &roots,
+                                    &mut exc_block,
                                     ctx_val,
                                     a,
                                     c,
                                     h,
-                                    &mut exc_block,
                                 );
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
                                 emit_float_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
                                     a,
                                     c,
@@ -6993,12 +6973,12 @@ fn lower_function(
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             } else {
                                 emit_int_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
                                     a,
                                     c,
@@ -7008,102 +6988,100 @@ fn lower_function(
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             }
                         }
                         Instr::Gt { lhs, rhs, .. } => {
-                            let h = refs.helper(b.func, Helper::GtSwapped)?;
+                            let h = refs.helper(b.func, Helper::Gt)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
                             if cold_site {
-                                let cond = emit_js_cmp_call(
+                                let cond = emit_relational_cmp(
                                     &mut b,
                                     &roots,
-                                    ctx_val,
-                                    c,
-                                    a,
-                                    h,
                                     &mut exc_block,
+                                    ctx_val,
+                                    a,
+                                    c,
+                                    h,
                                 );
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
                                 emit_float_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
-                                    c,
                                     a,
-                                    known.get(rhs),
+                                    c,
                                     known.get(lhs),
-                                    FloatCC::LessThan,
+                                    known.get(rhs),
+                                    FloatCC::GreaterThan,
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             } else {
                                 emit_int_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
-                                    c,
                                     a,
-                                    known.get(rhs),
+                                    c,
                                     known.get(lhs),
-                                    IntCC::SignedLessThan,
+                                    known.get(rhs),
+                                    IntCC::SignedGreaterThan,
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             }
                         }
                         Instr::Ge { lhs, rhs, .. } => {
-                            let h = refs.helper(b.func, Helper::GeSwapped)?;
+                            let h = refs.helper(b.func, Helper::Ge)?;
                             let a = b.use_var(vars[lhs as usize]);
                             let c = b.use_var(vars[rhs as usize]);
                             if cold_site {
-                                let cond = emit_js_cmp_call(
+                                let cond = emit_relational_cmp(
                                     &mut b,
                                     &roots,
-                                    ctx_val,
-                                    c,
-                                    a,
-                                    h,
                                     &mut exc_block,
+                                    ctx_val,
+                                    a,
+                                    c,
+                                    h,
                                 );
                                 b.ins().brif(cond, when_true, &[], when_false, &[]);
                             } else if uses_floats {
                                 emit_float_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
-                                    c,
                                     a,
-                                    known.get(rhs),
+                                    c,
                                     known.get(lhs),
-                                    FloatCC::LessThanOrEqual,
+                                    known.get(rhs),
+                                    FloatCC::GreaterThanOrEqual,
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             } else {
                                 emit_int_cmp_br(
                                     &mut b,
+                                    &roots,
+                                    &mut exc_block,
                                     ctx_val,
-                                    c,
                                     a,
-                                    known.get(rhs),
+                                    c,
                                     known.get(lhs),
-                                    IntCC::SignedLessThanOrEqual,
+                                    known.get(rhs),
+                                    IntCC::SignedGreaterThanOrEqual,
                                     h,
                                     when_true,
                                     when_false,
-                                    &roots,
-                                    &mut exc_block,
                                 );
                             }
                         }
@@ -7163,6 +7141,7 @@ fn lower_function(
                     }
                     if is_backedge {
                         b.switch_to_block(branch_tgt);
+                        roots.begin(&mut b, pc + 1, proto.code[pc + 1]);
                         emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, tgt)?;
                     }
                     if !cold_fallback {
@@ -7795,7 +7774,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Eq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let eq = emit_js_cmp_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
+                let eq = emit_loose_eq_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
                 let res = bool_to_jsval(&mut b, eq);
                 b.def_var(vars[dst as usize], res);
             }
@@ -7803,7 +7782,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Eq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let eq = emit_js_cmp_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
+                let eq = emit_loose_eq_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
                 let t_val = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
                 let f_val = b.ins().iconst(types::I64, JsValue::FALSE.raw_bits() as i64);
                 let res = b.ins().select(eq, f_val, t_val);
@@ -7814,10 +7793,12 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let cond = if cold_site {
-                    emit_js_cmp_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
+                    emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h)
                 } else if uses_floats {
                     emit_float_cmp(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -7825,12 +7806,12 @@ fn lower_function(
                         known.get(rhs),
                         FloatCC::LessThan,
                         h,
-                        &roots,
-                        &mut exc_block,
                     )
                 } else {
                     emit_int_cmp(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -7838,8 +7819,6 @@ fn lower_function(
                         known.get(rhs),
                         IntCC::SignedLessThan,
                         h,
-                        &roots,
-                        &mut exc_block,
                     )
                 };
                 let res = bool_to_jsval(&mut b, cond);
@@ -7850,10 +7829,12 @@ fn lower_function(
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let cond = if cold_site {
-                    emit_js_cmp_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
+                    emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h)
                 } else if uses_floats {
                     emit_float_cmp(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -7861,12 +7842,12 @@ fn lower_function(
                         known.get(rhs),
                         FloatCC::LessThanOrEqual,
                         h,
-                        &roots,
-                        &mut exc_block,
                     )
                 } else {
                     emit_int_cmp(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -7874,80 +7855,78 @@ fn lower_function(
                         known.get(rhs),
                         IntCC::SignedLessThanOrEqual,
                         h,
-                        &roots,
-                        &mut exc_block,
                     )
                 };
                 let res = bool_to_jsval(&mut b, cond);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Gt { dst, lhs, rhs } => {
-                let h = refs.helper(b.func, Helper::GtSwapped)?;
+                let h = refs.helper(b.func, Helper::Gt)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let cond = if cold_site {
-                    emit_js_cmp_call(&mut b, &roots, ctx_val, c, a, h, &mut exc_block)
+                    emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h)
                 } else if uses_floats {
                     emit_float_cmp(
                         &mut b,
-                        ctx_val,
-                        c,
-                        a,
-                        known.get(rhs),
-                        known.get(lhs),
-                        FloatCC::LessThan,
-                        h,
                         &roots,
                         &mut exc_block,
+                        ctx_val,
+                        a,
+                        c,
+                        known.get(lhs),
+                        known.get(rhs),
+                        FloatCC::GreaterThan,
+                        h,
                     )
                 } else {
                     emit_int_cmp(
                         &mut b,
-                        ctx_val,
-                        c,
-                        a,
-                        known.get(rhs),
-                        known.get(lhs),
-                        IntCC::SignedLessThan,
-                        h,
                         &roots,
                         &mut exc_block,
+                        ctx_val,
+                        a,
+                        c,
+                        known.get(lhs),
+                        known.get(rhs),
+                        IntCC::SignedGreaterThan,
+                        h,
                     )
                 };
                 let res = bool_to_jsval(&mut b, cond);
                 b.def_var(vars[dst as usize], res);
             }
             Instr::Ge { dst, lhs, rhs } => {
-                let h = refs.helper(b.func, Helper::GeSwapped)?;
+                let h = refs.helper(b.func, Helper::Ge)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
                 let cond = if cold_site {
-                    emit_js_cmp_call(&mut b, &roots, ctx_val, c, a, h, &mut exc_block)
+                    emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h)
                 } else if uses_floats {
                     emit_float_cmp(
                         &mut b,
-                        ctx_val,
-                        c,
-                        a,
-                        known.get(rhs),
-                        known.get(lhs),
-                        FloatCC::LessThanOrEqual,
-                        h,
                         &roots,
                         &mut exc_block,
+                        ctx_val,
+                        a,
+                        c,
+                        known.get(lhs),
+                        known.get(rhs),
+                        FloatCC::GreaterThanOrEqual,
+                        h,
                     )
                 } else {
                     emit_int_cmp(
                         &mut b,
-                        ctx_val,
-                        c,
-                        a,
-                        known.get(rhs),
-                        known.get(lhs),
-                        IntCC::SignedLessThanOrEqual,
-                        h,
                         &roots,
                         &mut exc_block,
+                        ctx_val,
+                        a,
+                        c,
+                        known.get(lhs),
+                        known.get(rhs),
+                        IntCC::SignedGreaterThanOrEqual,
+                        h,
                     )
                 };
                 let res = bool_to_jsval(&mut b, cond);
@@ -8079,11 +8058,14 @@ fn lower_function(
                 let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
                 if cold_site {
-                    let cond = emit_js_cmp_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
+                    let cond =
+                        emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h);
                     b.ins().brif(cond, fall, &[], branch_tgt, &[]);
                 } else if uses_floats {
                     emit_float_cmp_br(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -8093,12 +8075,12 @@ fn lower_function(
                         h,
                         fall,
                         branch_tgt,
-                        &roots,
-                        &mut exc_block,
                     );
                 } else {
                     emit_int_cmp_br(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -8108,8 +8090,6 @@ fn lower_function(
                         h,
                         fall,
                         branch_tgt,
-                        &roots,
-                        &mut exc_block,
                     );
                 }
                 if is_backedge {
@@ -8131,11 +8111,14 @@ fn lower_function(
                 let branch_tgt = if is_backedge { b.create_block() } else { tgt };
                 let (fall, fall_is_pc_block) = next_fall_block(&mut b, pc_blocks, pc + 1, code_len);
                 if cold_site {
-                    let cond = emit_js_cmp_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
+                    let cond =
+                        emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h);
                     b.ins().brif(cond, fall, &[], branch_tgt, &[]);
                 } else if uses_floats {
                     emit_float_cmp_br(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -8145,12 +8128,12 @@ fn lower_function(
                         h,
                         fall,
                         branch_tgt,
-                        &roots,
-                        &mut exc_block,
                     );
                 } else {
                     emit_int_cmp_br(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         c,
@@ -8160,8 +8143,6 @@ fn lower_function(
                         h,
                         fall,
                         branch_tgt,
-                        &roots,
-                        &mut exc_block,
                     );
                 }
                 if is_backedge {
@@ -8185,12 +8166,21 @@ fn lower_function(
                     let boxed_imm = b
                         .ins()
                         .iconst(types::I64, JsValue::from_i32(imm as i32).raw_bits() as i64);
-                    let cond =
-                        emit_js_cmp_call(&mut b, &roots, ctx_val, a, boxed_imm, h, &mut exc_block);
+                    let cond = emit_relational_cmp(
+                        &mut b,
+                        &roots,
+                        &mut exc_block,
+                        ctx_val,
+                        a,
+                        boxed_imm,
+                        h,
+                    );
                     b.ins().brif(cond, fall, &[], branch_tgt, &[]);
                 } else if uses_floats {
                     emit_float_lt_imm_br(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         known.get(lhs),
@@ -8198,12 +8188,12 @@ fn lower_function(
                         h,
                         fall,
                         branch_tgt,
-                        &roots,
-                        &mut exc_block,
                     );
                 } else {
                     emit_int_lt_imm_br(
                         &mut b,
+                        &roots,
+                        &mut exc_block,
                         ctx_val,
                         a,
                         known.get(lhs),
@@ -8211,8 +8201,6 @@ fn lower_function(
                         h,
                         fall,
                         branch_tgt,
-                        &roots,
-                        &mut exc_block,
                     );
                 }
                 if is_backedge {
@@ -9656,24 +9644,25 @@ fn emit_cold_unop(
 }
 
 #[inline]
-fn emit_cold_cmp(
+fn emit_relational_cmp(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    exc_block: &mut Option<Block>,
     ctx: Value,
     a: Value,
     c: Value,
     slow_fn: FuncRef,
 ) -> Value {
-    let call = b.ins().call(slow_fn, &[ctx, a, c]);
-    let rv = b.inst_results(call)[0];
-    b.ins().icmp_imm_s(IntCC::NotEqual, rv, 0)
+    let result = emit_cold_binop(b, roots, ctx, a, c, slow_fn, exc_block);
+    b.ins().icmp_imm_s(IntCC::NotEqual, result, 0)
 }
 
-/// Calls the comparison helper `slow_fn`, which can run JavaScript for object
-/// operands, after rooting the registers of the current instruction when an
+/// Calls the `==` helper `slow_fn`, which can run JavaScript for an object
+/// operand, after rooting the registers of the current instruction when an
 /// operand is an object. Branches to the exception block when the helper throws
 /// and returns the comparison result.
 #[inline]
-fn emit_js_cmp_call(
+fn emit_loose_eq_call(
     b: &mut FunctionBuilder<'_>,
     roots: &RootFrame<'_>,
     ctx: Value,
@@ -9686,6 +9675,19 @@ fn emit_js_cmp_call(
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let rv = b.inst_results(call)[0];
     emit_exc_check(b, rv, exc_block);
+    b.ins().icmp_imm_s(IntCC::NotEqual, rv, 0)
+}
+
+#[inline]
+fn emit_cold_cmp(
+    b: &mut FunctionBuilder<'_>,
+    ctx: Value,
+    a: Value,
+    c: Value,
+    slow_fn: FuncRef,
+) -> Value {
+    let call = b.ins().call(slow_fn, &[ctx, a, c]);
+    let rv = b.inst_results(call)[0];
     b.ins().icmp_imm_s(IntCC::NotEqual, rv, 0)
 }
 
@@ -10443,6 +10445,8 @@ fn emit_bitnot_fast(
 #[allow(clippy::too_many_arguments)]
 fn emit_float_cmp(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    exc_block: &mut Option<Block>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -10450,8 +10454,6 @@ fn emit_float_cmp(
     ck: KnownVal,
     fcc: FloatCC,
     slow_fn: FuncRef,
-    roots: &RootFrame<'_>,
-    exc_block: &mut Option<Block>,
 ) -> Value {
     if ak.is_number() && ck.is_number() {
         let af = emit_number_to_f64(b, a);
@@ -10481,7 +10483,7 @@ fn emit_float_cmp(
     b.ins().jump(merge_blk, &[cmp.into()]);
 
     b.switch_to_block(slow_blk);
-    let nz = emit_js_cmp_call(b, roots, ctx, a, c, slow_fn, exc_block);
+    let nz = emit_relational_cmp(b, roots, exc_block, ctx, a, c, slow_fn);
     b.ins().jump(merge_blk, &[nz.into()]);
 
     b.switch_to_block(merge_blk);
@@ -10491,6 +10493,8 @@ fn emit_float_cmp(
 #[allow(clippy::too_many_arguments)]
 fn emit_float_cmp_br(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    exc_block: &mut Option<Block>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -10500,8 +10504,6 @@ fn emit_float_cmp_br(
     slow_fn: FuncRef,
     true_blk: Block,
     false_blk: Block,
-    roots: &RootFrame<'_>,
-    exc_block: &mut Option<Block>,
 ) {
     if ak.is_number() && ck.is_number() {
         let af = emit_number_to_f64(b, a);
@@ -10531,13 +10533,15 @@ fn emit_float_cmp_br(
     b.ins().brif(cmp, true_blk, &[], false_blk, &[]);
 
     b.switch_to_block(slow_blk);
-    let nz = emit_js_cmp_call(b, roots, ctx, a, c, slow_fn, exc_block);
+    let nz = emit_relational_cmp(b, roots, exc_block, ctx, a, c, slow_fn);
     b.ins().brif(nz, true_blk, &[], false_blk, &[]);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_float_lt_imm_br(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    exc_block: &mut Option<Block>,
     ctx: Value,
     a: Value,
     ak: KnownVal,
@@ -10545,8 +10549,6 @@ fn emit_float_lt_imm_br(
     slow_fn: FuncRef,
     true_blk: Block,
     false_blk: Block,
-    roots: &RootFrame<'_>,
-    exc_block: &mut Option<Block>,
 ) {
     if ak.is_number() {
         let af = emit_number_to_f64(b, a);
@@ -10573,13 +10575,15 @@ fn emit_float_lt_imm_br(
     let boxed_imm = b
         .ins()
         .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
-    let nz = emit_js_cmp_call(b, roots, ctx, a, boxed_imm, slow_fn, exc_block);
+    let nz = emit_relational_cmp(b, roots, exc_block, ctx, a, boxed_imm, slow_fn);
     b.ins().brif(nz, true_blk, &[], false_blk, &[]);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_int_cmp(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    exc_block: &mut Option<Block>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -10587,8 +10591,6 @@ fn emit_int_cmp(
     ck: KnownVal,
     cc: IntCC,
     slow_fn: FuncRef,
-    roots: &RootFrame<'_>,
-    exc_block: &mut Option<Block>,
 ) -> Value {
     if ak.is_i32() && ck.is_i32() {
         let ai = b.ins().ireduce(types::I32, a);
@@ -10618,7 +10620,7 @@ fn emit_int_cmp(
     b.ins().jump(merge_blk, &[cmp.into()]);
 
     b.switch_to_block(slow_blk);
-    let nz = emit_js_cmp_call(b, roots, ctx, a, c, slow_fn, exc_block);
+    let nz = emit_relational_cmp(b, roots, exc_block, ctx, a, c, slow_fn);
     b.ins().jump(merge_blk, &[nz.into()]);
 
     b.switch_to_block(merge_blk);
@@ -10628,6 +10630,8 @@ fn emit_int_cmp(
 #[allow(clippy::too_many_arguments)]
 fn emit_int_cmp_br(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    exc_block: &mut Option<Block>,
     ctx: Value,
     a: Value,
     c: Value,
@@ -10637,8 +10641,6 @@ fn emit_int_cmp_br(
     slow_fn: FuncRef,
     true_blk: Block,
     false_blk: Block,
-    roots: &RootFrame<'_>,
-    exc_block: &mut Option<Block>,
 ) {
     if ak.is_i32() && ck.is_i32() {
         let ai = b.ins().ireduce(types::I32, a);
@@ -10668,13 +10670,15 @@ fn emit_int_cmp_br(
     b.ins().brif(cmp, true_blk, &[], false_blk, &[]);
 
     b.switch_to_block(slow_blk);
-    let nz = emit_js_cmp_call(b, roots, ctx, a, c, slow_fn, exc_block);
+    let nz = emit_relational_cmp(b, roots, exc_block, ctx, a, c, slow_fn);
     b.ins().brif(nz, true_blk, &[], false_blk, &[]);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_int_lt_imm_br(
     b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    exc_block: &mut Option<Block>,
     ctx: Value,
     a: Value,
     ak: KnownVal,
@@ -10682,8 +10686,6 @@ fn emit_int_lt_imm_br(
     slow_fn: FuncRef,
     true_blk: Block,
     false_blk: Block,
-    roots: &RootFrame<'_>,
-    exc_block: &mut Option<Block>,
 ) {
     if ak.is_i32() {
         let ai = b.ins().ireduce(types::I32, a);
@@ -10708,7 +10710,7 @@ fn emit_int_lt_imm_br(
     let boxed_imm = b
         .ins()
         .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
-    let nz = emit_js_cmp_call(b, roots, ctx, a, boxed_imm, slow_fn, exc_block);
+    let nz = emit_relational_cmp(b, roots, exc_block, ctx, a, boxed_imm, slow_fn);
     b.ins().brif(nz, true_blk, &[], false_blk, &[]);
 }
 

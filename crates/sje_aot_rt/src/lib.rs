@@ -12,7 +12,7 @@ use std::slice;
 use sje_compiler::{FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET};
 use sje_runtime::{
     FastArrayView, FastObjectView, FnNameSlot, Heap, IC_UNINITIALIZED, JsClosure, JsError,
-    JsInvoker, JsResult, NativeRootFrame, PropKey, RelationalOp, ShapeIc,
+    JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc};
@@ -349,8 +349,8 @@ define_runtime_symbols!(
     sje_rt_eq,
     sje_rt_lt,
     sje_rt_le,
-    sje_rt_gt_swapped,
-    sje_rt_ge_swapped,
+    sje_rt_gt,
+    sje_rt_ge,
     sje_rt_in,
     sje_rt_instanceof,
     sje_rt_get_global,
@@ -783,17 +783,12 @@ unsafe extern "C" fn sje_rt_strict_eq(ctx: *mut AotContext, a: u64, b: u64) -> u
     unsafe { (*ctx).heap().strict_eq(v(a), v(b)) as u64 }
 }
 
-/// Evaluates `==` or a relational operator that calls `ToPrimitive` on an object
-/// operand, with both operands rooted. Returns `0` or `1`, or
+/// Evaluates `==` when exactly one operand is an object, which calls
+/// `ToPrimitive`, with both operands rooted. Returns `0` or `1`, or
 /// [`EXCEPTION_SENTINEL`] when the conversion throws.
 #[cold]
 #[inline(never)]
-unsafe fn sje_rt_cmp_slow(
-    ctx: *mut AotContext,
-    va: JsValue,
-    vb: JsValue,
-    op: Option<RelationalOp>,
-) -> u64 {
+unsafe fn sje_rt_loose_eq_slow(ctx: *mut AotContext, va: JsValue, vb: JsValue) -> u64 {
     unsafe {
         let head = (*ctx).native_roots_head;
         let prev = *head;
@@ -805,10 +800,7 @@ unsafe fn sje_rt_cmp_slow(
         let _guard = NativeRootGuard { head, prev };
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = match op {
-            None => heap.loose_eq_invoker(vm, va, vb),
-            Some(op) => heap.compare_invoker(vm, va, vb, op),
-        };
+        let res = heap.loose_eq_invoker(vm, va, vb);
         (*ctx).refresh_views();
         match res {
             Ok(b) => b as u64,
@@ -820,64 +812,39 @@ unsafe fn sje_rt_cmp_slow(
     }
 }
 
-/// Returns `true` if a relational comparison of `a` and `b` calls `ToPrimitive`
-/// on an object operand or throws for a Symbol operand.
-#[inline(always)]
-fn relational_needs_invoker(a: JsValue, b: JsValue) -> bool {
-    a.is_object_like() || b.is_object_like() || a.is_symbol() || b.is_symbol()
-}
-
 /// Evaluates `a == b`. Returns `0`, `1`, or [`EXCEPTION_SENTINEL`].
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_eq(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     let (va, vb) = (v(a), v(b));
     if va.is_object_like() != vb.is_object_like() && !va.is_nullish() && !vb.is_nullish() {
-        return unsafe { sje_rt_cmp_slow(ctx, va, vb, None) };
+        return unsafe { sje_rt_loose_eq_slow(ctx, va, vb) };
     }
     unsafe { (*ctx).heap().abstract_eq(va, vb) as u64 }
 }
 
-/// Evaluates `a < b`. Returns `0`, `1`, or [`EXCEPTION_SENTINEL`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_lt(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    let (va, vb) = (v(a), v(b));
-    if relational_needs_invoker(va, vb) {
-        return unsafe { sje_rt_cmp_slow(ctx, va, vb, Some(RelationalOp::Lt)) };
-    }
-    unsafe { (*ctx).heap().less_than(va, vb) as u64 }
+macro_rules! relational_helper {
+    ($name:ident, $compare:ident) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+            unsafe {
+                let heap = (*ctx).heap();
+                let result = heap
+                    .relational_operands((*ctx).vm(), v(a), v(b))
+                    .map(|(lhs, rhs)| heap.$compare(lhs, rhs));
+                (*ctx).refresh_views();
+                match result {
+                    Ok(value) => value as u64,
+                    Err(err) => (*ctx).finish(Err(err)),
+                }
+            }
+        }
+    };
 }
 
-/// Evaluates `a <= b`. Returns `0`, `1`, or [`EXCEPTION_SENTINEL`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_le(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    let (va, vb) = (v(a), v(b));
-    if relational_needs_invoker(va, vb) {
-        return unsafe { sje_rt_cmp_slow(ctx, va, vb, Some(RelationalOp::Le)) };
-    }
-    unsafe { (*ctx).heap().less_eq(va, vb) as u64 }
-}
-
-/// Evaluates `lhs > rhs` for the swapped operands `(rhs, lhs)`, converting `lhs`
-/// first. Returns `0`, `1`, or [`EXCEPTION_SENTINEL`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_gt_swapped(ctx: *mut AotContext, rhs: u64, lhs: u64) -> u64 {
-    let (vl, vr) = (v(lhs), v(rhs));
-    if relational_needs_invoker(vl, vr) {
-        return unsafe { sje_rt_cmp_slow(ctx, vl, vr, Some(RelationalOp::Gt)) };
-    }
-    unsafe { (*ctx).heap().less_than(vr, vl) as u64 }
-}
-
-/// Evaluates `lhs >= rhs` for the swapped operands `(rhs, lhs)`, converting `lhs`
-/// first. Returns `0`, `1`, or [`EXCEPTION_SENTINEL`].
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_ge_swapped(ctx: *mut AotContext, rhs: u64, lhs: u64) -> u64 {
-    let (vl, vr) = (v(lhs), v(rhs));
-    if relational_needs_invoker(vl, vr) {
-        return unsafe { sje_rt_cmp_slow(ctx, vl, vr, Some(RelationalOp::Ge)) };
-    }
-    unsafe { (*ctx).heap().less_eq(vr, vl) as u64 }
-}
+relational_helper!(sje_rt_lt, less_than);
+relational_helper!(sje_rt_le, less_eq);
+relational_helper!(sje_rt_gt, greater_than);
+relational_helper!(sje_rt_ge, greater_eq);
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_in(ctx: *mut AotContext, a: u64, b: u64) -> u64 {

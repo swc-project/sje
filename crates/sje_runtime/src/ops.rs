@@ -42,19 +42,6 @@ impl PrimitiveHint {
     }
 }
 
-/// Relational operator evaluated by [`Heap::compare_invoker`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RelationalOp {
-    /// `<`
-    Lt,
-    /// `<=`
-    Le,
-    /// `>`
-    Gt,
-    /// `>=`
-    Ge,
-}
-
 /// Concatenates two string slices into a newly allocated `String` with a single
 /// allocation and no intermediate capacity checks.
 #[inline]
@@ -673,32 +660,6 @@ impl Heap {
         Ok(self.abstract_eq(prim, other))
     }
 
-    /// Evaluates the relational operator `op` on `lhs` and `rhs` (ECMA-262
-    /// IsLessThan), calling `ToPrimitive` with the `number` hint on object operands
-    /// in source order.
-    pub fn compare_invoker(
-        &mut self,
-        invoker: &mut dyn JsInvoker,
-        lhs: JsValue,
-        rhs: JsValue,
-        op: RelationalOp,
-    ) -> JsResult<bool> {
-        let (x, y) = self.coerce_primitive_pair(invoker, lhs, rhs, PrimitiveHint::Number)?;
-        // Two strings compare without `ToNumeric`; every other pair applies
-        // `ToNumeric`, which throws for a Symbol.
-        if x.is_symbol() || y.is_symbol() {
-            return Err(JsError::type_error(
-                "Cannot convert a Symbol value to a number",
-            ));
-        }
-        Ok(match op {
-            RelationalOp::Lt => self.less_than(x, y),
-            RelationalOp::Le => self.less_eq(x, y),
-            RelationalOp::Gt => self.less_than(y, x),
-            RelationalOp::Ge => self.less_eq(y, x),
-        })
-    }
-
     /// Coerces the operand pair of a numeric binary operator (all except `+`)
     /// with `ToPrimitive` (hint `number`). Like `ToNumeric(lhs)` before
     /// `ToNumeric(rhs)`, it throws for a Symbol left operand before it converts
@@ -1201,6 +1162,22 @@ impl Heap {
             return JsValue::NAN;
         }
         JsValue::from_number(na.powf(nb))
+    }
+
+    /// Coerce relational operands in source order, including for > and >=.
+    pub fn relational_operands(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        lhs: JsValue,
+        rhs: JsValue,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let (a, b) = self.coerce_primitive_pair(invoker, lhs, rhs, PrimitiveHint::Number)?;
+        if a.is_symbol() || b.is_symbol() {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a number",
+            ));
+        }
+        Ok((a, b))
     }
 
     /// Evaluates JavaScript `<` relational comparison.
