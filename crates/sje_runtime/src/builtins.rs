@@ -2649,6 +2649,15 @@ fn array_from(
 ) -> JsResult<JsValue> {
     let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
+    if map_fn.is_some_and(|cb| !heap.is_callable_val(cb)) {
+        return Err(JsError::type_error("Array.from mapper must be callable"));
+    }
+    if src.is_nullish() {
+        return Err(JsError::type_error(
+            "Array.from requires an iterable or array-like value",
+        ));
+    }
+    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let items = if src.is_array() || src.is_string() || src.is_set() || src.is_map() {
         heap.collect_iterable(invoker, src)?
     } else if let Some(oid) = src.as_obj_id() {
@@ -2678,12 +2687,8 @@ fn array_from(
             let len = heap.get_array(out_id).elements.len();
             for i in 0..len {
                 let item = heap.get_array(out_id).elements[i];
-                let mapped = invoker.invoke(
-                    heap,
-                    cb,
-                    JsValue::UNDEFINED,
-                    &[item, JsValue::from_i32(i as i32)],
-                )?;
+                let mapped =
+                    invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_i32(i as i32)])?;
                 heap.get_array_mut(out_id).elements[i] = mapped;
             }
             Ok(())
