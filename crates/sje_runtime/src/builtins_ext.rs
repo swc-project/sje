@@ -196,6 +196,10 @@ fn parse_date_string(s: &str) -> f64 {
     let Ok(year_abs) = dparts[0].parse::<i64>() else {
         return f64::NAN;
     };
+    if sign < 0 && year_abs == 0 {
+        // `-000000` is not a valid expanded year.
+        return f64::NAN;
+    }
     let year = sign * year_abs;
     let month: i64 = if dparts.len() >= 2 {
         match dparts[1].parse::<i64>() {

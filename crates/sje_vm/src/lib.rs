@@ -3706,6 +3706,9 @@ mod tests {
 
         let result = run_js("new Date('2020-01-01T12:34:59.1Z').toISOString()");
         assert_eq!(result, "2020-01-01T12:34:59.100Z");
+
+        let result = run_js("Date.parse('-000000-03-31T00:45Z')");
+        assert_eq!(result, "NaN");
     }
 
     #[test]
