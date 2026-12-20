@@ -254,6 +254,11 @@ pub struct RegExpMatch {
 #[derive(Clone, Debug)]
 pub struct RegExpState {
     pub compiled: Arc<CompiledRegExp>,
+    /// `[[LegacyFeaturesEnabled]]`: `true` if `%RegExp%` itself was the
+    /// `new.target` that created the object. A match by an object without
+    /// legacy features invalidates the legacy static properties of `RegExp`,
+    /// and `RegExp.prototype.compile` rejects the object.
+    pub legacy_features: bool,
 }
 
 #[derive(Debug)]
@@ -3385,6 +3390,7 @@ impl Heap {
             Some(proto),
             ExoticObject::RegExp(Box::new(RegExpState {
                 compiled: compiled.clone(),
+                legacy_features: true,
             })),
         );
         // `lastIndex` is the only own property; the flags and `source` are accessors
@@ -3410,6 +3416,24 @@ impl Heap {
             self.regexp_pristine.instance_shape = Some((shape, slot as usize));
         }
         obj
+    }
+
+    /// Clears `[[LegacyFeaturesEnabled]]` of `oid` if it is a RegExp object.
+    /// The constructor calls this when `new.target` is not `%RegExp%`, for
+    /// example for a subclass instance.
+    pub fn disable_regexp_legacy_features(&mut self, oid: ObjId) {
+        if let Some(ExoticObject::RegExp(state)) = self.get_object_mut(oid).exotic_mut() {
+            state.legacy_features = false;
+        }
+    }
+
+    /// Returns `[[LegacyFeaturesEnabled]]` of `val`, or `None` if `val` is not
+    /// a RegExp object.
+    pub(crate) fn regexp_legacy_features(&self, val: JsValue) -> Option<bool> {
+        match self.get_object(val.as_obj_id()?).exotic() {
+            Some(ExoticObject::RegExp(r)) => Some(r.legacy_features),
+            _ => None,
+        }
     }
 
     /// Returns the compiled RegExp if `val` is a `RegExp` exotic object.
@@ -3445,16 +3469,171 @@ pub(crate) struct RegExpPristine {
     /// `RegExp.prototype` do not change: a change to the kind or the accessor
     /// functions of a property bumps the version.
     accessors_cache: Cell<Option<((u64, u32), PristineAccessors)>>,
+    /// The values of the legacy static properties of `%RegExp%`.
+    pub(crate) legacy: RegExpLegacyStatics,
 }
 
 impl RegExpPristine {
-    /// Returns the recorded built-ins. The collector treats them as roots,
-    /// because user code can remove every other reference to them, for example
-    /// by overwriting the global `RegExp` and `RegExp.prototype.constructor`.
+    /// Returns the recorded built-ins and the strings of the legacy static
+    /// properties. The collector treats them as roots, because user code can
+    /// remove every other reference to them, for example by overwriting the
+    /// global `RegExp` and `RegExp.prototype.constructor`.
     pub(crate) fn gc_roots(&self) -> impl Iterator<Item = JsValue> + '_ {
         [self.exec.1, self.constructor.1, self.species_getter]
             .into_iter()
             .chain(self.flag_getters.iter().map(|&(_, getter)| getter))
+            .chain(
+                [self.legacy.input, self.legacy.last_input]
+                    .into_iter()
+                    .flatten()
+                    .map(JsValue::from_str_id),
+            )
+    }
+}
+
+/// The internal slots of `%RegExp%` behind the legacy static properties
+/// `RegExp.input`, `RegExp.lastMatch`, `RegExp.$1`, and the others, from the
+/// RegExp Legacy Features proposal.
+///
+/// A match records only its input and capture offsets, so that a match stays
+/// cheap. The getters create the strings when they are read.
+#[derive(Debug, Default)]
+pub(crate) struct RegExpLegacyStatics {
+    /// `[[RegExpInput]]`. `None` is the value ~empty~ that a match by a
+    /// RegExp object without legacy features stores.
+    input: Option<StrId>,
+    /// The input of the last match. The other slots are substrings of it.
+    /// `None` is the value ~empty~.
+    last_input: Option<StrId>,
+    /// The UTF-16 offsets of the last match (index 0) and of its captures.
+    captures: Vec<Option<(usize, usize)>>,
+}
+
+/// A legacy static property of `%RegExp%` that holds a part of the last match.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LegacyStatic {
+    /// `RegExp.lastMatch` and `RegExp.$&`.
+    LastMatch,
+    /// `RegExp.lastParen` and `RegExp.$+`.
+    LastParen,
+    /// `RegExp.leftContext` and ``RegExp.$` ``.
+    LeftContext,
+    /// `RegExp.rightContext` and `RegExp.$'`.
+    RightContext,
+    /// `RegExp.$1` to `RegExp.$9`.
+    Paren(usize),
+}
+
+impl Heap {
+    /// Sets the legacy static properties to their initial value, the empty
+    /// String.
+    fn init_regexp_legacy_statics(&mut self) {
+        let empty = self.well_known.empty;
+        let legacy = &mut self.regexp_pristine.legacy;
+        legacy.input = Some(empty);
+        legacy.last_input = Some(empty);
+        legacy.captures.clear();
+        legacy.captures.push(Some((0, 0)));
+    }
+
+    /// The legacy static property step of `RegExpBuiltinExec(R, S)` after a
+    /// match: `UpdateLegacyRegExpStaticProperties` if `R` has legacy
+    /// features, and `InvalidateLegacyRegExpStaticProperties` otherwise. The
+    /// engine has one realm, so the realm check of the proposal always passes.
+    #[inline]
+    fn record_regexp_legacy_match(&mut self, re_oid: ObjId, input_sid: StrId, m: &RegExpMatch) {
+        let enabled = matches!(
+            self.get_object(re_oid).exotic(),
+            Some(ExoticObject::RegExp(state)) if state.legacy_features
+        );
+        let legacy = &mut self.regexp_pristine.legacy;
+        if enabled {
+            legacy.record(input_sid, m);
+        } else {
+            legacy.input = None;
+            legacy.last_input = None;
+        }
+    }
+
+    /// `GetLegacyRegExpStaticProperty(%RegExp%, thisValue, [[RegExpInput]])`.
+    pub(crate) fn regexp_legacy_input(&self, this_val: JsValue) -> JsResult<JsValue> {
+        self.check_regexp_legacy_receiver(this_val)?;
+        self.regexp_pristine
+            .legacy
+            .input
+            .map(JsValue::from_str_id)
+            .ok_or_else(legacy_statics_invalid)
+    }
+
+    /// `GetLegacyRegExpStaticProperty(%RegExp%, thisValue, slot)` for a slot
+    /// that holds a part of the last match.
+    pub(crate) fn regexp_legacy_match_part(
+        &mut self,
+        this_val: JsValue,
+        which: LegacyStatic,
+    ) -> JsResult<JsValue> {
+        self.check_regexp_legacy_receiver(this_val)?;
+        let legacy = &self.regexp_pristine.legacy;
+        let input_sid = legacy.last_input.ok_or_else(legacy_statics_invalid)?;
+        let captures = &legacy.captures;
+        let (start, end) = captures[0].unwrap_or((0, 0));
+        let range = match which {
+            LegacyStatic::LastMatch => Some((start, end)),
+            LegacyStatic::LastParen => captures[1..].last().copied().flatten(),
+            LegacyStatic::LeftContext => Some((0, start)),
+            LegacyStatic::RightContext => Some((end, usize::MAX)),
+            LegacyStatic::Paren(i) => captures.get(i).copied().flatten(),
+        };
+        let Some((start, end)) = range else {
+            return Ok(JsValue::from_str_id(self.well_known.empty));
+        };
+        ensure_heap_input_cache(self, input_sid, false);
+        let end = end.min(borrow_heap_input(self, input_sid, false).len());
+        let sid = alloc_heap_input_slice(self, input_sid, false, start, end);
+        Ok(JsValue::from_str_id(sid))
+    }
+
+    /// `SetLegacyRegExpStaticProperty(%RegExp%, thisValue, [[RegExpInput]], val)`.
+    pub(crate) fn set_regexp_legacy_input(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        this_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        self.check_regexp_legacy_receiver(this_val)?;
+        let sid = self.to_string_checked(invoker, val)?;
+        self.regexp_pristine.legacy.input = Some(sid);
+        Ok(())
+    }
+
+    /// Throws a `TypeError` unless `this_val` is `%RegExp%`, as
+    /// `GetLegacyRegExpStaticProperty` and `SetLegacyRegExpStaticProperty` do.
+    fn check_regexp_legacy_receiver(&self, this_val: JsValue) -> JsResult<()> {
+        if self.regexp_pristine_constructor() == Some(this_val) {
+            return Ok(());
+        }
+        Err(JsError::type_error(
+            "The legacy RegExp static properties are accessible only on RegExp",
+        ))
+    }
+}
+
+/// The `TypeError` for a read of a legacy static property whose value is ~empty~.
+#[cold]
+fn legacy_statics_invalid() -> JsError {
+    JsError::type_error("The legacy RegExp static properties are not available")
+}
+
+impl RegExpLegacyStatics {
+    /// `UpdateLegacyRegExpStaticProperties(%RegExp%, S, ...)` for the match `m`
+    /// on `input_sid`. It reuses the capture buffer, so it does not allocate
+    /// after the first match.
+    #[inline]
+    fn record(&mut self, input_sid: StrId, m: &RegExpMatch) {
+        self.input = Some(input_sid);
+        self.last_input = Some(input_sid);
+        self.captures.clear();
+        self.captures.extend_from_slice(&m.captures);
     }
 }
 
@@ -3717,6 +3896,7 @@ fn record_pristine_builtins(heap: &mut Heap, proto: ObjId, ctor: ObjId) {
     pristine.constructor = (k_ctor, JsValue::from_obj_id(ctor));
     pristine.flag_getters = flag_getters;
     pristine.species_getter = species_getter;
+    heap.init_regexp_legacy_statics();
 }
 
 /// Defines a non-enumerable, configurable built-in getter named `fn_name`.
@@ -4096,7 +4276,9 @@ pub(crate) fn to_length(n: f64) -> u64 {
 }
 
 /// `RegExpBuiltinExec(R, S)` up to the match result: reads `lastIndex`, runs
-/// the matcher, and updates `lastIndex`.
+/// the matcher, and updates `lastIndex`. The caller updates the legacy static
+/// properties with [`Heap::record_regexp_legacy_match`]. A caller that runs
+/// several matches without user code between them records only the last.
 fn regexp_exec_match(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -4129,7 +4311,8 @@ fn read_last_index(
     Ok(to_length(num_res?))
 }
 
-/// `RegExpBuiltinExec(R, S)` after reading `lastIndex`.
+/// `RegExpBuiltinExec(R, S)` after reading `lastIndex`, except the update of
+/// the legacy static properties.
 fn regexp_exec_match_at(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -4204,7 +4387,10 @@ pub(crate) fn regexp_exec(
         .as_regexp(this_val)
         .expect("a RegExp object stays a RegExp object");
     match regexp_exec_match_at(heap, invoker, re_oid, &compiled, input_sid, last_index)? {
-        Some(m) => Ok(build_match_array(heap, &compiled, input_sid, &m)),
+        Some(m) => {
+            heap.record_regexp_legacy_match(re_oid, input_sid, &m);
+            Ok(build_match_array(heap, &compiled, input_sid, &m))
+        }
         None => Ok(JsValue::NULL),
     }
 }
@@ -4223,8 +4409,11 @@ pub(crate) fn regexp_test(
         return res;
     };
     let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
-    let matched = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)?.is_some();
-    Ok(JsValue::from_bool(matched))
+    let matched = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)?;
+    if let Some(m) = &matched {
+        heap.record_regexp_legacy_match(re_oid, input_sid, m);
+    }
+    Ok(JsValue::from_bool(matched.is_some()))
 }
 
 /// Checks that the receiver of `RegExp.prototype.<name>` is an object and
@@ -4262,6 +4451,7 @@ pub(crate) fn match_all_step_builtin(
     let Some(m) = regexp_exec_match(heap, invoker, matcher, compiled, s)? else {
         return Ok((None, true));
     };
+    heap.record_regexp_legacy_match(matcher, s, &m);
     let arr = build_match_array(heap, compiled, s, &m);
     if !global {
         return Ok((Some(arr), true));
@@ -4339,7 +4529,10 @@ fn sym_match_fast(
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     if !compiled.flags.global {
         return match regexp_exec_match(heap, invoker, re_oid, compiled, input_sid)? {
-            Some(m) => Ok(build_match_array(heap, compiled, input_sid, &m)),
+            Some(m) => {
+                heap.record_regexp_legacy_match(re_oid, input_sid, &m);
+                Ok(build_match_array(heap, compiled, input_sid, &m))
+            }
             None => Ok(JsValue::NULL),
         };
     }
@@ -4347,8 +4540,10 @@ fn sym_match_fast(
     set_last_index(heap, invoker, re_oid, JsValue::from_i32(0))?;
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let mut results = Vec::new();
+    let mut last_match = None;
     while let Some(m) = regexp_exec_match(heap, invoker, re_oid, compiled, input_sid)? {
         let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        last_match = Some(m);
         let matched = JsValue::from_str_id(alloc_heap_input_slice(
             heap,
             input_sid,
@@ -4365,6 +4560,11 @@ fn sym_match_fast(
             };
             set_last_index(heap, invoker, re_oid, JsValue::from_number(next as f64))?;
         }
+    }
+    // No user code runs between the matches, so only the last one is
+    // observable in the legacy static properties.
+    if let Some(m) = &last_match {
+        heap.record_regexp_legacy_match(re_oid, input_sid, m);
     }
     if results.is_empty() {
         Ok(JsValue::NULL)
@@ -4431,9 +4631,14 @@ pub fn regexp_sym_search(
     };
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     ensure_heap_input_cache(heap, input_sid, full_unicode);
-    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-    match compiled.exec_at_input(&u16_input, 0) {
+    let matched = {
+        let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+        compiled.exec_at_input(&u16_input, 0)
+    };
+    match matched {
         Some(m) => {
+            let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
+            heap.record_regexp_legacy_match(re_oid, input_sid, &m);
             let su = m.captures[0].map(|(s, _)| s).unwrap_or(0);
             Ok(JsValue::from_number(su as f64))
         }
@@ -4520,9 +4725,12 @@ fn sym_replace_fast(
         }
     }
 
-    if matches.is_empty() {
+    // No user code runs between the matches, so only the last one is
+    // observable in the legacy static properties, also to the replacer.
+    let Some(last_match) = matches.last() else {
         return Ok(JsValue::from_str_id(input_sid));
-    }
+    };
+    heap.record_regexp_legacy_match(re_oid, input_sid, last_match);
 
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let mut out = {
@@ -4754,12 +4962,17 @@ fn sym_split_fast(
         Cow::Borrowed(compiled)
     };
 
+    // The splitter is a new `%RegExp%` object, so each of its matches updates
+    // the legacy static properties.
     if input_len == 0 {
         let matched = {
             let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-            non_sticky.exec_at_input(&u16_input, 0).is_some()
+            non_sticky.exec_at_input(&u16_input, 0)
         };
-        let parts = if matched {
+        if let Some(m) = &matched {
+            heap.regexp_pristine.legacy.record(input_sid, m);
+        }
+        let parts = if matched.is_some() {
             Vec::new()
         } else {
             vec![JsValue::from_str_id(heap.well_known.empty)]
@@ -4782,6 +4995,7 @@ fn sym_split_fast(
         if su == input_len && eu == input_len {
             break;
         }
+        heap.regexp_pristine.legacy.record(input_sid, &m);
         if su == eu && eu == last_end {
             // Advance by one code unit / code point to avoid empty split at `last_end`.
             let u16_input = borrow_heap_input(heap, input_sid, full_unicode);

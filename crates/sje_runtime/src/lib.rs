@@ -1739,6 +1739,17 @@ mod tests {
         .unwrap();
         assert_eq!(match_index(&mut reuse_heap, r1_gu), 2);
 
+        // The legacy static properties of `RegExp` keep the input of the last
+        // match alive, so match another string before the collection.
+        let re_plain = reuse_heap.alloc_regexp("b", "").unwrap();
+        let other = reuse_heap.alloc_string("b".to_owned());
+        regexp::regexp_exec(
+            &mut reuse_heap,
+            &mut NoopInvoker,
+            JsValue::from_obj_id(re_plain),
+            &[JsValue::from_str_id(other)],
+        )
+        .unwrap();
         let k_last = reuse_heap.intern("lastIndex");
         reuse_heap.set_object_prop(re_g, k_last, JsValue::from_i32(0));
         reuse_heap.set_object_prop(re_gu, k_last, JsValue::from_i32(0));
