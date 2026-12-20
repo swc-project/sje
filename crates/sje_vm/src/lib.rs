@@ -324,6 +324,35 @@ mod tests {
     }
 
     #[test]
+    fn console_operations() {
+        let out = run_js("Object.prototype.toString.call(console)");
+        assert_eq!(out, "[object console]");
+
+        let out = run_js(
+            "console.group('g'); console.groupCollapsed(); console.debug('x'); console.groupEnd(); console.dir({a:1}); console.groupEnd(); console.dirxml('y')",
+        );
+        assert_eq!(out, "g\n    x\n  { a: 1 }\ny");
+
+        let out = run_js(
+            "console.count(); console.count(); console.count('x'); console.countReset(); console.count()",
+        );
+        assert_eq!(out, "default: 1\ndefault: 2\nx: 1\ndefault: 1");
+
+        let out = run_js("console.time('t'); console.timeLog('t'); console.timeEnd('t')");
+        assert_eq!(out.lines().count(), 2);
+        assert!(
+            out.lines()
+                .all(|line| line.starts_with("t: ") && line.ends_with("ms"))
+        );
+
+        let out = run_js("console.table([42])");
+        assert!(out.contains("42"));
+
+        let out = run_js("console.clear(); console.trace('m')");
+        assert!(out.starts_with("Trace"));
+    }
+
+    #[test]
     fn math_hypot() {
         let result = run_js("Math.abs(Math.hypot(1e308, 1e308) / 1e308 - Math.SQRT2) < 1e-15");
         assert_eq!(result, "true");

@@ -149,15 +149,28 @@ fn install_console(heap: &mut Heap) {
     heap.install_methods(
         obj,
         &[
+            ("clear", 0, console_clear),
+            ("count", 0, console_count),
+            ("countReset", 0, console_count_reset),
+            ("debug", 0, console_log),
+            ("dir", 1, console_dir),
+            ("dirxml", 0, console_log),
+            ("group", 0, console_group),
+            ("groupCollapsed", 0, console_group),
+            ("groupEnd", 0, console_group_end),
+            ("table", 1, console_table),
+            ("timeLog", 0, console_time_log),
+            ("trace", 0, console_trace),
             ("log", 0, console_log),
             ("info", 0, console_log),
             ("warn", 0, console_warn),
-            ("error", 0, console_error),
+            ("error", 0, console_warn),
             ("assert", 1, console_assert),
             ("time", 1, console_time),
             ("timeEnd", 1, console_time_end),
         ],
     );
+    crate::temporal::define_to_string_tag(heap, obj, "console");
     heap.set_global("console", JsValue::from_obj_id(obj));
 }
 
@@ -1129,18 +1142,33 @@ fn format_console_args(heap: &Heap, args: &[JsValue]) -> String {
     line
 }
 
+fn console_line(heap: &mut Heap, mut line: String, stderr: bool) {
+    if heap.console_groups > 0 {
+        line.insert_str(0, &"  ".repeat(heap.console_groups));
+    }
+    if let Some(buf) = &mut heap.captured_output {
+        buf.push(line);
+    } else if stderr {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+}
+
+fn console_label(heap: &Heap, args: &[JsValue]) -> String {
+    args.first()
+        .filter(|v| !v.is_undefined())
+        .map(|&v| heap.value_to_string(v))
+        .unwrap_or_else(|| "default".to_owned())
+}
+
 fn console_log(
     heap: &mut Heap,
     _: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let line = format_console_args(heap, args);
-    if let Some(buf) = &mut heap.captured_output {
-        buf.push(line);
-    } else {
-        println!("{line}");
-    }
+    console_line(heap, format_console_args(heap, args), false);
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1150,27 +1178,98 @@ fn console_warn(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let line = format_console_args(heap, args);
-    if let Some(buf) = &mut heap.captured_output {
-        buf.push(line);
-    } else {
-        eprintln!("{line}");
-    }
+    console_line(heap, format_console_args(heap, args), true);
     Ok(JsValue::UNDEFINED)
 }
 
-fn console_error(
+fn console_dir(
     heap: &mut Heap,
     _: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let line = format_console_args(heap, args);
-    if let Some(buf) = &mut heap.captured_output {
-        buf.push(line);
+    console_line(
+        heap,
+        heap.format_console_value(args.first().copied().unwrap_or(JsValue::UNDEFINED), 0),
+        false,
+    );
+    Ok(JsValue::UNDEFINED)
+}
+
+fn console_trace(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let line = if args.is_empty() {
+        "Trace".to_owned()
     } else {
-        eprintln!("{line}");
+        format!("Trace: {}", format_console_args(heap, args))
+    };
+    console_line(heap, line, true);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn console_group(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if !args.is_empty() {
+        console_line(heap, format_console_args(heap, args), false);
     }
+    heap.console_groups += 1;
+    Ok(JsValue::UNDEFINED)
+}
+
+fn console_group_end(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    heap.console_groups = heap.console_groups.saturating_sub(1);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn console_clear(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    use std::io::IsTerminal;
+    heap.console_groups = 0;
+    if heap.captured_output.is_none() && std::io::stdout().is_terminal() {
+        print!("\x1b[2J\x1b[H");
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn console_count(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let label = console_label(heap, args);
+    let count = heap.console_counts.entry(label.clone()).or_default();
+    *count += 1;
+    let line = format!("{label}: {count}");
+    console_line(heap, line, false);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn console_count_reset(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let label = console_label(heap, args);
+    heap.console_counts.remove(&label);
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1180,9 +1279,8 @@ fn console_assert(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let cond = heap.to_boolean(args.first().copied().unwrap_or(JsValue::FALSE));
-    if !cond {
-        let rest = if args.len() > 1 {
+    if !heap.to_boolean(args.first().copied().unwrap_or(JsValue::FALSE)) {
+        let line = if args.len() > 1 {
             format!(
                 "Assertion failed: {}",
                 format_console_args(heap, &args[1..])
@@ -1190,11 +1288,7 @@ fn console_assert(
         } else {
             "Assertion failed".to_owned()
         };
-        if let Some(buf) = &mut heap.captured_output {
-            buf.push(rest);
-        } else {
-            eprintln!("{rest}");
-        }
+        console_line(heap, line, true);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1205,12 +1299,36 @@ fn console_time(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let label = args
-        .first()
-        .copied()
-        .map(|v| heap.value_to_string(v))
-        .unwrap_or_else(|| "default".to_owned());
-    heap.timers.insert(label, Instant::now());
+    let label = console_label(heap, args);
+    heap.timers.entry(label).or_insert_with(Instant::now);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn print_timer(heap: &mut Heap, args: &[JsValue], end: bool) {
+    let label = console_label(heap, args);
+    let start = if end {
+        heap.timers.remove(&label)
+    } else {
+        heap.timers.get(&label).copied()
+    };
+    if let Some(start) = start {
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut line = format!("{label}: {ms:.3}ms");
+        if !end && args.len() > 1 {
+            line.push(' ');
+            line.push_str(&format_console_args(heap, &args[1..]));
+        }
+        console_line(heap, line, false);
+    }
+}
+
+fn console_time_log(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    print_timer(heap, args, false);
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1220,19 +1338,42 @@ fn console_time_end(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let label = args
-        .first()
-        .copied()
-        .map(|v| heap.value_to_string(v))
-        .unwrap_or_else(|| "default".to_owned());
-    if let Some(start) = heap.timers.remove(&label) {
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let line = format!("{label}: {ms:.3}ms");
-        if let Some(buf) = &mut heap.captured_output {
-            buf.push(line);
-        } else {
-            println!("{line}");
+    print_timer(heap, args, true);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn console_table(
+    heap: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(id) = value.as_arr_id() {
+        console_line(heap, "(index) | Values".to_owned(), false);
+        for i in 0..heap.get_array(id).elements.len() {
+            let element = heap.get_array(id).elements[i];
+            if !element.is_empty() {
+                console_line(
+                    heap,
+                    format!("{i} | {}", heap.format_console_value(element, 0)),
+                    false,
+                );
+            }
         }
+    } else if let Some(id) = value.as_obj_id() {
+        console_line(heap, "(index) | Values".to_owned(), false);
+        for key in heap.object_own_keys(id) {
+            let element = heap.get_object_prop(id, key);
+            let line = format!(
+                "{} | {}",
+                heap.get_str(key),
+                heap.format_console_value(element, 0)
+            );
+            console_line(heap, line, false);
+        }
+    } else {
+        console_line(heap, heap.format_console_value(value, 0), false);
     }
     Ok(JsValue::UNDEFINED)
 }
