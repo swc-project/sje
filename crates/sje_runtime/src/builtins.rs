@@ -691,12 +691,22 @@ fn global_is_finite(
 
 fn global_parse_int(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let raw = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let mut s = raw.trim_start();
+    let raw =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let mut radix = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => {
+            let mark = heap.push_gc_roots(&[JsValue::from_str_id(raw)]);
+            let result = heap.to_number_checked(invoker, v);
+            heap.truncate_gc_roots(mark);
+            sje_value::to_int32(result?)
+        }
+        _ => 0,
+    };
+    let mut s = heap.get_str(raw).trim_start();
     let neg = if let Some(rest) = s.strip_prefix('-') {
         s = rest;
         true
@@ -705,11 +715,6 @@ fn global_parse_int(
         false
     } else {
         false
-    };
-
-    let mut radix = match args.get(1).copied() {
-        Some(v) if !v.is_undefined() => heap.to_int32_val(v),
-        _ => 0,
     };
 
     if radix == 0 {
@@ -725,6 +730,13 @@ fn global_parse_int(
         }
     } else if !(2..=36).contains(&radix) {
         return Ok(JsValue::NAN);
+    }
+
+    if radix == 10 {
+        // Round the complete decimal prefix once, including integers beyond 2^53.
+        let end = s.bytes().take_while(u8::is_ascii_digit).count();
+        let value = s[..end].parse::<f64>().unwrap_or(f64::NAN);
+        return Ok(JsValue::from_number(if neg { -value } else { value }));
     }
 
     let radix_u32 = radix as u32;

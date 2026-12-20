@@ -1700,6 +1700,21 @@ mod tests {
 
     #[test]
     fn decimal_number_strings() {
+        let out = run_js("let r=10; parseInt({toString(){r=2;return '10'}},{valueOf(){return r}})");
+        assert_eq!(out, "2");
+
+        let out = run_js_err("parseInt({toString(){throw new RangeError()}})");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err("Number.parseInt('10', Symbol())");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("parseInt('1234567890123456789abc', 10)");
+        assert_eq!(out, "1234567890123456800");
+
+        let out = run_js("Object.is(parseInt('-0.5'), -0)");
+        assert_eq!(out, "true");
+
         assert_eq!(run_js("isNaN({ valueOf() { return 5; } })"), "false");
 
         assert_eq!(run_js("isFinite(new Date(0))"), "true");
