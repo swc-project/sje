@@ -4361,6 +4361,43 @@ mod tests {
         );
     }
 
+    /// Runs `expr` and returns the name of the error it throws, or `none`.
+    fn run_error_name(expr: &str) -> String {
+        run_js(&format!(
+            "try {{ {expr}; 'none'; }} catch (e) {{ e.name; }}"
+        ))
+    }
+
+    #[test]
+    fn atomics_argument_validation() {
+        let poison = "{ valueOf() { throw new Error('coerced'); } }";
+        assert_eq!(
+            run_error_name(&format!(
+                "Atomics.wait(new Float64Array(new SharedArrayBuffer(8)), {poison}, 0, 0)"
+            )),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_error_name(&format!(
+                "Atomics.notify(new Int16Array(new SharedArrayBuffer(8)), {poison})"
+            )),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_error_name(&format!("Atomics.wait(new Int32Array(4), {poison}, 0, 0)")),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_error_name(&format!(
+                "Atomics.waitAsync(new Int32Array(4), {poison}, 0, 0)"
+            )),
+            "TypeError"
+        );
+    }
+
     #[test]
     fn typed_array_compare_fn() {
         assert_eq!(run_js_err("new Uint8Array(0).toSorted(null)"), "TypeError");

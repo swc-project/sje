@@ -3896,13 +3896,41 @@ fn validate_atomic_access(
     invoker: &mut dyn JsInvoker,
     args: &[JsValue],
 ) -> JsResult<(ObjId, TypedArrayKind, usize)> {
+    let (oid, kind, len) = validate_integer_typed_array(heap, args, false)?;
+    let idx = validate_atomic_index(heap, invoker, args, len)?;
+    Ok((oid, kind, idx))
+}
+
+/// ECMA-262 25.4.3.1 `ValidateIntegerTypedArray(args[0], waitable)`. A waitable
+/// array must be an `Int32Array` or a `BigInt64Array`.
+fn validate_integer_typed_array(
+    heap: &Heap,
+    args: &[JsValue],
+    waitable: bool,
+) -> JsResult<(ObjId, TypedArrayKind, usize)> {
     let ta_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let (oid, kind, len) = require_ta(heap, ta_val)?;
+    if waitable && !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+        return Err(JsError::type_error(
+            "Atomics operation requires an Int32Array or BigInt64Array",
+        ));
+    }
     if !kind.is_integer_atomic() {
         return Err(JsError::type_error(
             "Atomics operation requires an integer TypedArray",
         ));
     }
+    Ok((oid, kind, len))
+}
+
+/// Converts `args[1]` to an index below `len` (ECMA-262 25.4.3.2
+/// `ValidateAtomicAccess`).
+fn validate_atomic_index(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    len: usize,
+) -> JsResult<usize> {
     let idx = parse_byte_len(
         heap,
         invoker,
@@ -3911,6 +3939,31 @@ fn validate_atomic_access(
     if idx >= len {
         return Err(JsError::range_error("Atomics index out of bounds"));
     }
+    Ok(idx)
+}
+
+/// Validates the arguments of `Atomics.wait` and `Atomics.waitAsync` up to the
+/// index (ECMA-262 25.4.3.14 `DoWait` steps 1-4): the array must be waitable and
+/// backed by a `SharedArrayBuffer`.
+fn validate_wait_access(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+) -> JsResult<(ObjId, TypedArrayKind, usize)> {
+    let (oid, kind, len) = validate_integer_typed_array(heap, args, true)?;
+    let buf_oid = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => ta.buffer,
+        _ => unreachable!(),
+    };
+    if !matches!(
+        heap.get_object(buf_oid).exotic(),
+        Some(ExoticObject::ArrayBuffer(ab)) if ab.shared
+    ) {
+        return Err(JsError::type_error(
+            "Atomics.wait requires a SharedArrayBuffer",
+        ));
+    }
+    let idx = validate_atomic_index(heap, invoker, args, len)?;
     Ok((oid, kind, idx))
 }
 
@@ -4150,25 +4203,7 @@ fn atomics_wait(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
-    if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
-        return Err(JsError::type_error(
-            "Atomics.wait requires an Int32Array or BigInt64Array",
-        ));
-    }
-    let buf_oid = match heap.get_object(oid).exotic() {
-        Some(ExoticObject::TypedArray(ta)) => ta.buffer,
-        _ => unreachable!(),
-    };
-    let is_shared = matches!(
-        heap.get_object(buf_oid).exotic(),
-        Some(ExoticObject::ArrayBuffer(ab)) if ab.shared
-    );
-    if !is_shared {
-        return Err(JsError::type_error(
-            "Atomics.wait requires a SharedArrayBuffer",
-        ));
-    }
+    let (oid, kind, idx) = validate_wait_access(heap, invoker, args)?;
     let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let exp_i64 = if kind == TypedArrayKind::BigInt64 {
         bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, expected)?)
@@ -4206,25 +4241,11 @@ fn atomics_wait_async(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
-    if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
-        return Err(JsError::type_error(
-            "Atomics.waitAsync requires an Int32Array or BigInt64Array",
-        ));
-    }
+    let (oid, kind, idx) = validate_wait_access(heap, invoker, args)?;
     let (buf_oid, ta_byte_offset) = match heap.get_object(oid).exotic() {
         Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
         _ => unreachable!(),
     };
-    let is_shared = matches!(
-        heap.get_object(buf_oid).exotic(),
-        Some(ExoticObject::ArrayBuffer(ab)) if ab.shared
-    );
-    if !is_shared {
-        return Err(JsError::type_error(
-            "Atomics.waitAsync requires a SharedArrayBuffer",
-        ));
-    }
     let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let exp_i64 = if kind == TypedArrayKind::BigInt64 {
         bigint_to_i64_wrap(&heap.to_bigint_checked(invoker, expected)?)
@@ -4294,12 +4315,8 @@ fn atomics_notify(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
-    if !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
-        return Err(JsError::type_error(
-            "Atomics.notify requires an Int32Array or BigInt64Array",
-        ));
-    }
+    let (oid, kind, len) = validate_integer_typed_array(heap, args, true)?;
+    let idx = validate_atomic_index(heap, invoker, args, len)?;
     let count = match args.get(2).copied() {
         None => usize::MAX,
         Some(v) if v.is_undefined() => usize::MAX,
