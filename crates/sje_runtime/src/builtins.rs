@@ -451,21 +451,16 @@ fn install_function_methods(heap: &mut Heap) {
     heap.function_methods.insert(k_call, call_id);
     heap.function_methods.insert(k_apply, apply_id);
     heap.function_methods.insert(k_bind, bind_id);
-    for (key, value) in [
-        (heap.well_known.length, JsValue::from_i32(0)),
-        (heap.well_known.name, JsValue::from_str_id(heap.intern(""))),
-    ] {
-        let _ = heap.object_define_own_property(
-            proto,
-            PropKey::Str(key),
-            Some(value),
-            Some(false),
-            None,
-            None,
-            Some(false),
-            Some(true),
-        );
-    }
+    let call = heap.register_native_fn("", 0, |_, _, _, _| Ok(JsValue::UNDEFINED));
+    heap.init_builtin_function(
+        proto,
+        NativeCallSlots {
+            call,
+            construct: None,
+            is_constructor: false,
+        },
+        None,
+    );
 
     let fn_ctor_obj = heap.alloc_object();
     let call_fn = heap.register_native_fn("Function", 1, builtin_function_ctor);

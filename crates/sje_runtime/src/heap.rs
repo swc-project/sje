@@ -2674,8 +2674,9 @@ impl Heap {
     /// Makes `ctor` a built-in function object with the native behavior in
     /// `slots`.
     ///
-    /// The object gets `Function.prototype` as its `[[Prototype]]` and own
-    /// `length` and `name` properties from the arity and name of `slots.call`.
+    /// The object gets own `length` and `name` properties from `slots.call`.
+    /// Its `[[Prototype]]` is `Function.prototype`, except for
+    /// `Function.prototype` itself, which inherits from `Object.prototype`.
     /// When `proto` is given, `ctor.prototype` and `proto.constructor` link the
     /// two objects with the attributes of built-in constructors.
     pub fn init_builtin_function(
@@ -2685,7 +2686,9 @@ impl Heap {
         proto: Option<ObjId>,
     ) {
         self.get_object_mut(ctor).rare_mut().native_call = Some(slots);
-        self.set_object_prototype(ctor, Some(self.protos.function_proto));
+        if ctor != self.protos.function_proto {
+            self.set_object_prototype(ctor, Some(self.protos.function_proto));
+        }
         let entry = self.native_fn(slots.call);
         let props = [
             (
