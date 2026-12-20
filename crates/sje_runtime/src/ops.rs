@@ -1349,6 +1349,11 @@ impl Heap {
         let mut is_own = true;
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
+            if obj.has_exotic()
+                && let Some(cell) = self.mapped_argument_cell(oid, pkey)
+            {
+                return Ok(self.get_upvalue(cell));
+            }
             let found = match pkey {
                 PropKey::Str(key) => {
                     if let Some(dict) = obj.dict() {
@@ -1425,8 +1430,9 @@ impl Heap {
         dst_oid: ObjId,
         src_val: JsValue,
     ) -> JsResult<()> {
-        let Some(src_oid) = src_val.as_obj_id() else {
-            return Ok(());
+        let Some(src_oid) = src_val.as_obj_id().filter(|&oid| !self.is_proxy_obj(oid)) else {
+            // Proxies, arrays, functions, and strings take the generic path.
+            return self.copy_data_properties_excluding(invoker, dst_oid, src_val, &[]);
         };
         self.module_namespace_evaluate(invoker, src_oid, None)?;
         let keys = self.object_own_all_keys_mut(src_oid);
@@ -1466,9 +1472,9 @@ impl Heap {
     /// `dst_oid` per ECMA-262 `CopyDataProperties(dst, src, excluded)`, skipping the
     /// keys in `excluded`.
     ///
-    /// This creates the rest object of an object destructuring pattern. Unlike
-    /// [`Heap::copy_data_properties`], it also reads proxies, arrays, functions, and
-    /// strings, and it never reads an excluded property.
+    /// This creates the rest object of an object destructuring pattern, and it never
+    /// reads an excluded property. It also reads proxies, arrays, functions, and
+    /// strings.
     pub fn copy_data_properties_excluding(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -2117,6 +2123,13 @@ impl Heap {
         if self.is_module_namespace(obj_id) {
             // `[[Set]]` of a module namespace object always fails.
             return Ok(false);
+        }
+        // A mapped index of an arguments object is a writable data property, and its
+        // parameter holds its value (ECMA-262 10.4.4.4 [[Set]]).
+        if receiver == JsValue::from_obj_id(obj_id)
+            && let Some(cell) = self.mapped_argument_cell(obj_id, pkey)
+        {
+            self.set_upvalue(cell, value);
         }
         if let PropKey::Str(key) = pkey
             && matches!(

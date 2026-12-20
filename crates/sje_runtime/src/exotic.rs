@@ -426,6 +426,8 @@ pub enum ExoticObject {
     /// `[[SymbolData]]`, or `[[BigIntData]]` internal slot. A `String` wrapper is also a
     /// String exotic object (ECMA-262 10.4.3) with read-only own index properties.
     PrimitiveWrapper(JsValue),
+    /// The `[[ParameterMap]]` of a mapped arguments object (ECMA-262 10.4.4).
+    MappedArguments(Box<crate::arguments::MappedArgumentsState>),
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.

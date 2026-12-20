@@ -1642,14 +1642,17 @@ impl Heap {
     /// Returns whether `oid` is a non-`Proxy` object whose own properties all follow
     /// the ordinary object rules, so that its integrity flags describe them fully.
     fn has_ordinary_own_props(&self, oid: ObjId) -> bool {
-        !matches!(
-            self.get_object(oid).exotic(),
-            Some(
-                ExoticObject::Proxy(_)
-                    | ExoticObject::TypedArray(_)
-                    | ExoticObject::ModuleNamespace(_)
+        // Freezing or sealing a mapped arguments object must remove its mappings, so it
+        // uses `[[DefineOwnProperty]]`.
+        !self.has_argument_mappings(oid)
+            && !matches!(
+                self.get_object(oid).exotic(),
+                Some(
+                    ExoticObject::Proxy(_)
+                        | ExoticObject::TypedArray(_)
+                        | ExoticObject::ModuleNamespace(_)
+                )
             )
-        )
     }
 
     /// Runs `[[IsExtensible]]` on the object `target`.
@@ -2600,6 +2603,10 @@ impl Heap {
             }
             let is_accessor = get.is_some() || set.is_some();
             if let Some(oid) = target.as_obj_id() {
+                if let Some(cell) = self.mapped_argument_cell(oid, key) {
+                    return self
+                        .mapped_arguments_define_own_property(invoker, oid, key, cell, desc);
+                }
                 return self.object_define_own_property_invoker(
                     invoker,
                     oid,
@@ -2985,8 +2992,12 @@ impl Heap {
 pub fn install_proxy_and_reflect(heap: &mut Heap) {
     // --- Proxy ---
     let proxy_ctor = heap.alloc_object();
-    let ctor_fn = heap.register_native_fn("Proxy", 2, proxy_ctor_fn);
-    heap.init_builtin_function(proxy_ctor, NativeCallSlots::constructor(ctor_fn), None);
+    let slots = NativeCallSlots {
+        call: heap.register_native_fn("Proxy", 2, proxy_call_fn),
+        construct: Some(heap.register_native_fn("Proxy", 2, proxy_ctor_fn)),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(proxy_ctor, slots, None);
     install_method(heap, proxy_ctor, "revocable", 2, proxy_revocable);
     heap.set_global("Proxy", JsValue::from_obj_id(proxy_ctor));
 
@@ -3016,7 +3027,17 @@ pub fn install_proxy_and_reflect(heap: &mut Heap) {
     );
     let sym_tag = heap.well_known_symbols.to_string_tag;
     let tag_v = JsValue::from_str_id(heap.intern("Reflect"));
-    heap.set_object_symbol_prop(reflect, sym_tag, tag_v);
+    heap.object_define_own_property(
+        reflect,
+        PropKey::Sym(sym_tag),
+        Some(tag_v),
+        Some(false),
+        None,
+        None,
+        Some(false),
+        Some(true),
+    )
+    .expect("built-in property can be defined");
     heap.set_global("Reflect", JsValue::from_obj_id(reflect));
 }
 
@@ -3037,12 +3058,7 @@ fn make_proxy_obj(heap: &mut Heap, target: JsValue, handler: JsValue) -> JsResul
             "Cannot create proxy with a non-object as target or handler",
         ));
     }
-    if let Some(toid) = target.as_obj_id() {
-        heap.proxy_parts(toid)?;
-    }
-    if let Some(hoid) = handler.as_obj_id() {
-        heap.proxy_parts(hoid)?;
-    }
+    // A revoked proxy is a valid target or handler (ECMA-262 ProxyCreate).
     let is_callable = heap.is_callable_val(target);
     let is_constructor = is_callable && heap.is_constructor_val(target);
     let proto = heap.protos.object_proto;
@@ -3056,6 +3072,16 @@ fn make_proxy_obj(heap: &mut Heap, target: JsValue, handler: JsValue) -> JsResul
             is_constructor,
         })),
     ))
+}
+
+/// `Proxy` called as a function, which ECMA-262 forbids.
+fn proxy_call_fn(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error("Constructor Proxy requires 'new'"))
 }
 
 fn proxy_ctor_fn(
@@ -3086,6 +3112,23 @@ fn proxy_revocable(
             is_constructor: false,
         },
     );
+    // The revocation function is an anonymous built-in function.
+    for (key, value) in [
+        (heap.well_known.length, JsValue::from_i32(0)),
+        (heap.well_known.name, JsValue::from_str_id(heap.intern(""))),
+    ] {
+        heap.object_define_own_property(
+            revoke_fn,
+            PropKey::Str(key),
+            Some(value),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(true),
+        )
+        .expect("built-in property can be defined");
+    }
     let res = heap.alloc_object_with_capacity(2);
     let k_proxy = heap.intern("proxy");
     let k_revoke = heap.intern("revoke");

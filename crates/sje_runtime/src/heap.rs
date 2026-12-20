@@ -1762,6 +1762,9 @@ pub struct Heap {
     /// The first `state` of the `for-in` loop whose keys [`Heap::for_in_keys`] collected
     /// last. The `ForInHas` instruction reads it at the first key of the loop.
     pub for_in_initial_state: JsValue,
+    /// The `%ThrowTypeError%` function: the accessor of `Function.prototype.caller`,
+    /// `Function.prototype.arguments`, and `callee` of unmapped arguments objects.
+    pub(crate) throw_type_error: Option<NativeFnId>,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -2069,6 +2072,7 @@ impl Heap {
             for_in_no_index_shapes: [ShapeTable::EMPTY_SHAPE_ID; 4],
             for_in_no_index_shapes_next: 0,
             for_in_initial_state: JsValue::TRUE,
+            throw_type_error: None,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -4171,6 +4175,13 @@ impl Heap {
     /// Writes a raw own data slot on `obj_id` bypassing writability/extensibility
     /// checks (used internally by `Object.defineProperty` and object initialization).
     pub fn force_set_own_raw_value(&mut self, obj_id: ObjId, key: PropKey, value: JsValue) {
+        // The parameter of a mapped index of an arguments object holds the value of the
+        // property (ECMA-262 10.4.4).
+        if self.get_object(obj_id).has_exotic()
+            && let Some(cell) = self.mapped_argument_cell(obj_id, key)
+        {
+            self.set_upvalue(cell, value);
+        }
         match key {
             PropKey::Str(s) => {
                 let obj = self.get_object(obj_id);
@@ -4770,6 +4781,11 @@ impl Heap {
     /// resolving live forwarding bindings for ES module namespace objects.
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
+        if obj.has_exotic()
+            && let Some(cell) = self.mapped_argument_cell(obj_id, key)
+        {
+            return Some(self.get_upvalue(cell));
+        }
         match key {
             PropKey::Str(s) => if let Some(dict) = obj.dict() {
                 dict.get(&s).copied()
@@ -5127,6 +5143,9 @@ impl Heap {
                 attrs.remove(&PropKey::Str(key));
             }
         }
+        if self.get_object(obj_id).has_exotic() {
+            self.unmap_argument(obj_id, PropKey::Str(key));
+        }
         self.bump_proto_set_version();
         true
     }
@@ -5147,20 +5166,30 @@ impl Heap {
         self.sync_object_view(obj_id);
     }
 
-    /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in insertion order.
+    /// Returns all own string keys of `obj_id` (enumerable and non-enumerable) in the
+    /// order of ECMA-262 `OrdinaryOwnPropertyKeys`: array index keys in ascending
+    /// order, then the other keys in insertion order.
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
         if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
             return self.module_export_names(obj_id).to_vec();
         }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            order.clone()
-        } else {
-            self.shapes.get(obj.shape_id).keys.clone()
+            let mut keys = order.clone();
+            self.sort_index_keys_first(&mut keys);
+            return keys;
         }
+        let mut keys = self.shapes.get(obj.shape_id).keys.clone();
+        let is_index =
+            |k: StrId| crate::proxy_reflect::parse_canonical_array_index(self.get_str(k)).is_some();
+        if self.shapes.has_index_key(obj.shape_id, is_index) {
+            self.sort_index_keys_first(&mut keys);
+        }
+        keys
     }
 
-    /// Returns own enumerable string keys of `obj_id` in insertion order.
+    /// Returns own enumerable string keys of `obj_id` in the order of
+    /// [`Heap::object_own_all_keys`].
     pub fn object_own_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let all = self.object_own_all_keys(obj_id);
         if self.is_deferred_module_namespace(obj_id) {
@@ -6008,6 +6037,15 @@ impl Heap {
                                         worklist.push(JsValue::from_obj_id(ta.buffer));
                                     }
                                     ExoticObject::Date(_) | ExoticObject::Temporal(_) => {}
+                                    ExoticObject::MappedArguments(state) => {
+                                        for &uv in state.cells.iter().flatten() {
+                                            if marked.upvals.insert(uv.0)
+                                                && self.upvalue_live[uv.index()]
+                                            {
+                                                worklist.push(self.upvalues[uv.index()].value);
+                                            }
+                                        }
+                                    }
                                     ExoticObject::PrimitiveWrapper(prim) => {
                                         worklist.push(*prim);
                                     }

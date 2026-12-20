@@ -620,6 +620,7 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
     let hdr1 = u64::from(f.is_generator)
         | (u64::from(f.is_async) << 8)
         | (u64::from(f.uses_arguments) << 16)
+        | (u64::from(f.mapped_arguments) << 17)
         | ((f.num_regs as u64) << 24)
         | ((f.num_local_cells as u64) << 40);
     w.write_u64_at(0, hdr0);
@@ -776,7 +777,8 @@ unsafe fn write_function_proto(
             is_arrow: prefix[7] != 0,
             is_generator: prefix[8] != 0,
             is_async: prefix[9] != 0,
-            uses_arguments: prefix[10] != 0,
+            uses_arguments: prefix[10] & 1 != 0,
+            mapped_arguments: prefix[10] & 2 != 0,
             strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
             is_method: prefix[6] & IS_METHOD_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
@@ -3296,6 +3298,7 @@ mod tests {
             assert_eq!(dec.is_generator, orig.is_generator);
             assert_eq!(dec.is_async, orig.is_async);
             assert_eq!(dec.uses_arguments, orig.uses_arguments);
+            assert_eq!(dec.mapped_arguments, orig.mapped_arguments);
             assert_eq!(dec.strict, orig.strict);
             assert_eq!(dec.is_method, orig.is_method);
             assert_eq!(dec.num_regs, orig.num_regs);
@@ -3320,6 +3323,7 @@ mod tests {
             is_async: true,
             is_method: true,
             uses_arguments: true,
+            mapped_arguments: false,
             strict: true,
             num_regs: 16,
             num_local_cells: 3,
@@ -4771,6 +4775,7 @@ mod tests {
             is_async: false,
             is_method: false,
             uses_arguments: false,
+            mapped_arguments: false,
             strict: false,
             num_regs: 4,
             num_local_cells: 0,
@@ -4794,6 +4799,7 @@ mod tests {
             is_async: true,
             is_method: false,
             uses_arguments: true,
+            mapped_arguments: false,
             strict: false,
             num_regs: 0x7788,
             num_local_cells: 0x99aa,

@@ -815,6 +815,11 @@ pub struct FunctionProto {
     pub is_method: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
+    /// Whether the arguments object of this function is a mapped arguments object
+    /// (ECMA-262 CreateMappedArgumentsObject). The function is then non-strict and has a
+    /// simple parameter list. Each parameter in [`Self::captured_params`] whose index is
+    /// below the argument count is mapped to its local cell.
+    pub mapped_arguments: bool,
     /// Whether this function is strict mode code. A failed assignment in strict mode code
     /// throws (ECMA-262 PutValue).
     pub strict: bool,
