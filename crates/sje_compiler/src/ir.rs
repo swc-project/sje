@@ -444,6 +444,18 @@ pub enum Instr {
         dst: u16,
         obj: u16,
     } = 63,
+    /// Sets `state` to a falsy value when the `for-in` statement over `obj` must skip
+    /// `key`, the key at index `idx` of the array from [`Instr::ObjectKeys`], because
+    /// its property was deleted before the loop reached it, and to a truthy value
+    /// otherwise. The loop keeps no other value in `state`. At the first key (`idx` is
+    /// `0`), the instruction ignores `state` and takes the state that the loop's
+    /// `ObjectKeys` chose.
+    ForInHas {
+        state: u16,
+        obj: u16,
+        key: u16,
+        idx: u16,
+    } = 230,
     /// Sets the `[[Prototype]]` of the ordinary object `obj` to `proto` when `proto` is an
     /// object or `null`. Does nothing for other values.
     SetProto {
@@ -659,6 +671,13 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
     } = 70,
+    /// `new callee(...args)`: constructs `callee` with the elements of the array in
+    /// `args_arr` as the arguments. A `new` expression with a spread argument emits it.
+    ConstructSpread {
+        dst: u16,
+        callee: u16,
+        args_arr: u16,
+    } = 250,
     Return {
         val: u16,
     } = 71,

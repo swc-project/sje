@@ -1259,6 +1259,32 @@ pub enum FnNameSlot {
     Removed,
 }
 
+/// Number of entries in [`Heap::proto_slot_cache`]. A power of two.
+const PROTO_SLOT_CACHE_LEN: usize = 256;
+
+/// Location of the own data property `key` of the prototype object `proto`, valid
+/// while the object keeps `shape_id` and [`Heap::proto_set_version`] equals
+/// `version`.
+///
+/// A value write keeps the property in its slot, so a cache hit reads the current
+/// value. A property that is added or deleted changes the shape, and a change of
+/// property attributes bumps the version. `version` is `0` in an empty entry, and
+/// [`Heap::proto_set_version`] is never `0`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProtoSlotCache {
+    version: u64,
+    proto: ObjId,
+    key: StrId,
+    shape_id: u32,
+    slot: u32,
+}
+
+/// Returns the index in [`Heap::proto_slot_cache`] of the property `key` of `proto`.
+#[inline(always)]
+fn proto_slot_cache_index(proto: ObjId, key: StrId) -> usize {
+    (key.0 ^ proto.0.wrapping_mul(0x9E37_79B9)) as usize & (PROTO_SLOT_CACHE_LEN - 1)
+}
+
 /// Heap-allocated JavaScript closure.
 #[derive(Clone, Debug)]
 pub struct JsClosure {
@@ -1270,7 +1296,14 @@ pub struct JsClosure {
     /// State of the `length` own property.
     pub length_slot: FnNameSlot,
     pub arity: u16,
+    /// The `[[Prototype]]` of objects that `new` creates with this closure, or `None`
+    /// until the `prototype` object is lazily allocated.
     pub prototype: Option<ObjId>,
+    /// Value of the `prototype` own property when it is not an ordinary object, for
+    /// example after `F.prototype = 1`. Then `prototype` holds `%Object.prototype%`,
+    /// which `new` uses as the `[[Prototype]]` of new objects (ECMA-262
+    /// GetPrototypeFromConstructor).
+    pub prototype_value: Option<JsValue>,
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
@@ -1304,6 +1337,11 @@ pub struct JsMap {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    /// Number of slots that `clear()` removed from the front of `entries`.
+    ///
+    /// The spec keeps cleared slots as empty entries, so a slot's index in the
+    /// spec's `[[MapData]]` list is `cleared_slots + <index in entries>`.
+    pub cleared_slots: usize,
     pub extra_props: Option<ObjId>,
 }
 
@@ -1426,6 +1464,8 @@ pub struct BuiltinPrototypes {
     pub weak_set_proto: ObjId,
     pub weak_ref_proto: ObjId,
     pub finalization_registry_proto: ObjId,
+    pub disposable_stack_proto: ObjId,
+    pub async_disposable_stack_proto: ObjId,
     pub array_buffer_proto: ObjId,
     pub shared_array_buffer_proto: ObjId,
     pub data_view_proto: ObjId,
@@ -1662,6 +1702,18 @@ pub struct Heap {
     /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
     /// GC runs (preventing recycled `ObjId` false hits).
     pub proto_set_version: u64,
+    /// Prototypes without enumerable string keys that `for-in` statements found
+    /// recently, each with its shape ID and the [`Heap::proto_set_version`] at that
+    /// time. A changed shape, version, or dictionary mode makes an entry stale.
+    pub(crate) for_in_empty_protos: [(ObjId, u32, u64); 4],
+    pub(crate) for_in_empty_protos_next: usize,
+    /// Shapes without array index keys that `for-in` statements found recently. A
+    /// shape never changes, so an entry stays valid.
+    pub(crate) for_in_no_index_shapes: [u32; 4],
+    pub(crate) for_in_no_index_shapes_next: usize,
+    /// The first `state` of the `for-in` loop whose keys [`Heap::for_in_keys`] collected
+    /// last. The `ForInHas` instruction reads it at the first key of the loop.
+    pub for_in_initial_state: JsValue,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -1673,6 +1725,10 @@ pub struct Heap {
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
+    /// Direct-mapped slot caches of own data properties of the built-in prototypes
+    /// that a property read on a primitive or a function starts at, indexed by
+    /// [`proto_slot_cache_index`].
+    pub(crate) proto_slot_cache: Box<[ProtoSlotCache; PROTO_SLOT_CACHE_LEN]>,
     pub builtin_iter_fns: BuiltinIterFns,
 
     /// Next unique runtime brand ID for private class fields.
@@ -1816,6 +1872,8 @@ impl Heap {
         let weak_set_proto = alloc_proto(Some(object_proto));
         let weak_ref_proto = alloc_proto(Some(object_proto));
         let finalization_registry_proto = alloc_proto(Some(object_proto));
+        let disposable_stack_proto = alloc_proto(Some(object_proto));
+        let async_disposable_stack_proto = alloc_proto(Some(object_proto));
         let array_buffer_proto = alloc_proto(Some(object_proto));
         let shared_array_buffer_proto = alloc_proto(Some(object_proto));
         let data_view_proto = alloc_proto(Some(object_proto));
@@ -1925,6 +1983,8 @@ impl Heap {
                 weak_set_proto,
                 weak_ref_proto,
                 finalization_registry_proto,
+                disposable_stack_proto,
+                async_disposable_stack_proto,
                 array_buffer_proto,
                 shared_array_buffer_proto,
                 data_view_proto,
@@ -1951,6 +2011,12 @@ impl Heap {
             eval_bindings: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
+            for_in_empty_protos: [(ObjId(0), 0, 0); 4],
+            for_in_empty_protos_next: 0,
+            // The empty root shape has no keys, so it is a valid initial entry.
+            for_in_no_index_shapes: [ShapeTable::EMPTY_SHAPE_ID; 4],
+            for_in_no_index_shapes_next: 0,
+            for_in_initial_state: JsValue::TRUE,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -1960,6 +2026,7 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            proto_slot_cache: Box::new([ProtoSlotCache::default(); PROTO_SLOT_CACHE_LEN]),
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             microtasks: VecDeque::new(),
@@ -5375,6 +5442,54 @@ impl Heap {
         false
     }
 
+    /// Returns the value of the own data property `key` of the prototype object
+    /// `proto`, or `None` when `key` is not an own data property in a slot of `proto`.
+    ///
+    /// The result is cached until the shape of `proto` or [`Self::proto_set_version`]
+    /// changes, so a built-in method on a prototype is found without a property
+    /// lookup, and a user override of the method is still observed.
+    #[inline]
+    pub(crate) fn proto_own_data_prop(&mut self, proto: ObjId, key: StrId) -> Option<JsValue> {
+        let index = proto_slot_cache_index(proto, key);
+        let entry = self.proto_slot_cache[index];
+        let obj = self.get_object(proto);
+        if entry.version == self.proto_set_version
+            && entry.proto == proto
+            && entry.key == key
+            && entry.shape_id == obj.shape_id
+            && !obj.has_dict()
+        {
+            return Some(obj.get_slot(entry.slot as usize));
+        }
+        self.fill_proto_slot_cache(proto, key, index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_proto_slot_cache(&mut self, proto: ObjId, key: StrId, index: usize) -> Option<JsValue> {
+        let obj = self.get_object(proto);
+        if obj.has_dict() {
+            return None;
+        }
+        let slot = self.shapes.lookup_slot(obj.shape_id, key)?;
+        if obj
+            .attrs()
+            .and_then(|attrs| attrs.get(&PropKey::Str(key)))
+            .is_some_and(|attrs| matches!(attrs.kind, PropKind::Accessor { .. }))
+        {
+            return None;
+        }
+        let value = obj.get_slot(slot as usize);
+        self.proto_slot_cache[index] = ProtoSlotCache {
+            version: self.proto_set_version,
+            proto,
+            key,
+            shape_id: obj.shape_id,
+            slot,
+        };
+        Some(value)
+    }
+
     /// Returns the lazily initialized `.prototype` object of a JS closure.
     #[inline]
     pub fn closure_prototype(&mut self, func_id: FuncId) -> ObjId {
@@ -5384,11 +5499,35 @@ impl Heap {
         self.init_closure_prototype(func_id)
     }
 
+    /// Returns the value of the `prototype` own property of a JS closure.
+    pub(crate) fn closure_prototype_value(&mut self, func_id: FuncId) -> JsValue {
+        if let Some(value) = self.get_closure(func_id).prototype_value {
+            return value;
+        }
+        JsValue::from_obj_id(self.closure_prototype(func_id))
+    }
+
+    /// Stores `value` in the `prototype` own property of a JS closure.
+    pub(crate) fn set_closure_prototype_value(&mut self, func_id: FuncId, value: JsValue) {
+        let object_proto = self.protos.object_proto;
+        let closure = self.get_closure_mut(func_id);
+        if let Some(proto) = value.as_obj_id() {
+            closure.prototype = Some(proto);
+            closure.prototype_value = None;
+        } else {
+            // Objects can only inherit from ordinary objects, so `new` uses
+            // `%Object.prototype%` for any other value.
+            closure.prototype = Some(object_proto);
+            closure.prototype_value = Some(value);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn init_closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         let proto = self.alloc_object();
-        self.set_object_prop(
+        // ECMA-262 10.2.5 MakeConstructor: `constructor` is not enumerable.
+        self.define_non_enumerable_prop(
             proto,
             self.well_known.constructor,
             JsValue::from_func_id(func_id),
@@ -5517,6 +5656,10 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));
         worklist.push(JsValue::from_obj_id(
             self.protos.finalization_registry_proto,
+        ));
+        worklist.push(JsValue::from_obj_id(self.protos.disposable_stack_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.async_disposable_stack_proto,
         ));
         worklist.push(JsValue::from_obj_id(self.protos.array_buffer_proto));
         worklist.push(JsValue::from_obj_id(self.protos.shared_array_buffer_proto));
@@ -5732,6 +5875,13 @@ impl Heap {
                                             worklist.push(c.held_value);
                                         }
                                     }
+                                    ExoticObject::DisposableStack(ds) => {
+                                        for r in &ds.resources {
+                                            worklist.push(r.value);
+                                            worklist.push(r.method);
+                                            worklist.extend(r.arg);
+                                        }
+                                    }
                                     ExoticObject::ArrayBuffer(_) => {}
                                     ExoticObject::DataView(dv) => {
                                         worklist.push(JsValue::from_obj_id(dv.buffer));
@@ -5768,6 +5918,9 @@ impl Heap {
                         marked.strs.insert(cl.name.0);
                         if let Some(proto) = cl.prototype {
                             worklist.push(JsValue::from_obj_id(proto));
+                        }
+                        if let Some(proto) = cl.prototype_value {
+                            worklist.push(proto);
                         }
                         if let Some(bt) = cl.bound_this {
                             worklist.push(bt);

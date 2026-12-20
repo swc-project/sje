@@ -254,6 +254,12 @@ pub struct AotContext {
     pub native_stack_bytes: u32,
     pub global_cache_ptr: *const GlobalCacheEntry,
     pub globals_version_ptr: *const u64,
+    /// Pointer to `Heap::proto_set_version`, which the inline fast path of
+    /// `ForInHas` reads.
+    pub proto_set_version_ptr: *const u64,
+    /// Pointer to `Heap::for_in_initial_state`, which `ForInHas` reads at the first
+    /// key of a loop.
+    pub for_in_initial_state_ptr: *const u64,
     pub pure_ctor_mru: PureCtorMruCache,
     /// Base pointers to each compiled function's fixed-size [`VmIc`] table.
     /// Stable across `Vm::append_module` for all compiled `proto_id < native_fns_len`.
@@ -375,6 +381,7 @@ define_runtime_symbols!(
     sje_rt_define_data_prop,
     sje_rt_delete_elem,
     sje_rt_object_keys,
+    sje_rt_for_in_has,
     sje_rt_set_proto,
     sje_rt_define_accessor,
     sje_rt_to_prop_key,
@@ -387,6 +394,7 @@ define_runtime_symbols!(
     sje_rt_call_method_1,
     sje_rt_call_known,
     sje_rt_call_spread,
+    sje_rt_construct_spread,
     sje_rt_construct,
     sje_rt_construct_1,
     sje_rt_construct_2,
@@ -1433,24 +1441,38 @@ unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64
 unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
-        let target = v(obj);
-        let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-            heap.object_own_keys_mut(oid)
-                .into_iter()
-                .map(JsValue::from_str_id)
-                .collect()
-        } else if let Some(aid) = target.as_arr_id() {
-            heap.array_enumerable_index_keys(aid)
-        } else {
-            heap.extra_props_enumerable_keys(target)
-                .unwrap_or_default()
-                .into_iter()
-                .map(JsValue::from_str_id)
-                .collect()
-        };
-        let id = heap.alloc_array(keys);
-        (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
-        JsValue::from_arr_id(id).raw_bits()
+        let vm = (*ctx).vm();
+        match heap.for_in_keys(vm, v(obj)) {
+            Ok((aid, false)) => {
+                // Only the array allocation can move the array views.
+                (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
+                JsValue::from_arr_id(aid).raw_bits()
+            }
+            res => {
+                (*ctx).refresh_views();
+                (*ctx).finish(res.map(|(aid, _)| JsValue::from_arr_id(aid)))
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_for_in_has(
+    ctx: *mut AotContext,
+    state: u64,
+    obj: u64,
+    key: u64,
+    idx: u64,
+) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        if let Some(next) = heap.for_in_has(v(state), v(obj), v(key), v(idx)) {
+            return next.raw_bits();
+        }
+        let vm = (*ctx).vm();
+        let res = heap.for_in_has_proxy(vm, v(obj), v(key));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
@@ -1554,6 +1576,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             length_slot: FnNameSlot::Builtin,
             arity,
             prototype: None,
+            prototype_value: None,
             prototype_writable: true,
             bound_this,
             is_arrow,
@@ -2575,6 +2598,25 @@ unsafe extern "C" fn sje_rt_call_spread(
             None => Vec::new(),
         };
         let res = vm.invoke(heap, v(callee), v(this_val), &args);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_construct_spread(
+    ctx: *mut AotContext,
+    callee: u64,
+    args_arr: u64,
+) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let args = match v(args_arr).as_arr_id() {
+            Some(aid) => heap.get_array(aid).elements.clone(),
+            None => Vec::new(),
+        };
+        let res = vm.construct_value(heap, v(callee), &args);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }

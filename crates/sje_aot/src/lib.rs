@@ -1106,6 +1106,25 @@ mod tests {
     }
 
     #[test]
+    fn construct_spread_parity() {
+        let (vm, aot) = run_both_native(
+            "function C(a, b, c) { this.s = [a, b, c].join(); }\nfunction f(xs) { return new C(0, ...xs).s; }\nf([1, 2]);",
+        );
+        assert_eq!(vm, "0,1,2");
+        assert_eq!(vm, aot);
+
+        let err =
+            run_native_aot("function f(xs) { return new Math.max(...xs); }\nf([]);").unwrap_err();
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn array_spread_propagates_iterable_errors() {
         let err = run_native_aot("const x = { [Symbol.iterator]() { throw 42; } }; [...x].length;")
             .unwrap_err();
@@ -1175,6 +1194,45 @@ mod tests {
         format!(
             "function step(o, n) {{ return n <= 0 ? 0 : 1 + o.m({args}); }}\nconst o = {{ m(n) {{ return step(this, n); }} }};\no.m({depth});"
         )
+    }
+
+    #[test]
+    fn for_in_parity() {
+        let (vm, aot) = run_both_all_native(
+            "function keys(o) { const ks = []; for (const k in o) ks.push(k); return ks.join(); }\nfunction F() { this.a = 1; } F.prototype.b = 2;\n[keys(new F()), keys([1, 2]), keys('ab')].join('|');",
+        );
+        assert_eq!(vm, "a,b|0,1|0,1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function f(o) { const ks = []; for (const k in o) { delete o.b; ks.push(k); } return ks.join(); }\nf({ a: 1, b: 2, c: 3 });",
+        );
+        assert_eq!(vm, "a,c");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_all_native(
+            "function f(a) { const ks = []; for (const k in a) { a.length = 1; ks.push(k); } return ks.join(); }\nf([1, 2, 3]);",
+        );
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot(
+            "function f(o) { for (const k in o); }\nf(new Proxy({}, { ownKeys() { throw 42; } }));",
+        )
+        .unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(42)));
+
+        let (vm, aot) = run_both_all_native(
+            "function f(t, p) { const ks = []; for (const k in p) { delete t.b; ks.push(k); } return ks.join(); }\nconst t = { a: 1, b: 2 };\nf(t, new Proxy(t, {}));",
+        );
+        assert_eq!(vm, "a");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot(
+            "function f(o) { for (const k in o); }\nf(new Proxy({ a: 1 }, { getOwnPropertyDescriptor() { throw 43; } }));",
+        )
+        .unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(43)));
     }
 
     #[test]
@@ -3449,7 +3507,7 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
-            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nconst nullProto = Object.create(null); nullProto.tag = 'n';\nPoint.prototype = nullProto;\nconst p2 = new Point(3, 4);\nPoint.prototype = 123;\nconst p3 = new Point(5, 6);\n[p1 instanceof Point, p2.tag, Object.getPrototypeOf(p2) === nullProto, p3.x, p3.y, Object.getPrototypeOf(p3) === Object.getPrototypeOf(p2)].join(',');",
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nconst nullProto = Object.create(null); nullProto.tag = 'n';\nPoint.prototype = nullProto;\nconst p2 = new Point(3, 4); const inst = p1 instanceof Point;\nPoint.prototype = 123;\nconst p3 = new Point(5, 6);\n[inst, p2.tag, Object.getPrototypeOf(p2) === nullProto, p3.x, p3.y, Object.getPrototypeOf(p3) === Object.prototype].join(',');",
         );
         assert_eq!(vm, "false,n,true,5,6,true");
         assert_eq!(vm, aot);
