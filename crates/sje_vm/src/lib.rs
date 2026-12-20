@@ -4396,6 +4396,21 @@ mod tests {
             )),
             "TypeError"
         );
+
+        let out = run_js(
+            "const a = new Int32Array(1); [Atomics.store(a, 0, NaN), Object.is(Atomics.store(a, 0, -0), 0), Atomics.store(a, 0, 3.7)].join()",
+        );
+        assert_eq!(out, "0,true,3");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); Atomics.store(new Int32Array(b, 4, 1), 0, { valueOf() { b.resize(4); return 1; } })",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_error_name(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); Atomics.load(new Int32Array(b), { valueOf() { b.resize(4); return 1; } })",
+        );
+        assert_eq!(out, "RangeError");
     }
 
     #[test]

@@ -3942,6 +3942,20 @@ fn validate_atomic_index(
     Ok(idx)
 }
 
+/// ECMA-262 25.4.3.3 `RevalidateAtomicAccess`: argument conversions can shrink
+/// the buffer after the index was validated.
+fn revalidate_atomic_access(heap: &Heap, oid: ObjId, idx: usize) -> JsResult<()> {
+    let Some(len) = heap.typed_array_len_checked(oid) else {
+        return Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        ));
+    };
+    if idx >= len {
+        return Err(JsError::range_error("Atomics index out of bounds"));
+    }
+    Ok(())
+}
+
 /// Validates the arguments of `Atomics.wait` and `Atomics.waitAsync` up to the
 /// index (ECMA-262 25.4.3.14 `DoWait` steps 1-4): the array must be waitable and
 /// backed by a `SharedArrayBuffer`.
@@ -4164,6 +4178,7 @@ fn atomics_load(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, idx) = validate_atomic_access(heap, invoker, args)?;
+    revalidate_atomic_access(heap, oid, idx)?;
     Ok(heap.typed_array_get_elem(oid, idx))
 }
 
@@ -4179,8 +4194,11 @@ fn atomics_store(
         let bi = heap.to_bigint_checked(invoker, val)?;
         JsValue::from_bigint_id(heap.alloc_bigint(bi))
     } else {
-        JsValue::from_number(heap.to_number_checked(invoker, val)?.trunc())
+        // `ToIntegerOrInfinity`, which maps NaN and -0 to +0.
+        let n = heap.to_number_checked(invoker, val)?;
+        JsValue::from_number(if n.is_nan() { 0.0 } else { n.trunc() + 0.0 })
     };
+    revalidate_atomic_access(heap, oid, idx)?;
     heap.typed_array_set_elem(invoker, oid, idx, stored)?;
     Ok(stored)
 }
