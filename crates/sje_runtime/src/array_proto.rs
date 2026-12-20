@@ -1278,8 +1278,10 @@ fn from_array(
 ) -> JsResult<JsValue> {
     let elems = &heap.get_array(items).elements;
     if map_fn.is_none() && !elems.iter().any(|v| v.is_empty()) {
-        let elems = elems.clone();
-        heap.charge_array_growth(elems.len())?;
+        // `alloc_array` charges the element storage, so only check the budget here.
+        let bytes = elems.len().saturating_mul(size_of::<JsValue>());
+        heap.check_heap_request(bytes)?;
+        let elems = heap.get_array(items).elements.clone();
         return Ok(JsValue::from_arr_id(heap.alloc_array(elems)));
     }
     let a = construct_or_array_create(heap, inv, JsValue::UNDEFINED, None)?;

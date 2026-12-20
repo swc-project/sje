@@ -282,6 +282,16 @@ mod tests {
 
         let reason = stop("const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, i)");
         assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let limits = ExecutionLimits {
+            heap_bytes: Some(40_000),
+            ..Default::default()
+        };
+        let (mut vm, mut heap) = limited_vm(
+            "const a = Array(2000).fill(0); Array.from(a).length",
+            limits,
+        );
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(2000));
     }
 
     #[test]
