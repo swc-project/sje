@@ -933,10 +933,7 @@ fn perform_keyed_combinator(
     promise_resolve: JsValue,
     kind: Combinator,
 ) -> JsResult<JsValue> {
-    let all_keys = match promises.as_obj_id() {
-        Some(oid) if heap.is_proxy_obj(oid) => heap.proxy_own_keys(invoker, oid)?,
-        _ => heap.ordinary_own_keys(promises)?,
-    };
+    let all_keys = heap.own_property_keys_val(invoker, promises)?;
     let all_keys: Vec<JsValue> = all_keys.into_iter().map(prop_key_value).collect();
     let all_keys_arr = heap.alloc_array(all_keys.clone());
     heap.push_gc_root(JsValue::from_arr_id(all_keys_arr));

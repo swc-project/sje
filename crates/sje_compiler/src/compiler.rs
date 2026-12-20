@@ -16,8 +16,8 @@ use crate::{
         CompiledModule, ConstValue, DirectEvalContext, EvalPrivateName, ExceptionHandler,
         FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto,
         GlobalDeclarations, Instr, METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET,
-        MODULE_NAME_ALL, ModuleDep, ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport,
-        ModuleRecord, ReturnHandler, UpvalueDesc,
+        MODULE_NAME_ALL, MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport,
+        ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -2693,6 +2693,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let body_ret = self.cur().completion_reg.unwrap();
             self.cur_mut().emit(Instr::Return { val: body_ret });
             let body_proto = self.pop_builder();
+            self.module_record.has_top_level_await |= body_proto.code.iter().any(|instr| {
+                matches!(
+                    instr,
+                    Instr::Await { .. } | Instr::Dispose { is_async: true, .. }
+                )
+            });
             self.functions[eval_proto_id as usize] = body_proto;
 
             let eval_reg = self.cur_mut().alloc_reg();
@@ -3541,6 +3547,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let request = self.intern_cow(spec);
             // A source phase import binds the module source, not an export.
             let is_source_phase = imp.phase(self.ast) == Some(ImportPhase::Source);
+            // A defer phase import binds the deferred namespace object of the module.
+            let namespace_name = if imp.phase(self.ast) == Some(ImportPhase::Defer) {
+                MODULE_NAME_DEFERRED
+            } else {
+                MODULE_NAME_ALL
+            };
             for id in imp.specifiers(self.ast).iter() {
                 let sp = self.ast.get_node_in_sub_range(id);
                 let (local, import_name) = match self.ast.import_declaration_specifier_data(sp) {
@@ -3555,7 +3567,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     ImportDeclarationSpecifierData::ImportNamespaceSpecifier(ins) => {
                         let local = self.ast.get_utf8(ins.local(self.ast).name(self.ast));
-                        (local, MODULE_NAME_ALL)
+                        (local, namespace_name)
                     }
                 };
                 if is_source_phase {
@@ -3702,10 +3714,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .get_wtf8(imp.source(self.ast).value(self.ast))
             .to_string_lossy();
         let is_json = self.has_json_import_attr(imp.attributes(self.ast));
+        let is_defer = imp.phase(self.ast) == Some(ImportPhase::Defer);
         let spec_id = self.intern_cow(spec_str);
         self.module_deps.push(ModuleDep {
             spec: spec_id,
             is_json,
+            is_defer,
         });
         let save = self.cur().next_reg;
         let ns_reg = self.cur_mut().alloc_reg();
@@ -3713,6 +3727,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst: ns_reg,
             spec: spec_id,
             is_json,
+            is_defer,
         });
 
         let specs = imp.specifiers(self.ast);
@@ -3767,7 +3782,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let spec_str = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
             let is_json = self.has_json_import_attr(exp.attributes(self.ast));
             let spec = self.intern_cow(spec_str);
-            self.module_deps.push(ModuleDep { spec, is_json });
+            self.module_deps.push(ModuleDep {
+                spec,
+                is_json,
+                is_defer: false,
+            });
         }
         Ok(())
     }
@@ -3818,7 +3837,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .to_string_lossy();
         let is_json = self.has_json_import_attr(exp.attributes(self.ast));
         let spec = self.intern_cow(spec_str);
-        self.module_deps.push(ModuleDep { spec, is_json });
+        self.module_deps.push(ModuleDep {
+            spec,
+            is_json,
+            is_defer: false,
+        });
         Ok(())
     }
 
@@ -3827,6 +3850,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn register_using_resource(&mut self, reg: u16, is_async: bool) {
+        if is_async && self.is_module && self.cur().is_top_level {
+            // An `await using` declaration in the module body is a top-level `await`, also
+            // when the module scope emits no disposal for it.
+            self.module_record.has_top_level_await = true;
+        }
         let depth = self.cur().scope_depth;
         let start_pc = self.cur().current_pc();
         let cur = self.cur_mut();
@@ -8846,10 +8874,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     self.cur_mut().emit(Instr::LoadUndef { dst: opts });
                 }
-                let instr = if ie.phase(self.ast) == Some(ImportPhase::Source) {
-                    Instr::DynamicImportSource { dst, spec, opts }
-                } else {
-                    Instr::DynamicImport { dst, spec, opts }
+                let instr = match ie.phase(self.ast) {
+                    Some(ImportPhase::Source) => Instr::DynamicImportSource { dst, spec, opts },
+                    Some(ImportPhase::Defer) => Instr::DynamicImportDefer { dst, spec, opts },
+                    None => Instr::DynamicImport { dst, spec, opts },
                 };
                 self.cur_mut().emit(instr);
                 self.cur_mut().next_reg = save;

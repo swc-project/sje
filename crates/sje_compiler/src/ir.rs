@@ -745,10 +745,13 @@ pub enum Instr {
         flags: u32,
     } = 103,
     // ES Modules
+    /// Loads the namespace object of the module that the static import `spec` names, or
+    /// its deferred namespace object when `is_defer` is true (`import defer * as ns`).
     ImportModule {
         dst: u16,
         spec: u32,
         is_json: bool,
+        is_defer: bool,
     } = 104,
     DynamicImport {
         dst: u16,
@@ -762,6 +765,13 @@ pub enum Instr {
         spec: u16,
         opts: u16,
     } = 210,
+    /// `import.defer(spec, opts)`: `dst` is a promise for the deferred namespace object of
+    /// the module that `spec` names. `opts` is `u16::MAX` when there is no options argument.
+    DynamicImportDefer {
+        dst: u16,
+        spec: u16,
+        opts: u16,
+    } = 211,
     LoadImportMeta {
         dst: u16,
     } = 106,
@@ -834,18 +844,26 @@ pub struct ModuleDep {
     pub spec: u32,
     /// Whether this import carries `with { type: "json" }`.
     pub is_json: bool,
+    /// Whether this import is in the defer phase (`import defer * as ns from "m"`).
+    pub is_defer: bool,
 }
 
 /// Name field of a [`ModuleRecord`] entry that names no binding: the namespace object of a
 /// namespace import, or all exports of `export * as ns from "m"`.
 pub const MODULE_NAME_ALL: u32 = u32::MAX;
 
+/// Name field of a [`ModuleRecord`] entry that names the deferred namespace object of the
+/// requested module: the import name of `import defer * as ns from "m"`, and the import name
+/// of a re-export of such a binding.
+pub const MODULE_NAME_DEFERRED: u32 = u32::MAX - 1;
+
 /// Import entry of a module record (ECMA-262 ImportEntry Record).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModuleImportEntry {
     /// Specifier string index of the requested module.
     pub request: u32,
-    /// Imported export name string index, or [`MODULE_NAME_ALL`] for `import * as ns`.
+    /// Imported export name string index, [`MODULE_NAME_ALL`] for `import * as ns`, or
+    /// [`MODULE_NAME_DEFERRED`] for `import defer * as ns`.
     pub import_name: u32,
 }
 
@@ -866,8 +884,9 @@ pub struct ModuleIndirectExport {
     pub export_name: u32,
     /// Specifier string index of the requested module.
     pub request: u32,
-    /// Export name string index in the requested module, or [`MODULE_NAME_ALL`] for
-    /// `export * as ns`.
+    /// Export name string index in the requested module, [`MODULE_NAME_ALL`] for
+    /// `export * as ns`, or [`MODULE_NAME_DEFERRED`] for a re-export of a deferred namespace
+    /// import.
     pub import_name: u32,
 }
 
@@ -883,6 +902,10 @@ pub struct ModuleRecord {
     pub indirect_exports: Vec<ModuleIndirectExport>,
     /// Specifier string indices of `export * from "m"`.
     pub star_exports: Vec<u32>,
+    /// Whether the module body contains a top-level `await`, including `for await` and the
+    /// asynchronous disposal of `await using` (ECMA-262 [[HasTLA]]). The compiler records
+    /// it before optimization, which can remove an unreachable `await`.
+    pub has_top_level_await: bool,
 }
 
 impl ModuleRecord {
@@ -892,6 +915,7 @@ impl ModuleRecord {
             && self.local_exports.is_empty()
             && self.indirect_exports.is_empty()
             && self.star_exports.is_empty()
+            && !self.has_top_level_await
     }
 }
 
