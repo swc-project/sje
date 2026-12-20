@@ -1118,6 +1118,7 @@ fn lower_single(
         Instr::MakeClosure { .. }
         | Instr::CallWithThis { .. }
         | Instr::ToNumber { .. }
+        | Instr::ToNumeric { .. }
         | Instr::ToString { .. } => PackedInstr::new(OP_SLOW, 0, 0, 0, pc as u32),
         _ => orig(),
     }
@@ -1379,6 +1380,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Inc { reg: src }
         | Instr::Dec { reg: src }
         | Instr::ToNumber { src, .. }
+        | Instr::ToNumeric { src, .. }
         | Instr::ToString { src, .. }
         | Instr::Not { src, .. }
         | Instr::TypeOf { src, .. }
@@ -1606,6 +1608,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Shr { dst, .. }
         | Instr::Ushr { dst, .. }
         | Instr::ToNumber { dst, .. }
+        | Instr::ToNumeric { dst, .. }
         | Instr::ToString { dst, .. }
         | Instr::Not { dst, .. }
         | Instr::TypeOf { dst, .. }
@@ -1840,6 +1843,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Inc { reg: src }
         | Instr::Dec { reg: src }
         | Instr::ToNumber { src, .. }
+        | Instr::ToNumeric { src, .. }
         | Instr::ToString { src, .. }
         | Instr::Not { src, .. }
         | Instr::TypeOf { src, .. }
@@ -2084,6 +2088,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Shr { dst, .. }
         | Instr::Ushr { dst, .. }
         | Instr::ToNumber { dst, .. }
+        | Instr::ToNumeric { dst, .. }
         | Instr::ToString { dst, .. }
         | Instr::Not { dst, .. }
         | Instr::TypeOf { dst, .. }
