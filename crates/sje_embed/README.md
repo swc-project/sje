@@ -20,6 +20,11 @@ fn main() -> Result<()> {
 }
 ```
 
+To embed a precompiled script, run `sje compile plugin.js -o plugin.sjec`.
+Place the output next to the Rust source and call
+`cx.eval_bytecode(include_bytes!("plugin.sjec"))?`. Only use trusted scripts
+that you compiled with the same version of SJE.
+
 Contexts are single-threaded. Each has its own globals, heap, and handles.
 Keep a function handle for repeated calls. The context retains compiled
 scripts until it drops. Use `Host<T>` to share Rust state with an object.

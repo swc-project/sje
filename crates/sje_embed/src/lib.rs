@@ -179,6 +179,31 @@ impl Context {
     pub fn eval_named(&mut self, source: &str, filename: &str) -> Result<Value> {
         self.check_execution()?;
         let module = compile_source(source, filename).map_err(|e| Error::Syntax(e.message))?;
+        self.run_script(module)
+    }
+
+    /// Runs a trusted script from `sje compile` and returns its completion
+    /// value. The script shares globals and host bindings with [`Self::eval`].
+    ///
+    /// Use bytecode from the same SJE version. The decoder checks the format,
+    /// but does not validate all instruction operands. Only load artifacts
+    /// from a trusted compiler. ES module evaluation is not supported here.
+    ///
+    /// ```ignore
+    /// let result = cx.eval_bytecode(include_bytes!("plugin.sjec"))?;
+    /// ```
+    pub fn eval_bytecode(&mut self, bytes: &[u8]) -> Result<Value> {
+        let module = sje_compiler::decode_module(bytes).map_err(Error::Syntax)?;
+        if module.functions.is_empty() {
+            return Err(Error::Syntax("missing script entry point".into()));
+        }
+        if !module.module_deps.is_empty() || !module.module_record.is_empty() {
+            return Err(Error::Syntax("expected script bytecode".into()));
+        }
+        self.run_script(module)
+    }
+
+    fn run_script(&mut self, module: CompiledModule) -> Result<Value> {
         let entry = self.vm.append_module(module, &mut self.heap);
         let global = JsValue::from_obj_id(self.heap.global_obj);
         let result = self
@@ -263,6 +288,37 @@ mod tests {
         cx.collect_garbage();
         let next = cx.call(&counter, &[])?;
         assert_eq!(cx.display(&next)?, "2");
+        Ok(())
+    }
+
+    #[test]
+    fn bytecode() -> Result<()> {
+        fn script(source: &str) -> Vec<u8> {
+            sje_compiler::encode_module(&compile_source(source, "plugin.js").unwrap())
+        }
+
+        let mut cx = context();
+        cx.register("double", |x: i32| x * 2)?;
+        cx.eval("var n = 21")?;
+        let result = cx.eval_bytecode(&script("double(n)"))?;
+        assert_eq!(cx.read::<i32>(&result)?, 42);
+
+        let closure = cx.eval_bytecode(&script("x => double(x)"))?;
+        cx.eval_bytecode(&script("queueMicrotask(() => { n++ })"))?;
+        let input = cx.eval("n")?;
+        let result = cx.call(&closure, &[input])?;
+        assert_eq!(cx.read::<i32>(&result)?, 44);
+
+        let result = cx.eval_bytecode(&script("throw 42"));
+        assert!(matches!(result, Err(Error::Exception { .. })));
+
+        let result = cx.eval_bytecode(b"invalid");
+        assert!(matches!(result, Err(Error::Syntax(_))));
+
+        let module =
+            sje_compiler::compile_module_source("export default 42", "plugin.mjs").unwrap();
+        let result = cx.eval_bytecode(&sje_compiler::encode_module(&module));
+        assert!(matches!(result, Err(Error::Syntax(_))));
         Ok(())
     }
 
