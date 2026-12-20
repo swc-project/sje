@@ -5703,6 +5703,42 @@ mod tests {
         assert_eq!(out, "3,3,");
     }
 
+    #[test]
+    fn direct_eval_call_site_context() {
+        let out = run_js("function F() { return eval('new.target'); }\nnew F() === F;");
+        assert_eq!(out, "true");
+
+        let out = run_js("function F() { return eval('new.target'); }\nF();");
+        assert_eq!(out, "undefined");
+
+        let out = run_js("function F() { return eval(\"eval('new.target')\"); }\nnew F() === F;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const o = { m() { super.y; return eval('super.x'); } };\nObject.setPrototypeOf(o, { x: 1 }); o.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "class A { get x() { return 2; } }\nclass C extends A { y = eval('() => super.x')(); }\nnew C().y;",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "class A { static s() { return 3; } }\nclass C extends A { static { this.v = eval('super.s()'); } }\nC.v;",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js_err_name("(() => eval('new.target'))();");
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_js_err_name("(function () { eval('super.x'); })();");
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_js_err_name("({ m() { eval('(function () { super.x; })'); } }).m();");
+        assert_eq!(out, "SyntaxError");
+    }
+
     fn run_esm_with_gc(
         entry_src: &str,
         modules: &[(&str, &str)],

@@ -4831,7 +4831,7 @@ impl Vm {
                     self.regs[base + args_start as usize]
                 };
                 let this_val = self.frames[frame_idx].this_val;
-                let result = self.perform_direct_eval(heap, arg, ctx, this_val)?;
+                let result = self.perform_direct_eval(heap, arg, ctx, this_val, Some(frame_idx))?;
                 self.regs[base + dst as usize] = result;
                 Ok(None)
             }
@@ -6078,29 +6078,68 @@ impl Vm {
             return self.invoke(heap, callee, JsValue::UNDEFINED, args);
         }
         let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-        self.perform_direct_eval(heap, arg, ctx, this_val)
+        self.perform_direct_eval(heap, arg, ctx, this_val, None)
     }
 
     /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
     /// static context is the module string `ctx`. The eval code gets the `this` value
     /// `this_val` of the call site.
+    ///
+    /// When `caller` is the frame of the call site, the eval code also gets its `new.target`
+    /// value and the [[HomeObject]] of its function for super properties.
     fn perform_direct_eval(
         &mut self,
         heap: &mut Heap,
         arg: JsValue,
         ctx: u32,
         this_val: JsValue,
+        caller: Option<usize>,
     ) -> JsResult<JsValue> {
         let Some(sid) = arg.as_str_id() else {
             return Ok(arg);
         };
         let source = heap.get_str(sid).to_owned();
-        let ctx = DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]));
+        let mut ctx = DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]));
+        let home_object = caller
+            .and_then(|idx| self.frames[idx].closure_id())
+            .and_then(|fid| heap.get_closure(fid).home_object);
+        ctx.super_property = home_object.is_some();
+        let new_target = match caller {
+            Some(idx) if ctx.new_target => self.frame_new_target(idx),
+            _ => JsValue::UNDEFINED,
+        };
         heap.check_execution()?;
         let module = compile_direct_eval_source(&source, "<eval>", &ctx)
             .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
-        self.call_proto(heap, entry_proto, None, this_val, &[], None)
+        if home_object.is_none() && new_target.is_undefined() {
+            return self.call_proto(heap, entry_proto, None, this_val, &[], None);
+        }
+        // The eval code runs as a function with the [[HomeObject]] of the call site, so that
+        // its super properties, and the arrow functions in it, use that home object.
+        let closure = home_object.map(|home| {
+            let proto = &self.prepared.module.functions[entry_proto as usize];
+            heap.alloc_closure(JsClosure {
+                proto_id: entry_proto,
+                upvalues: SmallVec::new(),
+                name: self.prepared.str_ids[proto.name_str as usize],
+                name_slot: FnNameSlot::Builtin,
+                length_slot: FnNameSlot::Builtin,
+                arity: proto.length,
+                prototype: None,
+                prototype_writable: true,
+                bound_this: None,
+                is_arrow: false,
+                is_constructor: false,
+                extra_props: None,
+                home_object: Some(home),
+                proto_override: None,
+                is_derived: false,
+                field_init: None,
+                module_exports: None,
+            })
+        });
+        self.call_proto_with_new_target(heap, entry_proto, closure, this_val, &[], None, new_target)
     }
 }
 

@@ -339,14 +339,18 @@ fn compile_with_source_type(
         };
 
         let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
-        if !parsed.diagnostics.is_empty() {
-            let msgs: Vec<String> = parsed
-                .diagnostics
-                .iter()
-                .map(|d| d.message.to_string())
-                .collect();
+        let eval_new_target = eval_ctx.is_some_and(|ctx| ctx.new_target);
+        // The parser reports `new.target` outside functions. Direct eval code in a function
+        // can contain it (ECMA-262 PerformEval step 6.d).
+        let parse_errors: Vec<String> = parsed
+            .diagnostics
+            .iter()
+            .filter(|d| !(eval_new_target && d.message == NEW_TARGET_OUTSIDE_FUNCTION))
+            .map(|d| d.message.to_string())
+            .collect();
+        if !parse_errors.is_empty() {
             return Err(CompileError {
-                message: format!("SyntaxError: {}", msgs.join("; ")),
+                message: format!("SyntaxError: {}", parse_errors.join("; ")),
             });
         }
 
@@ -379,26 +383,32 @@ fn compile_with_source_type(
                 check_syntax: SyntaxChecks::all(),
             },
         );
-        if !sem_ret.diagnostics.is_empty() {
-            let msgs: Vec<String> = sem_ret
-                .diagnostics
-                .iter()
-                .map(|d| d.message.to_string())
-                .collect();
-            return Err(CompileError {
-                message: format!("SyntaxError: {}", msgs.join("; ")),
-            });
-        }
-
         let semantic = sem_ret.semantic.semantic();
         // SAFETY: Only handles that `semantic` recorded for this same AST are read through
         // `raw_ast`, and the AST is not mutated while it is borrowed.
         let raw_ast = unsafe { parsed.ast.ast() };
+        let eval_super_property = eval_ctx.is_some_and(|ctx| ctx.super_property);
+        let msgs: Vec<String> = sem_ret
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                !(eval_super_property
+                    && d.message == SUPER_PROPERTY_NOT_ALLOWED
+                    && !in_non_arrow_function(raw_ast, semantic, d.span))
+            })
+            .map(|d| d.message.to_string())
+            .collect();
+        if !msgs.is_empty() {
+            return Err(CompileError {
+                message: format!("SyntaxError: {}", msgs.join("; ")),
+            });
+        }
         if let Some(eval_ctx) = eval_ctx {
             check_direct_eval_early_errors(raw_ast, semantic, eval_ctx)?;
         }
         parsed.ast.with(|ast| {
             let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
+            ctx.eval_new_target = eval_new_target;
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
@@ -407,6 +417,27 @@ fn compile_with_source_type(
 
     optimize_module(&mut module);
     Ok(module)
+}
+
+/// Message of the parser diagnostic for `new.target` outside functions.
+const NEW_TARGET_OUTSIDE_FUNCTION: &str =
+    "'new.target' is only valid inside functions, class field initializers, or static blocks";
+
+/// Message of the semantic diagnostic for a super property outside methods.
+const SUPER_PROPERTY_NOT_ALLOWED: &str = "'super' property access is not allowed in this context";
+
+/// Returns whether `span` is inside a function that is not an arrow function. In direct eval
+/// code whose call site allows super properties, a super property outside such functions
+/// uses the [[HomeObject]] of the call site.
+fn in_non_arrow_function(ast: &Ast<'_>, semantic: &Semantic<'_>, span: Span) -> bool {
+    semantic.iter_scopes().any(|entry| {
+        let scope = entry.scope;
+        if scope.kind != ScopeKind::Function || ast.node_kind(scope.node) != NodeKind::Function {
+            return false;
+        }
+        let fn_span = ast.span(scope.node);
+        fn_span.start <= span.start && span.end <= fn_span.end
+    })
 }
 
 /// Applies the early errors of direct eval code that depend on the call site context `ctx`
@@ -1829,6 +1860,9 @@ struct ModuleCompiler<'a, 's, B> {
     /// Binding identifier nodes of the lexical declarations whose bindings are created
     /// uninitialized before the declaration runs (see [`Self::predeclare_tdz_binding`]).
     tdz_bindings: FxHashSet<NodeId>,
+    /// Whether this is direct eval code whose top level can contain `new.target`
+    /// ([`DirectEvalContext::new_target`]).
+    eval_new_target: bool,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1862,6 +1896,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             hoisted_block_fns: FxHashSet::default(),
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            eval_new_target: false,
         }
     }
 
@@ -1909,6 +1944,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             hoisted_block_fns: FxHashSet::default(),
             tdz_refs: FxHashSet::default(),
             tdz_bindings: FxHashSet::default(),
+            eval_new_target: false,
         }
     }
 
@@ -9525,14 +9561,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Computes the static context of a direct eval call whose callee is `ident`.
     fn direct_eval_context(&self, ident: IdentifierReference<B>) -> DirectEvalContext {
-        let in_class_field_initializer = self
-            .fn_stack
-            .iter()
-            .rev()
-            .find(|b| !b.is_arrow)
-            .is_some_and(|b| b.is_field_init);
+        let function = self.fn_stack.iter().rev().find(|b| !b.is_arrow);
+        let in_class_field_initializer = function.is_some_and(|b| b.is_field_init);
+        let new_target = match function {
+            Some(b) if !b.is_top_level => true,
+            _ => self.eval_new_target,
+        };
         let mut ctx = DirectEvalContext {
             in_class_field_initializer,
+            new_target,
             ..DirectEvalContext::default()
         };
         let SemanticData::Full {
@@ -10621,6 +10658,18 @@ mod tests {
 
         let ctx = eval_ctx("class C { x = function () { return eval('1'); }; }");
         assert!(!ctx.in_class_field_initializer);
+
+        let ctx = eval_ctx("eval('1');");
+        assert!(!ctx.new_target);
+
+        let ctx = eval_ctx("() => eval('1');");
+        assert!(!ctx.new_target);
+
+        let ctx = eval_ctx("function f() { return () => eval('1'); }");
+        assert!(ctx.new_target);
+
+        let ctx = eval_ctx("class C { static { eval('1'); } }");
+        assert!(ctx.new_target);
     }
 
     #[test]
@@ -10672,6 +10721,34 @@ mod tests {
         assert!(is_err("() => arguments;", &field));
 
         assert!(!is_err("(function () { return arguments; });", &field));
+
+        let new_target = DirectEvalContext {
+            new_target: true,
+            ..DirectEvalContext::default()
+        };
+        let super_property = DirectEvalContext {
+            super_property: true,
+            ..DirectEvalContext::default()
+        };
+
+        assert!(is_err("new.target;", &DirectEvalContext::default()));
+
+        assert!(!is_err("new.target;", &new_target));
+
+        assert!(!is_err("() => new.target;", &new_target));
+
+        assert!(is_err("super.x;", &DirectEvalContext::default()));
+
+        assert!(!is_err("super.x;", &super_property));
+
+        assert!(!is_err("() => super[0];", &super_property));
+
+        assert!(is_err("(function () { super.x; });", &super_property));
+
+        assert!(!is_err(
+            "({ m() { super.x; } });",
+            &DirectEvalContext::default()
+        ));
     }
 
     #[test]

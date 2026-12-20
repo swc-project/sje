@@ -850,6 +850,13 @@ pub struct DirectEvalContext {
     /// Whether the call is in a class field initializer, outside any nested non-arrow function.
     /// The eval code then must not reference `arguments`.
     pub in_class_field_initializer: bool,
+    /// Whether the call is in a function that is not an arrow function, or in an arrow
+    /// function nested in one, so that the eval code can contain `new.target`.
+    pub new_target: bool,
+    /// Whether the function that contains the call has a [[HomeObject]], so that the eval
+    /// code can contain a super property (ECMA-262 PerformEval step 6.b). The runtime sets
+    /// this, and [`Self::encode`] does not encode it.
+    pub super_property: bool,
     /// Names bound in the environments between the lexical environment and the variable
     /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
     /// code must not declare any of these names with `var` or a function declaration.
@@ -859,6 +866,7 @@ pub struct DirectEvalContext {
 impl DirectEvalContext {
     const STRICT: u8 = 1;
     const IN_CLASS_FIELD_INITIALIZER: u8 = 2;
+    const NEW_TARGET: u8 = 4;
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
     pub fn encode(&self) -> String {
@@ -868,6 +876,9 @@ impl DirectEvalContext {
         }
         if self.in_class_field_initializer {
             flags |= Self::IN_CLASS_FIELD_INITIALIZER;
+        }
+        if self.new_target {
+            flags |= Self::NEW_TARGET;
         }
         let mut out = String::from(char::from(b'0' + flags));
         for name in &self.lexical_names {
@@ -888,6 +899,8 @@ impl DirectEvalContext {
         Self {
             strict: flags & Self::STRICT != 0,
             in_class_field_initializer: flags & Self::IN_CLASS_FIELD_INITIALIZER != 0,
+            new_target: flags & Self::NEW_TARGET != 0,
+            super_property: false,
             lexical_names: parts.map(str::to_owned).collect(),
         }
     }
