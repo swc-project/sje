@@ -315,6 +315,11 @@ pub(crate) fn char_code_at(
         if pos < 0.0 || pos >= u32::MAX as f64 {
             return JsValue::NAN;
         }
+        if let Some(units) = heap.unpaired_units(sid) {
+            return units
+                .get(pos as usize)
+                .map_or(JsValue::NAN, |&u| JsValue::from_i32(i32::from(u)));
+        }
         code_unit_at(heap.get_string(sid), pos as usize)
             .map_or(JsValue::NAN, |u| JsValue::from_i32(i32::from(u)))
     };
@@ -343,6 +348,13 @@ pub(crate) fn code_point_at(
             return Ok(JsValue::UNDEFINED);
         }
         let pos = pos as usize;
+        if let Some(units) = heap.unpaired_units(sid) {
+            let cp = char::decode_utf16(units[pos..].iter().copied())
+                .next()
+                .unwrap()
+                .map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from);
+            return Ok(JsValue::from_i32(cp as i32));
+        }
         if js.is_ascii() {
             return Ok(JsValue::from_i32(i32::from(js.as_bytes()[pos])));
         }
@@ -897,8 +909,7 @@ pub(crate) fn pad_end(
     pad(heap, inv, this, args, "padEnd", false)
 }
 
-/// `String.prototype.isWellFormed()`. A string cannot hold a lone surrogate,
-/// so every string is well formed.
+/// `String.prototype.isWellFormed()`.
 pub(crate) fn is_well_formed(
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -906,13 +917,12 @@ pub(crate) fn is_well_formed(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     rooted(heap, inv, |heap, inv| {
-        this_str(heap, inv, this, "isWellFormed")?;
-        Ok(JsValue::TRUE)
+        let sid = this_str(heap, inv, this, "isWellFormed")?;
+        Ok(JsValue::from_bool(heap.unpaired_units(sid).is_none()))
     })
 }
 
-/// `String.prototype.toWellFormed()`. A string cannot hold a lone surrogate,
-/// so the result is `ToString(this)`.
+/// `String.prototype.toWellFormed()`.
 pub(crate) fn to_well_formed(
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -921,6 +931,11 @@ pub(crate) fn to_well_formed(
 ) -> JsResult<JsValue> {
     rooted(heap, inv, |heap, inv| {
         let sid = this_str(heap, inv, this, "toWellFormed")?;
+        if heap.unpaired_units(sid).is_some() {
+            return Ok(JsValue::from_str_id(
+                heap.alloc_string(heap.get_str(sid).to_owned()),
+            ));
+        }
         Ok(JsValue::from_str_id(sid))
     })
 }

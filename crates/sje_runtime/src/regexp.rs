@@ -385,7 +385,10 @@ fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool
     {
         entry.has_surrogates
     } else {
-        let (units, has_surrogates) = build_utf16_units(heap.get_str(input_sid));
+        let (units, has_surrogates) = match heap.unpaired_units(input_sid) {
+            Some(units) => (units.to_vec(), true),
+            None => build_utf16_units(heap.get_str(input_sid)),
+        };
         heap.regexp_input_cache.utf16 = Some(CachedUtf16 {
             str_id: input_sid,
             units,
@@ -463,15 +466,15 @@ fn alloc_heap_input_slice(
     if start >= end {
         return heap.well_known.empty;
     }
-    let (sliced, is_ascii) = {
-        let input = borrow_heap_input(heap, input_sid, need_unicode);
-        (input.slice(start, end), input.is_ascii)
-    };
-    if is_ascii {
-        heap.alloc_string_with_ascii(sliced, true)
-    } else {
-        heap.alloc_string(sliced)
+    let input = borrow_heap_input(heap, input_sid, need_unicode);
+    if let Some(units) = input.units {
+        let slice = &units[start..end];
+        return match String::from_utf16(slice) {
+            Ok(s) => heap.alloc_string(s),
+            Err(_) => heap.alloc_unpaired_string(slice.into()),
+        };
     }
+    heap.alloc_string_with_ascii(input.raw[start..end].to_owned(), true)
 }
 
 /// Borrowed ASCII / UTF-16 / Unicode view of a JS string for zero-copy matching and slicing.
@@ -488,17 +491,6 @@ impl<'a> Utf16Input<'a> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.u16_len
-    }
-
-    #[inline]
-    fn slice(&self, start: usize, end: usize) -> String {
-        if start >= end {
-            return String::new();
-        }
-        match self.units {
-            None => self.raw[start..end].to_owned(),
-            Some(u) => String::from_utf16_lossy(&u[start..end]),
-        }
     }
 }
 
@@ -551,10 +543,10 @@ impl ReplaceOutput {
     }
 
     #[inline]
-    fn into_string(self) -> String {
+    fn allocate(self, heap: &mut Heap) -> StrId {
         match self {
-            Self::Ascii(out) => out,
-            Self::Utf16(units) => String::from_utf16_lossy(&units),
+            Self::Ascii(out) => heap.alloc_string(out),
+            Self::Utf16(units) => heap.alloc_utf16(&units),
         }
     }
 }
@@ -4910,7 +4902,16 @@ fn sym_replace_fast(
             }
             let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
             let rsid = heap.to_string_checked(invoker, r)?;
-            out.push_str(heap.get_str(rsid));
+            if let Some(units) = heap.unpaired_units(rsid) {
+                if let ReplaceOutput::Ascii(prefix) = &out {
+                    out = ReplaceOutput::Utf16(prefix.encode_utf16().collect());
+                }
+                if let ReplaceOutput::Utf16(buf) = &mut out {
+                    buf.extend_from_slice(units);
+                }
+            } else {
+                out.push_str(heap.get_str(rsid));
+            }
             last_end = eu;
         }
         ensure_heap_input_cache(heap, input_sid, full_unicode);
@@ -4937,7 +4938,7 @@ fn sym_replace_fast(
         }
         out.push_input_slice(&u16_input, last_end, u16_input.len());
     }
-    Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
+    Ok(JsValue::from_str_id(out.allocate(heap)))
 }
 
 fn expand_replacement_template(

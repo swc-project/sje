@@ -1592,6 +1592,18 @@ mod tests {
     }
 
     #[test]
+    fn unpaired_string_storage() {
+        let mut heap = Heap::new();
+        let high = heap.alloc_utf16(&[0xd83d]);
+        let low = heap.alloc_utf16(&[0xde00]);
+        assert!(!heap.strings_eq(high, low));
+
+        heap.collect_garbage(&[JsValue::from_str_id(high)]);
+        assert_eq!(heap.unpaired_units(high), Some(&[0xd83d][..]));
+        assert_eq!(heap.unpaired_units(low), None);
+    }
+
+    #[test]
     fn regexp_cached_non_ascii_execution_and_gc() {
         fn match_index(heap: &mut Heap, val: JsValue) -> usize {
             let aid = val.as_arr_id().unwrap();

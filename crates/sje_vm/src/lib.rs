@@ -4621,6 +4621,29 @@ mod tests {
 
     #[test]
     fn regexp_matching_and_string_methods() {
+        let out = run_js(r"'😀'.replace(/[\s\S]/g, c => c) === '😀'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'😀'.match(/./g).map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("'😀'.split(/(?:)/).map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("[...'😀'.matchAll(/(.)/g)].map(m => m[1].charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("String.fromCharCode(0xd83d) + String.fromCharCode(0xde00) === '😀'");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const c = /./.exec('😀')[0]; [c.isWellFormed(), c === c.toWellFormed()].join()",
+        );
+        assert_eq!(out, "false,false");
+
+        let out = run_js("'😀'.match(/./gu)[0] === '😀'");
+        assert_eq!(out, "true");
+
         assert_eq!(run_js("/(?i:a(?s:b.c))/.test('aB\\nC')"), "true");
 
         assert_eq!(run_js("/(?i:a(?-i:b)c)/.test('AbC')"), "true");

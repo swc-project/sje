@@ -1634,8 +1634,7 @@ fn string_from_char_code(
         };
         units.push(unit);
     }
-    let s = String::from_utf16_lossy(&units);
-    Ok(JsValue::from_str_id(heap.alloc_string(s)))
+    Ok(JsValue::from_str_id(heap.alloc_utf16(&units)))
 }
 
 fn string_from_code_point(

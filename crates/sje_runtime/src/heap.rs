@@ -1662,6 +1662,9 @@ pub struct Heap {
     string_arena: StringArena,
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
+    /// Exact code units for strings with unpaired surrogates. Their UTF-8
+    /// view has one replacement character per unpaired unit.
+    unpaired_strings: FxHashMap<StrId, Box<[u16]>>,
     /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
     pub(crate) regexp_input_cache: crate::regexp::RegExpInputCache,
     /// The original `RegExp` built-ins that the RegExp fast paths check for.
@@ -1990,6 +1993,7 @@ impl Heap {
             string_arena: StringArena::new(),
             intern_map,
             free_strings: Vec::new(),
+            unpaired_strings: FxHashMap::default(),
             regexp_input_cache: crate::regexp::RegExpInputCache::default(),
             regexp_pristine: crate::regexp::RegExpPristine::default(),
             objects,
@@ -2203,6 +2207,31 @@ impl Heap {
                 .set_interned();
         }
         self.intern_map.insert(key, sid);
+        sid
+    }
+
+    pub(crate) fn unpaired_units(&self, sid: StrId) -> Option<&[u16]> {
+        self.unpaired_strings.get(&sid).map(Box::as_ref)
+    }
+
+    pub(crate) fn string_units(&self, sid: StrId) -> Vec<u16> {
+        match self.unpaired_units(sid) {
+            Some(units) => units.to_vec(),
+            None => self.get_str(sid).encode_utf16().collect(),
+        }
+    }
+
+    pub(crate) fn alloc_utf16(&mut self, units: &[u16]) -> StrId {
+        match String::from_utf16(units) {
+            Ok(s) => self.alloc_string(s),
+            Err(_) => self.alloc_unpaired_string(units.into()),
+        }
+    }
+
+    pub(crate) fn alloc_unpaired_string(&mut self, units: Box<[u16]>) -> StrId {
+        let sid = self.alloc_string(String::from_utf16_lossy(&units));
+        self.charge_heap(size_of_val(&*units));
+        self.unpaired_strings.insert(sid, units);
         sid
     }
 
@@ -3004,7 +3033,10 @@ impl Heap {
     /// Fast string equality checking `StrId` identity before comparing bytes.
     #[inline]
     pub fn strings_eq(&self, a: StrId, b: StrId) -> bool {
-        a == b || self.get_str(a) == self.get_str(b)
+        a == b
+            || (self.get_str(a) == self.get_str(b)
+                && (self.unpaired_strings.is_empty()
+                    || self.unpaired_units(a) == self.unpaired_units(b)))
     }
 
     /// Allocates a new plain object inheriting from `Object.prototype`.
@@ -6561,6 +6593,9 @@ impl Heap {
                     had_arena_frees = true;
                 }
                 *slot = None;
+                if !self.unpaired_strings.is_empty() {
+                    self.unpaired_strings.remove(&StrId(i as u32));
+                }
                 self.free_strings.push(i as u32);
                 freed += 1;
             }
