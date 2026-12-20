@@ -8590,9 +8590,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// into two newly allocated registers and returns them as `(base, key)`.
     ///
     /// The key stays unconverted, so that `GetSuperRef` and `SetSuperRef` perform
-    /// `ToPropertyKey` after `GetSuperBase`. When `to_key` is `true`, the key is converted
-    /// at once instead, for a reference that is read and then written, which converts the
-    /// key only once.
+    /// `ToPropertyKey` after `GetSuperBase`. When `to_key` is `true`, an object key is
+    /// converted to a primitive at once instead, for a reference that is read and then
+    /// written, so that user code in the conversion runs only once. The conversion is
+    /// skipped for a `null` or `undefined` base, so that `GetSuperRef` throws first, as in
+    /// ECMA-262 `GetValue`.
     fn compile_super_reference(
         &mut self,
         mem: MemberExpression<B>,
@@ -8614,9 +8616,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
             self.cur_mut().emit(Instr::GetSuperBase { dst: base_reg });
             if to_key {
-                self.cur_mut().emit(Instr::ToPropKey {
-                    dst: key_reg,
-                    src: key_reg,
+                self.cur_mut().emit(Instr::ToElemKey {
+                    obj: base_reg,
+                    key: key_reg,
                 });
             }
         }
