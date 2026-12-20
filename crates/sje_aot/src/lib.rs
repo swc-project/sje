@@ -13,7 +13,7 @@ mod liveness;
 use std::sync::Arc;
 
 use cranelift_codegen::{ir::Endianness, isa::TargetIsa};
-use cranelift_module::{DataDescription, FuncId as ClFuncId, Linkage, Module};
+use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use sje_aot_rt::{AOT_ABI_VERSION, LINKED_MODULE_SYMBOL};
 use sje_compiler::{CompiledModule, encode_module};
@@ -23,7 +23,7 @@ pub use target_lexicon::Triple;
 #[cfg(feature = "jit")]
 pub use crate::jit::{AotEngine, eval_aot_source};
 use crate::{
-    codegen::{build_host_isa, build_target_isa, compile_to_cranelift},
+    codegen::{CompiledCranelift, build_host_isa, build_target_isa, compile_to_cranelift_module},
     dispatch_budget::plan_native_fns,
 };
 
@@ -65,8 +65,8 @@ fn emit_object_with_isa(
     let obj_builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut obj_module = ObjectModule::new(obj_builder);
-    let fn_ids = compile_to_cranelift(module, &mut obj_module)?;
-    define_linked_module(&mut obj_module, module, &fn_ids)?;
+    let compiled = compile_to_cranelift_module(module, &mut obj_module)?;
+    define_linked_module(&mut obj_module, module, &compiled)?;
     let product = obj_module.finish();
     product.emit().map_err(|e| e.to_string())
 }
@@ -79,7 +79,7 @@ fn emit_object_with_isa(
 fn define_linked_module(
     obj: &mut ObjectModule,
     module: &CompiledModule,
-    fn_ids: &[Option<ClFuncId>],
+    compiled: &CompiledCranelift,
 ) -> Result<(), String> {
     let ptr = obj.isa().pointer_bytes() as usize;
     let big_endian = obj.isa().endianness() == Endianness::Big;
@@ -126,7 +126,7 @@ fn define_linked_module(
 
     // `NativeFnEntry { ptr, arity: u16, has_upvalues: u8, stack_bytes: u32 }`.
     let entry_size = ptr + 8;
-    let plans = plan_native_fns(module, fn_ids);
+    let plans = plan_native_fns(module, &compiled.fn_ids, &compiled.has_native);
     let mut table = vec![0u8; entry_size * plans.len()];
     for (i, plan) in plans.iter().enumerate() {
         put_u16(&mut table, i * entry_size + ptr, plan.arity);
@@ -163,7 +163,7 @@ fn define_linked_module(
     data.write_data_addr(8, bytecode_gv, 0);
     let table_gv = obj.declare_data_in_data(table_id, &mut data);
     data.write_data_addr((8 + 2 * ptr) as u32, table_gv, 0);
-    if let Some(entry) = fn_ids.first().copied().flatten() {
+    if let Some(entry) = compiled.fn_ids.first().copied().flatten() {
         let func = obj.declare_func_in_data(entry, &mut data);
         data.write_function_addr((8 + 4 * ptr) as u32, func);
     }
@@ -352,6 +352,83 @@ mod object_tests {
             emit("function f(x) { return 'v=' + x; }\nf({ toString() { return 'ok'; } });");
         assert!(has_symbol(&obj_add, "sje_rt_add"));
         assert!(!has_symbol(&obj_add, "sje_rt_add_str"));
+    }
+
+    fn inspect_wrapper_elision(src: &str) -> (Vec<bool>, Vec<bool>, usize, bool) {
+        let module = compile_source(src, "wrap.js").unwrap();
+        let isa = build_host_isa(true).unwrap();
+        let builder =
+            ObjectBuilder::new(isa, "wrap", cranelift_module::default_libcall_names()).unwrap();
+        let mut obj = ObjectModule::new(builder);
+        let compiled = compile_to_cranelift_module(&module, &mut obj).unwrap();
+        let wrappers: Vec<bool> = compiled.fn_ids.iter().map(Option::is_some).collect();
+        let has_native = compiled.has_native.clone();
+        define_linked_module(&mut obj, &module, &compiled).unwrap();
+        let bytes = obj.finish().emit().unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let defined_fns = file
+            .symbols()
+            .filter(|s| s.kind() == object::SymbolKind::Text && !s.is_undefined())
+            .count();
+        (
+            wrappers,
+            has_native,
+            defined_fns,
+            has_symbol(&bytes, "sje_rt_call_known"),
+        )
+    }
+
+    #[test]
+    fn single_site_twin_wrapper_elision() {
+        let fib_one = inspect_wrapper_elision(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(20);",
+        );
+        assert_eq!(fib_one, (vec![true, false], vec![true, true], 2, true));
+
+        let fib_two = inspect_wrapper_elision(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(10) + fib(12);",
+        );
+        assert_eq!(fib_two, (vec![true, false], vec![true, true], 2, true));
+
+        let loop_one = inspect_wrapper_elision(
+            "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; }\nsum(100);",
+        );
+        assert_eq!(loop_one, (vec![true, false], vec![true, true], 2, true));
+
+        let loop_two = inspect_wrapper_elision(
+            "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; }\nsum(10) + sum(20);",
+        );
+        assert_eq!(loop_two, (vec![true, true], vec![true, true], 3, true));
+
+        let f64_const = inspect_wrapper_elision(
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) s = s + i * 0.5; return s; }\nf(10);",
+        );
+        assert_eq!(f64_const, (vec![true, false], vec![true, true], 2, false));
+
+        let f64_zero = inspect_wrapper_elision(
+            "function f() { let s = 0; for (let x = 0.5; x < 4; x = x + 1) s = s + x; return s; }\nf();",
+        );
+        assert_eq!(f64_zero, (vec![true, false], vec![true, true], 2, false));
+
+        let f64_two = inspect_wrapper_elision(
+            "function f(n) { let s = 0; for (let i = 0; i < n; i++) s = s + i * 0.5; return s; }\nf(4) + f(6);",
+        );
+        assert_eq!(f64_two, (vec![true, true], vec![true, true], 3, true));
+
+        let arr_one = inspect_wrapper_elision(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a[n - 1]; }\nfill(10);",
+        );
+        assert_eq!(arr_one, (vec![true, false], vec![true, true], 2, true));
+
+        let arr_two = inspect_wrapper_elision(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a[n - 1]; }\nfill(4) + fill(6);",
+        );
+        assert_eq!(arr_two, (vec![true, true], vec![true, true], 3, true));
+
+        let leaf_i32 = inspect_wrapper_elision("function add(a, b) { return a + b; }\nadd(1, 2);");
+        assert_eq!(leaf_i32.0, vec![true, true]);
+        assert_eq!(leaf_i32.1, vec![true, true]);
+        assert_eq!(leaf_i32.2, 3);
     }
 }
 
@@ -2139,7 +2216,7 @@ mod tests {
         let wrong_sig = obj.make_signature();
         obj.declare_function("sje_rt_add", Linkage::Import, &wrong_sig)
             .unwrap();
-        compile_to_cranelift(&module, &mut obj).is_err()
+        codegen::compile_to_cranelift(&module, &mut obj).is_err()
     }
 
     fn fail_during_define(src: &str) -> bool {
@@ -2148,8 +2225,8 @@ mod tests {
         let builder =
             ObjectBuilder::new(isa, "err_def", cranelift_module::default_libcall_names()).unwrap();
         let mut obj = ObjectModule::new(builder);
-        compile_to_cranelift(&module, &mut obj).unwrap();
-        compile_to_cranelift(&module, &mut obj).is_err()
+        codegen::compile_to_cranelift(&module, &mut obj).unwrap();
+        codegen::compile_to_cranelift(&module, &mut obj).is_err()
     }
 
     #[test]
@@ -4668,5 +4745,111 @@ mod tests {
             }
         ));
         assert!(unlinked);
+    }
+
+    #[test]
+    fn single_site_direct_twin_call_parity() {
+        let (vm, aot) = run_both_pure_i32(
+            "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; }\nfunction run(x) { return sum(x); }\n[run(10), run(5.5), run('6')].join(',');",
+        );
+        assert_eq!(vm, "45,15,15");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfunction run(x) { return fib(x); }\n[run(10), run(5.5), run('6')].join(',');",
+        );
+        assert_eq!(vm, "55,9,8");
+        assert_eq!(vm, aot);
+
+        // Single-site recursive pure-i32 twins must stay on the VM stack.
+        let (err, unlinked) = run_native_aot_err(
+            "function rec(n) { if (n <= 0) return 0; return rec(n - 1) ^ 1; }\nrec(1000000);",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sumFrom(start, n) { let s = start; for (let i = 0; i < n; i++) s = s + 1; return s; }\nsumFrom(2147483647, 5);",
+        );
+        assert_eq!(vm, "2147483652");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function sumFrom(start, n) { let s = start; for (let i = 0; i < n; i++) s = s + 1; return s; }\nsumFrom(10);",
+        );
+        assert_eq!(vm, "10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\n[fib(8), fib(5.5), fib('6')].join(',');",
+        );
+        assert_eq!(vm, "21,9,8");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x) { let s = x; for (let i = 0; i < 1; i++) s = s * 0.5; return s; }\nObject.is(f(-0.0), -0);",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x) { let s = x; for (let i = 0; i < 2; i++) s = s + 0.5; return s; }\nNumber.isNaN(f(NaN));",
+        );
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\nfunction run(a, b) { return f(a, b); }\n[run(5, 2.5), run(6.5, 2), run('6', 2), run(true, 0.5)].join(',');",
+        );
+        assert_eq!(vm, "6,9.75,9,6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_f64(
+            "function f(x, y) { let s = 0; for (let i = 0; i < 3; i++) s = s + x / y; return s; }\n[f(5, 2.5), f('6', 2), f(6)].join(',');",
+        );
+        assert_eq!(vm, "6,9,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function acc(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return a[0] + a[1]; }\nfunction run(n, x) { return acc(n, x); }\n[run(2, 10), run(2, 2147483647), run(2, 1.5), run('2', 3)].join(',');",
+        );
+        assert_eq!(vm, "20,4294967294,3,6");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array(
+            "function acc(n, x) { const a = []; for (let i = 0; i < n; i++) a.push(x); return a[0] + a[1]; }\n[acc(2, 10), acc(2, 2147483647), acc('2', 3)].join(',');",
+        );
+        assert_eq!(vm, "20,4294967294,6");
+        assert_eq!(vm, aot);
+
+        // Callers of wrapper-skipped looping/recursive twins stay excluded from helper dispatch.
+        assert!(!helper_dispatch_entry(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfunction run(x) { return fib(x); }\nrun(10);",
+            "run",
+        ));
+
+        assert!(!helper_dispatch_entry(
+            "function f(x) { let s = 0; for (let i = 0; i < x; i++) s = s + 0.5; return s; }\nfunction run(x) { return f(x); }\nrun(4);",
+            "run",
+        ));
+
+        assert!(!helper_dispatch_entry(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\nfunction run(x) { return fill(x); }\nrun(4);",
+            "run",
+        ));
+
+        // Eager GC inside an inline single-site twin fallback keeps caller roots alive.
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function sum(x, n) { let s = 0; for (let i = 0; i < n; i++) s = s + x; return s; }\nfunction run(arg) { let total = 0; for (let i = 0; i < 3; i++) { const keep = { tag: i + 1 }; total += sum(arg, 2) + keep.tag; } return total; }\nrun({ valueOf() { const tmp = { a: 1 }; return 5; } });",
+        );
+        assert_eq!(out, "36");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
     }
 }
