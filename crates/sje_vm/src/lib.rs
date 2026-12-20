@@ -1181,6 +1181,29 @@ mod tests {
     }
 
     #[test]
+    fn relational_operands() {
+        let result = run_js("({valueOf() { return 1 }}) < 2");
+        assert_eq!(result, "true");
+
+        let result = run_js("({toString() { return '20' }}) <= '3'");
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "let log = ''; const n = x => ({valueOf() { log += x; return x }}); n(2) > n(1); log",
+        );
+        assert_eq!(result, "21");
+
+        let result = run_js("({[Symbol.toPrimitive](hint) { return hint }}) >= 'number'");
+        assert_eq!(result, "true");
+
+        let result = run_js_err_name("if (({valueOf() { throw new TypeError() }}) > 0) {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Symbol() < 2");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
     fn control_flow_scoping_and_operators() {
         let out = run_js(
             "let log = ''; function f() { try { log += 't'; return 1; } finally { log += 'f'; } }\n[f(), log].join(',');",

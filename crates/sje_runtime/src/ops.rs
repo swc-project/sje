@@ -1085,6 +1085,22 @@ impl Heap {
         JsValue::from_number(na.powf(nb))
     }
 
+    /// Coerce relational operands in source order, including for > and >=.
+    pub fn relational_operands(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        lhs: JsValue,
+        rhs: JsValue,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let (a, b) = self.coerce_primitive_pair(invoker, lhs, rhs, PrimitiveHint::Number)?;
+        if a.is_symbol() || b.is_symbol() {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a number",
+            ));
+        }
+        Ok((a, b))
+    }
+
     /// Evaluates JavaScript `<` relational comparison.
     #[inline]
     pub fn less_than(&self, a: JsValue, b: JsValue) -> bool {
