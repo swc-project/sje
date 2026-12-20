@@ -38,7 +38,7 @@ use crate::packed::{
     OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL, OP_MUL_INT_IMM, OP_NE, OP_NEG, OP_NEW_ARRAY,
     OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM, OP_SET_GLOBAL,
     OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM, OP_SLOW,
-    OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr,
+    OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_TO_ELEM_KEY, OP_USHR, PackedInstr,
     compute_needs_reg_init, lower_function,
 };
 use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
@@ -802,6 +802,12 @@ fn add_upval_int_imm_fast(
     } else {
         None
     }
+}
+
+/// Returns `true` if `a == b` calls `ToPrimitive` on an object operand.
+#[inline(always)]
+fn loose_eq_needs_invoker(a: JsValue, b: JsValue) -> bool {
+    a.is_object_like() != b.is_object_like() && !a.is_nullish() && !b.is_nullish()
 }
 
 #[inline(always)]
@@ -2649,6 +2655,13 @@ impl Vm {
                                 break InnerExit::Orig((pc - 1) as u32);
                             }
                         }
+                        OP_TO_ELEM_KEY => {
+                            if regs[instr.b() as usize].is_object_like()
+                                && !regs[instr.a() as usize].is_nullish()
+                            {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                        }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
@@ -2931,14 +2944,22 @@ impl Vm {
                             regs[instr.a() as usize] = JsValue::from_bool(b);
                         }
                         OP_EQ => {
-                            let b = heap
-                                .abstract_eq(regs[instr.b() as usize], regs[instr.c() as usize]);
-                            regs[instr.a() as usize] = JsValue::from_bool(b);
+                            let lhs = regs[instr.b() as usize];
+                            let rhs = regs[instr.c() as usize];
+                            if loose_eq_needs_invoker(lhs, rhs) {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                            regs[instr.a() as usize] =
+                                JsValue::from_bool(heap.abstract_eq(lhs, rhs));
                         }
                         OP_NE => {
-                            let b = !heap
-                                .abstract_eq(regs[instr.b() as usize], regs[instr.c() as usize]);
-                            regs[instr.a() as usize] = JsValue::from_bool(b);
+                            let lhs = regs[instr.b() as usize];
+                            let rhs = regs[instr.c() as usize];
+                            if loose_eq_needs_invoker(lhs, rhs) {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                            regs[instr.a() as usize] =
+                                JsValue::from_bool(!heap.abstract_eq(lhs, rhs));
                         }
                         OP_LT => {
                             let Some(b) =
@@ -4147,18 +4168,16 @@ impl Vm {
                 Ok(None)
             }
             Instr::Eq { dst, lhs, rhs } => {
-                let b = heap.abstract_eq(
-                    self.regs[base + lhs as usize],
-                    self.regs[base + rhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = heap.loose_eq_invoker(self, a, c)?;
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
             Instr::Ne { dst, lhs, rhs } => {
-                let b = !heap.abstract_eq(
-                    self.regs[base + lhs as usize],
-                    self.regs[base + rhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = !heap.loose_eq_invoker(self, a, c)?;
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
@@ -4771,6 +4790,7 @@ impl Vm {
                     prototype_writable: true,
                     bound_this,
                     is_arrow: child.is_arrow,
+                    is_constructor: !child.is_arrow && !child.is_generator && !child.is_async,
                     extra_props: None,
                     home_object,
                     super_ctor: None,
@@ -4971,6 +4991,14 @@ impl Vm {
                         sje_runtime::PropKey::Sym(s) => JsValue::from_sym_id(s),
                     };
                     self.regs[base + dst as usize] = out;
+                    None
+                })
+            }
+            Instr::ToElemKey { obj, key } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                heap.to_elem_key_invoker(self, target, k).map(|k| {
+                    self.regs[base + key as usize] = k;
                     None
                 })
             }
@@ -5925,6 +5953,7 @@ impl Vm {
 
 fn alloc_arguments_obj(heap: &mut Heap, args: &[JsValue]) -> ObjId {
     let obj = heap.alloc_object();
+    heap.mark_arguments_object(obj);
     for (i, &v) in args.iter().enumerate() {
         let k = heap.intern(&i.to_string());
         heap.set_object_prop(obj, k, v);
@@ -6403,6 +6432,9 @@ impl JsInvoker for Vm {
                     Some(new_target),
                     Some(oid) == heap.shared_array_buffer_ctor,
                 );
+            }
+            if new_target != target && Some(oid) == heap.data_view_ctor {
+                return heap.construct_data_view(self, args, Some(new_target));
             }
             if Some(oid) == heap.iterator_ctor {
                 // `Iterator` is abstract: only a subclass `new.target` can construct it.

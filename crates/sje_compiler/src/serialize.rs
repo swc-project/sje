@@ -808,9 +808,10 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 4] = [
+const HIGH_OPCODES: [u8; 5] = [
     180, 181, // Global declarations and `delete` of global bindings.
     190, 191, // Temporal dead zone checks.
+    200, // Property key conversion before evaluating an assigned value.
 ];
 
 /// Whether `op` is in [`HIGH_OPCODES`].
@@ -878,7 +879,7 @@ macro_rules! dispatch_op_shape {
             | 113 | 190 => $u16,
             45 | 96 | 180 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
-            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
+            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 => $u16x3,
@@ -927,7 +928,7 @@ macro_rules! dispatch_le_decode_shape {
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 | 190 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 => $payload6,
@@ -1388,6 +1389,7 @@ const _: () = {
                 check_u16x3(&instr, 118, dst, src, excluded)
             }
             Instr::ToPropKey { dst, src } => check_u16x2(&instr, 112, dst, src),
+            Instr::ToElemKey { obj, key } => check_u16x2(&instr, 200, obj, key),
             Instr::AllocPrivateBrand { dst } => check_u16(&instr, 113, dst),
             Instr::GetTemplateObject { dst, site_id } => check_u16_u32(&instr, 114, dst, site_id),
             Instr::MakeSuppressedError {
@@ -1801,6 +1803,7 @@ const _: () = {
         Instr::DeleteGlobal { dst: 0, name: 0 },
         Instr::LoadEmpty { dst: 0 },
         Instr::CheckTdz { src: 0, name: 0 },
+        Instr::ToElemKey { obj: 0, key: 0 },
     ];
 
     let mut i = 0;
@@ -3630,6 +3633,7 @@ mod tests {
                 val: 3,
             },
             Instr::ToPropKey { dst: 1, src: 2 },
+            Instr::ToElemKey { obj: 3, key: 4 },
             Instr::AllocPrivateBrand { dst: 5 },
             Instr::GetTemplateObject {
                 dst: 1,
@@ -5307,10 +5311,10 @@ mod tests {
                 rhs: 1,
             },
         ]);
-        mid_bad_op.push(200);
+        mid_bad_op.push(201);
         mid_bad_op.extend_from_slice(&[0u8; 8]);
         let res = decode_rejection(&module_with_single_function_code(4, &mid_bad_op));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(200)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(201)), true));
 
         // Truncated instructions at every distinct encoded length (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17)
         let prefix = [
@@ -6335,7 +6339,7 @@ mod tests {
 
         assert_unknown_opcode_boundaries(123);
 
-        assert_unknown_opcode_boundaries(200);
+        assert_unknown_opcode_boundaries(201);
 
         assert_unknown_opcode_boundaries(255);
     }

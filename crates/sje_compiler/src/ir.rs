@@ -64,8 +64,9 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121`, `180..=181`, and `190..=191`) and the
-/// `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec` serialization.
+/// Discriminants match `.sjec` wire opcodes (`0..=121`, `180..=181`, `190..=191`, and `200`)
+/// and the `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec`
+/// serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
 pub enum Instr {
@@ -425,6 +426,15 @@ pub enum Instr {
         dst: u16,
         src: u16,
     } = 112,
+    /// Replaces the computed member key in `key` with `ToPrimitive(key, string)`
+    /// (the step of `ToPropertyKey` that runs user code) when the key is an object
+    /// and the base in `obj` is not `null` or `undefined`. Other keys stay
+    /// unchanged. A compound assignment or an update expression emits it so that
+    /// the read and the write of the reference convert the key once.
+    ToElemKey {
+        obj: u16,
+        key: u16,
+    } = 200,
     DeleteElem {
         dst: u16,
         obj: u16,

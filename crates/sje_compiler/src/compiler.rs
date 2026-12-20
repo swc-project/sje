@@ -8313,6 +8313,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     let key_reg = self.cur_mut().alloc_reg();
                     self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                    // The read and the write convert an object key once.
+                    self.cur_mut().emit(Instr::ToElemKey {
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
                     self.cur_mut().emit(Instr::GetElem {
                         dst: val_reg,
                         obj: obj_reg,
@@ -8460,6 +8465,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     let key_reg = self.cur_mut().alloc_reg();
                     self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                    // The read and the write convert an object key once.
+                    self.cur_mut().emit(Instr::ToElemKey {
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
                     self.cur_mut().emit(Instr::GetElem {
                         dst: cur_reg,
                         obj: obj_reg,

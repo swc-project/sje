@@ -923,6 +923,9 @@ pub struct JsObject {
     inline_cap: u8,
     flags: u8,
     pub is_error: bool,
+    /// `true` for an arguments object, which has the `Arguments` built-in tag
+    /// in `Object.prototype.toString`.
+    pub is_arguments: bool,
 }
 
 const _: () = {
@@ -960,6 +963,7 @@ impl JsObject {
             inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 
@@ -984,6 +988,7 @@ impl JsObject {
             inline_cap: 0,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 
@@ -1260,6 +1265,9 @@ pub struct JsClosure {
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
+    /// `true` when the closure has a `[[Construct]]` method: it is not an
+    /// arrow, generator, or async function.
+    pub is_constructor: bool,
     pub extra_props: Option<ObjId>,
     pub home_object: Option<JsValue>,
     pub super_ctor: Option<JsValue>,
@@ -1555,6 +1563,8 @@ pub struct Heap {
     free_strings: Vec<u32>,
     /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
     pub(crate) regexp_input_cache: crate::regexp::RegExpInputCache,
+    /// The original `RegExp` built-ins that the RegExp fast paths check for.
+    pub(crate) regexp_pristine: crate::regexp::RegExpPristine,
 
     objects: Vec<Option<JsObject>>,
     pub fast_objects: Vec<FastObjectView>,
@@ -1604,6 +1614,9 @@ pub struct Heap {
     pub object_ctor: Option<ObjId>,
     pub array_buffer_ctor: Option<ObjId>,
     pub shared_array_buffer_ctor: Option<ObjId>,
+    pub data_view_ctor: Option<ObjId>,
+    /// The 12 concrete TypedArray constructors, indexed by `TypedArrayKind`.
+    pub typed_array_ctors: [Option<ObjId>; 12],
     /// Intrinsic `%Array%` constructor used by `ArraySpeciesCreate`.
     pub array_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
@@ -1840,6 +1853,7 @@ impl Heap {
             intern_map,
             free_strings: Vec::new(),
             regexp_input_cache: crate::regexp::RegExpInputCache::default(),
+            regexp_pristine: crate::regexp::RegExpPristine::default(),
             objects,
             fast_objects,
             free_objects: Vec::new(),
@@ -1906,6 +1920,8 @@ impl Heap {
             promise_then_fn: None,
             array_buffer_ctor: None,
             shared_array_buffer_ctor: None,
+            data_view_ctor: None,
+            typed_array_ctors: [None; 12],
             array_ctor: None,
             array_species_getter: None,
             eval_fn: None,
@@ -5357,7 +5373,7 @@ impl Heap {
     /// Returns `true` if `val` can be invoked as a constructor (`new` / `Reflect.construct`).
     pub fn is_constructor_val(&self, val: JsValue) -> bool {
         if let Some(fid) = val.as_func_id() {
-            return !self.get_closure(fid).is_arrow;
+            return self.get_closure(fid).is_constructor;
         }
         if let Some(nid) = val.as_native_fn_id() {
             return self.native_fn(nid).is_constructor;
@@ -5518,6 +5534,7 @@ impl Heap {
         ));
         worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
         worklist.push(JsValue::from_obj_id(self.protos.regexp_proto));
+        worklist.extend(self.regexp_pristine.gc_roots());
         worklist.push(JsValue::from_obj_id(self.protos.weak_map_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));
@@ -5538,9 +5555,14 @@ impl Heap {
         for p in self.protos.native_error_protos {
             worklist.push(JsValue::from_obj_id(p));
         }
-        for oid in [self.array_buffer_ctor, self.shared_array_buffer_ctor]
-            .into_iter()
-            .flatten()
+        for oid in [
+            self.array_buffer_ctor,
+            self.shared_array_buffer_ctor,
+            self.data_view_ctor,
+        ]
+        .into_iter()
+        .chain(self.typed_array_ctors)
+        .flatten()
         {
             worklist.push(JsValue::from_obj_id(oid));
         }
@@ -5675,6 +5697,10 @@ impl Heap {
                                     }
                                     ExoticObject::StringIterator { target, .. } => {
                                         marked.strs.insert(target.0);
+                                    }
+                                    ExoticObject::RegExpStringIterator(state) => {
+                                        worklist.push(state.matcher);
+                                        marked.strs.insert(state.string.0);
                                     }
                                     ExoticObject::MapIterator { target, .. } => {
                                         worklist.push(JsValue::from_map_id(*target));

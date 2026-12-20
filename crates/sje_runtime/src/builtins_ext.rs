@@ -19,6 +19,7 @@ use crate::{
     exotic::{BoundFunctionState, ExoticObject},
     heap::{Heap, JsInvoker, NativeCallSlots, NativeFn, PropKey},
     json::{JsonParseNode, json_parse, json_parse_with_nodes},
+    ops::PrimitiveHint,
 };
 
 const MAX_TIME_MS: f64 = 8.64e15;
@@ -365,6 +366,19 @@ fn install_full_date(heap: &mut Heap) {
     let sym_tag = heap.well_known_symbols.to_string_tag;
     let tag_v = JsValue::from_str_id(heap.intern("Date"));
     heap.set_object_symbol_prop(proto, sym_tag, tag_v);
+    let sym_to_prim = heap.well_known_symbols.to_primitive;
+    let to_prim = heap.register_native_fn("[Symbol.toPrimitive]", 1, date_to_primitive);
+    heap.object_define_own_property(
+        proto,
+        PropKey::Sym(sym_to_prim),
+        Some(JsValue::from_native_fn_id(to_prim)),
+        Some(false),
+        None,
+        None,
+        Some(false),
+        Some(true),
+    )
+    .expect("Date.prototype[@@toPrimitive] can be defined");
 
     let ctor = heap.alloc_object();
     let call_fn = heap.register_native_fn("Date", 7, date_call);
@@ -379,6 +393,33 @@ fn install_full_date(heap: &mut Heap) {
     install_method(heap, ctor, "UTC", 7, date_static_utc);
     install_method(heap, ctor, "parse", 1, date_static_parse);
     heap.set_global("Date", JsValue::from_obj_id(ctor));
+}
+
+/// `Date.prototype[@@toPrimitive](hint)` (ECMA-262 §21.4.4.45): the `default`
+/// hint converts like the `string` hint.
+fn date_to_primitive(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(
+            "Date.prototype[Symbol.toPrimitive] called on non-object",
+        ));
+    }
+    let hint = match args.first().and_then(|v| v.as_str_id()) {
+        Some(sid) => match heap.get_str(sid) {
+            "string" | "default" => Some(PrimitiveHint::String),
+            "number" => Some(PrimitiveHint::Number),
+            _ => None,
+        },
+        None => None,
+    };
+    let Some(hint) = hint else {
+        return Err(JsError::type_error("Invalid hint"));
+    };
+    heap.ordinary_to_primitive(invoker, this_val, hint)
 }
 
 pub(crate) fn require_date(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, f64)> {
@@ -416,7 +457,7 @@ fn date_ctor(
         {
             *t
         } else {
-            let prim = heap.to_primitive(invoker, a, crate::ops::PrimitiveHint::Default)?;
+            let prim = heap.to_primitive(invoker, a, PrimitiveHint::Default)?;
             if let Some(sid) = prim.as_str_id() {
                 parse_date_string(heap.get_str(sid))
             } else {

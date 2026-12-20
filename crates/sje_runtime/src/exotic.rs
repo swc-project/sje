@@ -332,6 +332,19 @@ pub struct BoundFunctionState {
     pub bound_args: Vec<JsValue>,
 }
 
+/// State of a RegExp String Iterator created by the generic
+/// `RegExp.prototype[Symbol.matchAll]`.
+#[derive(Clone, Debug)]
+pub struct RegExpStringIteratorState {
+    /// The RegExp object that `CreateRegExpStringIterator` received as `R`.
+    pub matcher: JsValue,
+    /// The string to match.
+    pub string: StrId,
+    pub global: bool,
+    pub full_unicode: bool,
+    pub done: bool,
+}
+
 /// Exotic internal slots attached to specialized ECMAScript objects.
 ///
 /// Any object carrying `ExoticObject` sets `FastObjectView.flags = 1`, keeping
@@ -349,6 +362,9 @@ pub enum ExoticObject {
         target: StrId,
         byte_offset: usize,
     },
+    /// A RegExp String Iterator that calls the `exec` method of `matcher` on
+    /// each step, for a matcher whose `exec` may be user code.
+    RegExpStringIterator(Box<RegExpStringIteratorState>),
     MapIterator {
         target: MapId,
         index: usize,
