@@ -75,3 +75,46 @@ fn dynamic_imports() {
     let output = run_file(&root, &["--module", "run", "app/main.js"]);
     assert_eq!(output, "42\n");
 }
+
+#[test]
+fn local_date_fields() {
+    fn in_zone(zone: &str, source: &str) -> String {
+        let result = Command::new(SJE)
+            .env("TZ", zone)
+            .args(["-e", source])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        stdout(&result).trim().to_owned()
+    }
+
+    let result = in_zone("Asia/Seoul", "new Date('2024-01-01T00:00:00Z').getHours()");
+    assert_eq!(result, "9");
+
+    let result = in_zone(
+        "Asia/Seoul",
+        "new Date('2024-01-01T00:00:00Z').getUTCHours()",
+    );
+    assert_eq!(result, "0");
+
+    let result = in_zone("Asia/Seoul", "new Date(2024, 0, 1, 9).toISOString()");
+    assert_eq!(result, "2024-01-01T00:00:00.000Z");
+
+    let result = in_zone(
+        "America/New_York",
+        "new Date('2024-07-01').getTimezoneOffset()",
+    );
+    assert_eq!(result, "240");
+
+    let result = in_zone(
+        "America/New_York",
+        "new Date('2024-03-10T02:30:00').getHours()",
+    );
+    assert_eq!(result, "3");
+
+    let result = in_zone(
+        "Asia/Seoul",
+        "const d = new Date(0); d.setHours(10); d.getUTCHours()",
+    );
+    assert_eq!(result, "1");
+}

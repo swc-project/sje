@@ -983,6 +983,8 @@ enum VarStorage {
 #[derive(Clone, Copy, Debug)]
 struct HoistedVar<'a> {
     name: &'a str,
+    /// The binding identifier node.
+    node: NodeId,
     captured: bool,
     /// Whether the name is the Annex B.3.2 var binding of a block-level function.
     annex_b: bool,
@@ -1449,6 +1451,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_generator: self.is_generator,
             is_async: self.is_async,
             uses_arguments: self.uses_arguments,
+            strict: self.strict,
             num_regs: self.max_regs,
             num_local_cells: self.num_local_cells,
             captured_params: self.captured_params,
@@ -1471,6 +1474,7 @@ fn placeholder_proto() -> FunctionProto {
         is_generator: false,
         is_async: false,
         uses_arguments: false,
+        strict: false,
         num_regs: 0,
         num_local_cells: 0,
         captured_params: Vec::new(),
@@ -1782,6 +1786,12 @@ struct ModuleCompiler<'a, 's, B> {
     /// Name nodes of function declarations already instantiated at the start of their
     /// block, which their statement only re-evaluates for Annex B.3.2.
     hoisted_block_fns: FxHashSet<NodeId>,
+    /// Identifier nodes of the references to `let`, `const`, and `class` bindings that can run
+    /// while the binding is in its temporal dead zone. Each one gets a `CheckTdz`.
+    tdz_refs: FxHashSet<NodeId>,
+    /// Binding identifier nodes of the lexical declarations whose bindings are created
+    /// uninitialized before the declaration runs (see [`Self::predeclare_tdz_binding`]).
+    tdz_bindings: FxHashSet<NodeId>,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1813,6 +1823,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            tdz_refs: FxHashSet::default(),
+            tdz_bindings: FxHashSet::default(),
         }
     }
 
@@ -1858,6 +1870,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            tdz_refs: FxHashSet::default(),
+            tdz_bindings: FxHashSet::default(),
         }
     }
 
@@ -2775,6 +2789,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => None,
             };
             if let Some(decl) = decl_opt {
+                let init_end = self.ast.span(stmt.node_id()).end;
                 match self.ast.decl_data(decl) {
                     DeclData::VariableDeclaration(vd) => {
                         let is_const = matches!(
@@ -2808,6 +2823,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     _ => {}
                 }
+                self.predeclare_tdz_decl(decl, init_end, false);
             }
         }
         if self.has_any_var {
@@ -3425,6 +3441,239 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Declares ahead of time the `let`, `const`, `using`, `await using`, and `class` bindings
+    /// of `stmts` that a reference can use before the declaration initializes them, and puts
+    /// them in their temporal dead zone. Other lexical bindings are declared when their
+    /// declaration runs. With `every_ref`, every reference can run before the initialization,
+    /// as in the case block of a `switch` statement, where a case clause can skip it.
+    fn predeclare_tdz_stmts(&mut self, stmts: SubRange<Stmt<B>>, every_ref: bool) {
+        if self.is_fast() {
+            return;
+        }
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) {
+                let init_end = self.ast.span(stmt.node_id()).end;
+                self.predeclare_tdz_decl(decl, init_end, every_ref);
+            }
+        }
+    }
+
+    /// Declares the bindings of `decl` in their temporal dead zone if a reference can use them
+    /// before they are initialized. A class declaration initializes its binding when evaluation
+    /// reaches `init_end`. See [`Self::predeclare_tdz_stmts`].
+    fn predeclare_tdz_decl(&mut self, decl: Decl<B>, init_end: u32, every_ref: bool) {
+        match self.ast.decl_data(decl) {
+            DeclData::VariableDeclaration(vd) => {
+                self.predeclare_tdz_var_decl(vd, None, every_ref);
+            }
+            DeclData::Class(cls) => {
+                let Some(id) = cls.id(self.ast) else {
+                    return;
+                };
+                // The class binding is initialized before any method, field initializer, or
+                // static block can run, so only the references in the class heritage, in the
+                // computed keys, and outside the class can use the binding before that.
+                let mut safe = Vec::new();
+                for id in cls.body(self.ast).body(self.ast).iter() {
+                    let elem = self.ast.get_node_in_sub_range(id);
+                    let node = match self.ast.class_element_data(elem) {
+                        ClassElementData::MethodDefinition(md) => md.value(self.ast).node_id(),
+                        ClassElementData::PropertyDefinition(pd) => match pd.value(self.ast) {
+                            Some(value) => value.node_id(),
+                            None => continue,
+                        },
+                        ClassElementData::StaticBlock(sb) => sb.node_id(),
+                        _ => continue,
+                    };
+                    safe.push(self.ast.span(node));
+                }
+                let var = HoistedVar {
+                    name: self.ast.get_utf8(id.name(self.ast)),
+                    node: id.node_id().into_raw(),
+                    captured: self.is_captured(id.node_id().into_raw()),
+                    annex_b: false,
+                };
+                self.predeclare_tdz_binding(var, false, init_end, &safe, every_ref);
+            }
+            _ => {}
+        }
+    }
+
+    /// Declares the bindings of the lexical declaration `vd` in their temporal dead zone if a
+    /// reference can use them before they are initialized. Each binding is initialized at the
+    /// end of its declarator, or at `head_end` in the head of a `for-in` or `for-of` loop.
+    fn predeclare_tdz_var_decl(
+        &mut self,
+        vd: VariableDeclaration<B>,
+        head_end: Option<u32>,
+        every_ref: bool,
+    ) {
+        let is_const = match vd.kind(self.ast) {
+            VariableKind::Var => return,
+            VariableKind::Let => false,
+            VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing => true,
+        };
+        let mut names = Vec::new();
+        let mut safe = Vec::new();
+        for id in vd.declarators(self.ast).iter() {
+            let d = self.ast.get_node_in_sub_range(id);
+            let init_end = head_end.unwrap_or_else(|| self.ast.span(d.node_id()).end);
+            names.clear();
+            self.collect_pat_idents(d.id(self.ast), &mut names);
+            safe.clear();
+            if let Some(init) = d.init(self.ast) {
+                self.collect_uncalled_fn_spans(init, &mut safe);
+            }
+            for &var in &names {
+                self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
+            }
+        }
+    }
+
+    /// Collects the spans of the functions that evaluating `expr` creates but does not call:
+    /// `expr` itself when it is a function, and the functions among the property values of an
+    /// object literal or the elements of an array literal.
+    fn collect_uncalled_fn_spans(&self, expr: Expr<B>, out: &mut Vec<Span>) {
+        match self.ast.expr_data(expr) {
+            ExprData::Function(_) | ExprData::ArrowFunctionExpression(_) => {
+                out.push(self.ast.span(expr.node_id()));
+            }
+            ExprData::ParenthesizedExpression(paren) => {
+                self.collect_uncalled_fn_spans(paren.expression(self.ast), out);
+            }
+            ExprData::ObjectExpression(obj) => {
+                for id in obj.properties(self.ast).iter() {
+                    let prop = self.ast.get_node_in_sub_range(id);
+                    if let ObjectPropertyKindData::ObjectProperty(p) =
+                        self.ast.object_property_kind_data(prop)
+                    {
+                        self.collect_uncalled_fn_spans(p.value(self.ast), out);
+                    }
+                }
+            }
+            ExprData::ArrayExpression(arr) => {
+                for id in arr.elements(self.ast).iter() {
+                    if let Some(el) = self.ast.get_node_in_sub_range(id)
+                        && let ArgumentData::Expr(e) = self.ast.argument_data(el)
+                    {
+                        self.collect_uncalled_fn_spans(e, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Declares `var` in the current scope and stores the uninitialized sentinel in it, if a
+    /// reference can use the binding before evaluation reaches `init_end`.
+    fn predeclare_tdz_binding(
+        &mut self,
+        var: HoistedVar<'a>,
+        is_const: bool,
+        init_end: u32,
+        safe: &[Span],
+        every_ref: bool,
+    ) {
+        if !self.collect_tdz_refs(var.node, init_end, safe, every_ref) {
+            return;
+        }
+        self.tdz_bindings.insert(var.node);
+        let storage = self.cur_mut().declare_local_with_const(
+            Cow::Borrowed(var.name),
+            var.captured,
+            is_const,
+        );
+        let save = self.cur().next_reg;
+        let reg = match storage {
+            VarStorage::LocalReg(r) => r,
+            _ => self.cur_mut().alloc_reg(),
+        };
+        self.cur_mut().emit(Instr::LoadEmpty { dst: reg });
+        self.emit_store_storage(storage, reg);
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Records the references to the lexical binding declared at the binding identifier
+    /// `ident` that can use the binding before it is initialized, and returns whether there
+    /// is one.
+    ///
+    /// Evaluation initializes the binding when it reaches `init_end`. A reference before
+    /// `init_end` can run before that, and so can a reference in a function declaration that
+    /// is created before that (see [`runs_before`]). A reference inside a span of `safe` runs
+    /// after the initialization. With `every_ref`, every reference can run before the
+    /// initialization.
+    fn collect_tdz_refs(
+        &mut self,
+        ident: NodeId,
+        init_end: u32,
+        safe: &[Span],
+        every_ref: bool,
+    ) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return false;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        let Some(sym) = semantic.symbol_of(ident) else {
+            return false;
+        };
+        let decl_scope = semantic.scope_of_symbol(sym);
+        let mut found = false;
+        for &ref_id in semantic.uses(sym) {
+            let reference = semantic.reference(ref_id);
+            let start = raw_ast.span(reference.node).start;
+            if safe
+                .iter()
+                .any(|span| span.start <= start && start < span.end)
+            {
+                continue;
+            }
+            if every_ref
+                || start < init_end
+                || runs_before(semantic, raw_ast, reference.scope, decl_scope, init_end)
+            {
+                self.tdz_refs.insert(reference.node);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Returns whether the reference at `node` can use a binding in its temporal dead zone.
+    #[inline]
+    fn needs_tdz_check(&self, node: NodeId) -> bool {
+        !self.tdz_refs.is_empty() && self.tdz_refs.contains(&node)
+    }
+
+    /// Emits a check that throws a `ReferenceError` if `reg`, which holds the value of the
+    /// binding `name`, holds the uninitialized sentinel.
+    fn emit_check_tdz(&mut self, reg: u16, name: &'a str) {
+        let name = self.intern_str(name);
+        self.cur_mut().emit(Instr::CheckTdz { src: reg, name });
+    }
+
+    /// Emits a check that throws a `ReferenceError` if the binding that the reference `node`
+    /// to `name` uses is in its temporal dead zone, when the reference can run there.
+    fn emit_ref_tdz_check(&mut self, node: NodeId, name: &'a str) {
+        if !self.needs_tdz_check(node) {
+            return;
+        }
+        if self.cur().inner_with_count(name) == 0
+            && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
+        {
+            self.emit_check_tdz(r, name);
+            return;
+        }
+        let save = self.cur().next_reg;
+        let tmp = self.cur_mut().alloc_reg();
+        self.emit_load_var(tmp, name);
+        self.emit_check_tdz(tmp, name);
+        self.cur_mut().next_reg = save;
+    }
+
     /// Returns the function declaration that `stmt` contributes to the lexically scoped
     /// declarations of its statement list, looking through labels.
     fn block_function_decl(
@@ -3493,6 +3742,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Performs BlockDeclarationInstantiation for the statement list of a block in the
     /// current scope.
     fn instantiate_block_declarations(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
+        self.predeclare_tdz_stmts(stmts, false);
         let mut pending = 0;
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
@@ -4478,7 +4728,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     };
                     match storage {
                         VarStorage::LocalReg(r) => {
-                            if let Some(expr) = init {
+                            if let Some(expr) = init
+                                && self.tdz_bindings.contains(&ident.node_id().into_raw())
+                            {
+                                // `r` holds the uninitialized sentinel, which the initializer
+                                // can read, so compile it into a temporary register.
+                                let save = self.cur().next_reg;
+                                let tmp = self.cur_mut().alloc_reg();
+                                self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
+                                self.cur_mut().emit(Instr::Move { dst: r, src: tmp });
+                                self.cur_mut().next_reg = save;
+                            } else if let Some(expr) = init {
                                 self.compile_named_expr_into(expr, r, binding_fn_name.clone())?;
                             } else if !reuse_var {
                                 self.cur_mut().emit(Instr::LoadUndef { dst: r });
@@ -4641,6 +4901,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     }
                 } else {
+                    self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                     self.emit_store_var(name, val_reg)?;
                 }
                 Ok(())
@@ -4988,6 +5249,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 ForStatementInitData::VariableDeclaration(vd) => {
                     let is_let = vd.kind(self.ast) == VariableKind::Let;
                     let locals_before = self.cur().locals.len();
+                    if !self.is_fast() {
+                        self.predeclare_tdz_var_decl(vd, None, false);
+                    }
                     self.compile_var_decl(vd)?;
                     if is_let {
                         for b in &self.cur().locals[locals_before..] {
@@ -5067,7 +5331,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let item_reg = self.cur_mut().alloc_reg();
         let done_reg = self.cur_mut().alloc_reg();
 
-        self.compile_expr_into(fof.right(self.ast), src_reg)?;
+        let head_end = self.ast.span(fof.right(self.ast).node_id()).end;
+        self.compile_for_head_expr(fof.left(self.ast), fof.right(self.ast), head_end, src_reg)?;
         self.cur_mut().emit(Instr::GetIterator {
             dst: iter_reg,
             src: src_reg,
@@ -5150,7 +5415,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let try_depth = self.cur().try_exclusions.len();
         self.cur_mut().try_exclusions.push(Vec::new());
-        self.bind_for_left_per_iteration(fof.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fof.left(self.ast), item_reg, head_end)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5282,7 +5547,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.bind_for_left(left, item_reg)?;
         }
 
-        self.compile_expr_into(fin.right(self.ast), obj_reg)?;
+        let head_end = self.ast.span(fin.right(self.ast).node_id()).end;
+        self.compile_for_head_expr(left, fin.right(self.ast), head_end, obj_reg)?;
         self.cur_mut().emit(Instr::ObjectKeys {
             dst: keys_reg,
             obj: obj_reg,
@@ -5312,7 +5578,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             key: idx_reg,
         });
 
-        self.bind_for_left_per_iteration(fin.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fin.left(self.ast), item_reg, head_end)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5340,15 +5606,49 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles the expression `right` of a `for-in` or `for-of` loop into `dst`. When `left`
+    /// is a lexical declaration, `right` runs in a scope where the bindings of `left` exist
+    /// in their temporal dead zone, and the loop head ends at `head_end`.
+    fn compile_for_head_expr(
+        &mut self,
+        left: ForStatementLeft<B>,
+        right: Expr<B>,
+        head_end: u32,
+        dst: u16,
+    ) -> CompileResult {
+        let ForStatementLeftData::VariableDeclaration(vd) = self.ast.for_statement_left_data(left)
+        else {
+            return self.compile_expr_into(right, dst);
+        };
+        if self.is_fast() || vd.kind(self.ast) == VariableKind::Var {
+            return self.compile_expr_into(right, dst);
+        }
+        let save = self.cur().next_reg;
+        self.enter_scope();
+        self.predeclare_tdz_var_decl(vd, Some(head_end), false);
+        self.compile_expr_into(right, dst)?;
+        self.leave_scope();
+        self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
     /// Binds the head of a `for-in` or `for-of` loop for one iteration. A lexical
     /// declaration gets new bindings in each iteration, so that closures created in
-    /// the loop body capture the value of their own iteration.
+    /// the loop body capture the value of their own iteration. The loop head ends at
+    /// `head_end`.
     fn bind_for_left_per_iteration(
         &mut self,
         left: ForStatementLeft<B>,
         val_reg: u16,
+        head_end: u32,
     ) -> CompileResult {
         let saved = std::mem::replace(&mut self.cur_mut().in_loop_head, true);
+        if !self.is_fast()
+            && let ForStatementLeftData::VariableDeclaration(vd) =
+                self.ast.for_statement_left_data(left)
+        {
+            self.predeclare_tdz_var_decl(vd, Some(head_end), false);
+        }
         let res = self.bind_for_left(left, val_reg);
         self.cur_mut().in_loop_head = saved;
         res
@@ -5384,6 +5684,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // The case block is one block scope for every clause.
         self.enter_scope();
+        for id in cases.iter() {
+            let case = self.ast.get_node_in_sub_range(id);
+            self.predeclare_tdz_stmts(case.consequent(self.ast), true);
+        }
         let mut pending = 0;
         for id in cases.iter() {
             let case = self.ast.get_node_in_sub_range(id);
@@ -5784,6 +6088,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.compile_stmt(stmt)?;
             }
         } else {
+            self.predeclare_tdz_stmts(stmts, false);
             // Hoist inner function declarations
             let mut hoisted = Vec::new();
             for id in stmts.iter() {
@@ -5902,6 +6207,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     {
                         out.push(HoistedVar {
                             name: self.ast.get_utf8(id.name(self.ast)),
+                            node: id.node_id().into_raw(),
                             captured: self.is_symbol_captured(companion),
                             annex_b: true,
                         });
@@ -5992,6 +6298,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             BindingPatternData::BindingIdentifier(ident) => {
                 out.push(HoistedVar {
                     name: self.ast.get_utf8(ident.name(self.ast)),
+                    node: ident.node_id().into_raw(),
                     captured: self.is_captured(ident.node_id().into_raw()),
                     annex_b: false,
                 });
@@ -7077,6 +7384,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 } else {
                     self.emit_load_var(dst, name);
+                    if self.needs_tdz_check(ident.node_id().into_raw()) {
+                        self.emit_check_tdz(dst, name);
+                    }
                 }
                 Ok(())
             }
@@ -7479,6 +7789,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if self.cur().inner_with_count(name) == 0
                 && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
             {
+                if self.needs_tdz_check(ident.node_id().into_raw()) {
+                    self.emit_check_tdz(r, name);
+                }
                 return Ok(r);
             }
         }
@@ -7625,6 +7938,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(arg) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                 let no_inner_with = self.cur().inner_with_count(name) == 0;
                 if no_inner_with {
                     if let Some((storage, is_const)) = self.cur().lookup_local_with_const(name) {
@@ -7799,6 +8113,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(simple) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                 let save = self.cur().next_reg;
                 // Use the live register of a local only when the right operand cannot write
                 // it. Otherwise `a += (a = 2)` would add to the new value of `a`.
@@ -8040,6 +8355,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(target) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                 self.emit_store_var(name, val_reg)?;
                 Ok(())
             }
@@ -9232,6 +9548,41 @@ impl ScopeFnCache {
     }
 }
 
+/// Returns whether code at a reference in `scope`, which follows `pos` in the source, can run
+/// before evaluation reaches `pos` in the enclosing scope `outer`.
+///
+/// Such code is in a function inside `outer`. The outermost of these functions is created at
+/// its position in the source, after `pos`, unless it is a function declaration. A function
+/// declaration is created when the scope that contains it is entered, which can be before
+/// `pos`.
+fn runs_before(
+    semantic: &Semantic<'_>,
+    ast: &Ast<'_>,
+    mut scope: ScopeId,
+    outer: ScopeId,
+    pos: u32,
+) -> bool {
+    let mut outermost_fn = None;
+    while scope != outer {
+        let data = semantic.scope(scope);
+        let Some(parent) = data.parent else {
+            break;
+        };
+        if data.kind == ScopeKind::Function {
+            outermost_fn = Some((data.node, parent));
+        }
+        scope = parent;
+    }
+    let Some((node, parent)) = outermost_fn else {
+        return false;
+    };
+    ast.node_kind(node) == NodeKind::Function
+        // SAFETY: The node kind of `node` is `Function`.
+        && unsafe { Function::from_node_id_unchecked(node) }.function_type(ast)
+            == FunctionType::FunctionDeclaration
+        && ast.span(semantic.scope(parent).node).start < pos
+}
+
 /// Uses SWC Next's [`Semantic`] scope & reference graph to detect every symbol
 /// referenced across a function boundary so non-captured locals stay in flat
 /// registers, and reports whether the program contains any hoisting `var`
@@ -9352,6 +9703,55 @@ mod tests {
         let module =
             compile_module_source("export function f() { return this; }", "this.mjs").unwrap();
         assert_eq!(coerced(&module), 0);
+    }
+
+    #[test]
+    fn temporal_dead_zone_checks() {
+        fn checks(src: &str) -> usize {
+            let module = compile_module_source(src, "tdz.mjs").unwrap();
+            module
+                .functions
+                .iter()
+                .flat_map(|f| &f.code)
+                .filter(|i| matches!(i, Instr::CheckTdz { .. }))
+                .count()
+        }
+
+        assert_eq!(checks("let x = 1; x;"), 0);
+
+        assert_eq!(checks("function f() { const a = 1; return () => a; }"), 0);
+
+        assert_eq!(checks("for (let i = 0; i < 3; i++) { i; }"), 0);
+
+        assert_eq!(checks("for (const x of []) { const f = () => x; }"), 0);
+
+        assert_eq!(
+            checks("class C { m() { return new C(); } static n = C; }"),
+            0
+        );
+
+        assert_eq!(checks("const f = n => (n ? f(n - 1) : 0);"), 0);
+
+        assert_eq!(checks("const o = { m() { return o; }, a: [() => o] };"), 0);
+
+        assert_eq!(checks("let x = 1; { function f() { return x; } }"), 0);
+
+        assert_eq!(checks("function f() { let x = x; }"), 1);
+
+        assert_eq!(checks("const x = (() => x)();"), 1);
+
+        assert_eq!(
+            checks("function f() { return g(); function g() { return x; } let x; }"),
+            1
+        );
+
+        assert_eq!(checks("{ x = 1; let x; }"), 1);
+
+        assert_eq!(checks("class C extends C {}"), 1);
+
+        assert_eq!(checks("switch (0) { case 0: let y; y; }"), 1);
+
+        assert_eq!(checks("for (let x of x);"), 1);
     }
 
     #[test]
