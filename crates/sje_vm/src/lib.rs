@@ -2992,9 +2992,10 @@ mod tests {
         let out = run_js("new Date(2000, 0, 1).getYear()");
         assert_eq!(out, "100");
 
-        let out =
-            run_js("const d = new Date(2000, 0, 1);\n[d.setYear(99), d.getFullYear()].join(',');");
-        assert_eq!(out, "915148800000,1999");
+        let out = run_js(
+            "const d = new Date(2000, 0, 1);\n[d.setYear(99) === new Date(1999, 0, 1).getTime(), d.getFullYear()].join(',');",
+        );
+        assert_eq!(out, "true,1999");
 
         let out = run_js("const d = new Date(NaN);\nd.setYear(2000);\nd.getFullYear();");
         assert_eq!(out, "2000");
