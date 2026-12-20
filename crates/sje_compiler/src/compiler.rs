@@ -2421,15 +2421,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.predeclare_module_bindings(body_stmts);
-            for id in body_stmts.iter() {
-                let stmt = self.ast.get_node_in_sub_range(id);
-                if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt)
-                    && exp.source(self.ast).is_none()
-                    && exp.declaration(self.ast).is_none()
-                {
-                    self.compile_export_named(exp)?;
-                }
-            }
         }
 
         // GlobalDeclarationInstantiation (or EvalDeclarationInstantiation): check the
@@ -3310,64 +3301,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles `export` with a declaration, `export { ... }`, or `export { ... } from "m"`.
+    /// Module linking resolves the exported names, so only a declaration emits code.
     fn compile_export_named(&mut self, exp: ExportNamedDeclaration<B>) -> CompileResult {
         if let Some(decl) = exp.declaration(self.ast) {
             return self.compile_decl(decl);
         }
-
         if let Some(src_lit) = exp.source(self.ast) {
             let spec_str = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
             let is_json = self.has_json_import_attr(exp.attributes(self.ast));
-            let spec_id = self.intern_cow(spec_str);
-            self.module_deps.push(ModuleDep {
-                spec: spec_id,
-                is_json,
-            });
-            let save = self.cur().next_reg;
-            let ns_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::ImportModule {
-                dst: ns_reg,
-                spec: spec_id,
-                is_json,
-            });
-            for id in exp.specifiers(self.ast).iter() {
-                let sp = self.ast.get_node_in_sub_range(id);
-                let local = self.module_export_name_str(sp.local(self.ast));
-                let exported = self.module_export_name_str(sp.exported(self.ast));
-                let src_id = self.intern_cow(local);
-                let exp_id = self.intern_cow(exported);
-                self.cur_mut().emit(Instr::ReexportBinding {
-                    name: exp_id,
-                    ns: ns_reg,
-                    src_name: src_id,
-                });
-            }
-            self.cur_mut().next_reg = save;
-            return Ok(());
-        }
-
-        // Local `export { a, b as c }` (or re-export of an imported binding).
-        // Local declarations are synchronized when their declarations initialize
-        // via `prescan_module_exports` + `emit_live_export_sync`, so only
-        // re-exports of imported bindings emit instructions here.
-        for id in exp.specifiers(self.ast).iter() {
-            let sp = self.ast.get_node_in_sub_range(id);
-            let local = self.module_export_name_str(sp.local(self.ast));
-            let exported = self.module_export_name_str(sp.exported(self.ast));
-            if let Some((ns_local, src_name)) = self.imported_bindings.get(local.as_ref()).cloned()
-            {
-                let save = self.cur().next_reg;
-                let exp_id = self.intern_cow(exported);
-                let ns_reg = self.cur_mut().alloc_reg();
-                self.emit_load_lexical_var(ns_reg, &ns_local);
-                let src_id = self.intern_cow(src_name);
-                self.cur_mut().emit(Instr::ReexportBinding {
-                    name: exp_id,
-                    ns: ns_reg,
-                    src_name: src_id,
-                });
-                self.cur_mut().next_reg = save;
-            }
+            let spec = self.intern_cow(spec_str);
+            self.module_deps.push(ModuleDep { spec, is_json });
         }
         Ok(())
     }
@@ -3409,35 +3353,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles `export * from "m"` or `export * as ns from "m"`. Module linking resolves
+    /// the exported names, so the declaration only records the module request.
     fn compile_export_all(&mut self, exp: ExportAllDeclaration<B>) -> CompileResult {
         let spec_str = self
             .ast
             .get_wtf8(exp.source(self.ast).value(self.ast))
             .to_string_lossy();
         let is_json = self.has_json_import_attr(exp.attributes(self.ast));
-        let spec_id = self.intern_cow(spec_str);
-        self.module_deps.push(ModuleDep {
-            spec: spec_id,
-            is_json,
-        });
-        let save = self.cur().next_reg;
-        let ns_reg = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::ImportModule {
-            dst: ns_reg,
-            spec: spec_id,
-            is_json,
-        });
-        if let Some(exported) = exp.exported(self.ast) {
-            let ename = self.module_export_name_str(exported);
-            let eid = self.intern_cow(ename);
-            self.cur_mut().emit(Instr::ExportBinding {
-                name: eid,
-                val: ns_reg,
-            });
-        } else {
-            self.cur_mut().emit(Instr::ExportStar { ns: ns_reg });
-        }
-        self.cur_mut().next_reg = save;
+        let spec = self.intern_cow(spec_str);
+        self.module_deps.push(ModuleDep { spec, is_json });
         Ok(())
     }
 
