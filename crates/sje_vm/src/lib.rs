@@ -6012,6 +6012,26 @@ mod tests {
     }
 
     #[test]
+    fn weak_collection_constructors() {
+        let result =
+            run_js("WeakSet.prototype.add = function(x) { this.item = x }; new WeakSet([3]).item");
+        assert_eq!(result, "3");
+
+        let result = run_js(
+            "WeakMap.prototype.set = function(k, v) { this.sum = k + v }; new WeakMap([[2, 3]]).sum",
+        );
+        assert_eq!(result, "5");
+
+        let result = run_js_err_name("WeakSet.prototype.add = null; new WeakSet([])");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "let closed = false; function* items() { try { yield 1 } finally { closed = true } } try { new WeakSet(items()) } catch {} closed",
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn weak_map_ephemeron_gc() {
         let out = run_js_with_gc(
             "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 'non-interned-prefix-' + 'weakmap-value'); })(); for (let i = 0; i < 64; i++) { const junk = 'reused-string-slot-padding-' + i; }\nwm.get(k);",
