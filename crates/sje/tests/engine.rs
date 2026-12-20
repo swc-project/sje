@@ -55,6 +55,25 @@ fn run_file(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn bytecode() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bytecode");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("input.js"), "console.log(42)").unwrap();
+    run_file(&dir, &["compile", "input.js"]);
+    let output = run_file(&dir, &["run", "input.sjec"]);
+    assert_eq!(output, "42\n");
+
+    let bytes = std::fs::read(dir.join("input.sjec")).unwrap();
+    let result = Command::new(SJE)
+        .current_dir(&dir)
+        .args(["compile", "input.sjec"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(std::fs::read(dir.join("input.sjec")).unwrap(), bytes);
+}
+
+#[test]
 fn dynamic_imports() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("dynamic_imports");
     let app = root.join("app");
