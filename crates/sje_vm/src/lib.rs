@@ -1602,6 +1602,11 @@ mod tests {
             "class A { static s() { return super.call === Function.prototype.call; } }\nA.s();",
         );
         assert_eq!(out, "true");
+
+        let out = run_js(
+            "const o = { __proto__: { a: 5 }, m() { return super[{ toString() { return 'a'; } }]; } };\no.m();",
+        );
+        assert_eq!(out, "5");
     }
 
     #[test]

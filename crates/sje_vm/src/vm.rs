@@ -5058,11 +5058,12 @@ impl Vm {
             }
             Instr::GetSuperElem { dst, key } => {
                 let k_val = self.regs[base + key as usize];
-                let pkey = heap.to_prop_key(k_val);
-                self.eval_super_get(heap, frame_idx, pkey).map(|v| {
-                    self.regs[base + dst as usize] = v;
-                    None
-                })
+                heap.to_prop_key_invoker(self, k_val)
+                    .and_then(|pkey| self.eval_super_get(heap, frame_idx, pkey))
+                    .map(|v| {
+                        self.regs[base + dst as usize] = v;
+                        None
+                    })
             }
             Instr::GetSuperBase { dst } => self.super_base(heap, frame_idx).map(|b| {
                 self.regs[base + dst as usize] = b.unwrap_or(JsValue::UNDEFINED);
