@@ -386,6 +386,11 @@ mod tests {
             ),
             "boom!"
         );
+
+        let out = run_js(
+            "function f() { class A {} class B {} return [typeof A, typeof B, A === B]; }\nf().join();",
+        );
+        assert_eq!(out, "function,function,false");
     }
 
     #[test]

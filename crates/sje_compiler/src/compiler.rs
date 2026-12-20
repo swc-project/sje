@@ -4636,9 +4636,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             DeclData::Class(cls) => {
                 let save = self.cur().next_reg;
+                let locals_len = self.cur().locals.len();
                 let dst = self.cur_mut().alloc_reg();
                 self.compile_class_into(cls, dst, true, None)?;
-                self.cur_mut().next_reg = save;
+                // The declaration can bind the class name to a register after `dst`.
+                // Keep that register allocated so that later code does not reuse it.
+                let binding_end = self.cur().locals[locals_len..]
+                    .iter()
+                    .filter_map(|b| match b.storage {
+                        VarStorage::LocalReg(reg) => Some(reg + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(save);
+                self.cur_mut().next_reg = save.max(binding_end);
                 Ok(())
             }
             _ => Ok(()),
