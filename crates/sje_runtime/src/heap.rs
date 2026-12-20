@@ -5088,6 +5088,26 @@ impl Heap {
         id
     }
 
+    /// Whether a private element can be added to `target` (ECMA-262 PrivateFieldAdd and
+    /// PrivateMethodOrAccessorAdd: the object must be extensible). A Proxy counts as
+    /// extensible, so that this check never runs user code.
+    fn can_add_private_element(&self, target: JsValue) -> bool {
+        if let Some(oid) = target.as_obj_id() {
+            let obj = self.get_object(oid);
+            return matches!(obj.exotic(), Some(ExoticObject::Proxy(_))) || obj.is_extensible();
+        }
+        if let Some(aid) = target.as_arr_id() {
+            return self.get_array(aid).extensible;
+        }
+        if let Some(fid) = target.as_func_id() {
+            return self
+                .get_closure(fid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        true
+    }
+
     /// Defines a private field or method on `target`.
     pub fn define_private_slot(
         &mut self,
@@ -5095,6 +5115,7 @@ impl Heap {
         slot_id: u64,
         slot: PrivateSlot,
     ) -> JsResult<()> {
+        let can_add = self.can_add_private_element(target);
         let Some(oid) = self.private_storage_obj(target, true) else {
             return Err(crate::error::JsError::type_error(
                 "Cannot define private member on primitive value",
@@ -5110,11 +5131,20 @@ impl Heap {
                 "Cannot declare same private member twice",
             ));
         }
+        if !can_add {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define private member on non-extensible object",
+            ));
+        }
         map.insert(slot_id, slot);
         Ok(())
     }
 
-    /// Defines or merges a private getter/setter accessor on `target`.
+    /// Defines a private getter or setter on `target`, merging it with the other half of
+    /// the same accessor when that half is already defined.
+    ///
+    /// Throws a `TypeError` when `target` already has this half, for example when the
+    /// constructor runs twice on the same object through a return override.
     pub fn define_private_accessor(
         &mut self,
         target: JsValue,
@@ -5122,6 +5152,7 @@ impl Heap {
         func: JsValue,
         is_setter: bool,
     ) -> JsResult<()> {
+        let can_add = self.can_add_private_element(target);
         let Some(oid) = self.private_storage_obj(target, true) else {
             return Err(crate::error::JsError::type_error(
                 "Cannot define private accessor on primitive value",
@@ -5133,8 +5164,22 @@ impl Heap {
             .private_fields
             .get_or_insert_with(FxHashMap::default);
         let (mut get, mut set) = match map.get(&slot_id).copied() {
-            Some(PrivateSlot::Accessor { get, set }) => (get, set),
-            _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+            None if !can_add => {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define private member on non-extensible object",
+                ));
+            }
+            None => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+            Some(PrivateSlot::Accessor { get, set })
+                if !(if is_setter { set } else { get }).is_callable() =>
+            {
+                (get, set)
+            }
+            Some(_) => {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot declare same private member twice",
+                ));
+            }
         };
         if is_setter {
             set = func;

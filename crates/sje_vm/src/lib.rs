@@ -2306,6 +2306,30 @@ mod tests {
             "const cs = []; for (let i = 0; i < 2; i++) { cs.push(class { #m() { return i; } run() { return this.#m(); } }); }\n[new cs[0]().run(), new cs[1]().run()].join(',');",
         );
         assert_eq!(out, "0,1");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #m() {} }\nconst o = {}; new C(o); new C(o);",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { get #a() {} set #a(v) {} }\nconst o = {}; new C(o); new C(o);",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #f = 1; }\nnew C(Object.preventExtensions({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "class B { constructor(o) { return o; } }\nclass C extends B { #m() {} }\nnew C(Object.freeze({}));",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js_err_name("class C { #f = (Object.preventExtensions(this), 1); }\nnew C();");
+        assert_eq!(out, "TypeError");
     }
 
     /// Runs `src` after a `class` declaration `C` built from `body`, and returns the
