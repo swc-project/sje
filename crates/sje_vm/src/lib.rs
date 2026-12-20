@@ -372,6 +372,27 @@ mod tests {
         let out = run_js("console.table(Object.assign(new Int8Array([-1]), {tag: 3}))");
         assert_eq!(out, "(index) | Values\n0 | -1\ntag | 3");
 
+        let out = run_js("console.table([{name:'Ada', age:36}], ['name'])");
+        assert_eq!(out, "(index) | name\n0 | Ada");
+
+        let out = run_js("console.table({r:{x:1, get y(){return 2}}}, ['y','z','x'])");
+        assert_eq!(out, "(index) | y | z | x\nr | 2 |  | 1");
+
+        let out = run_js("console.table([{get x(){throw 1}, y:2}], ['y','y'])");
+        assert_eq!(out, "(index) | y\n0 | 2");
+
+        let out = run_js("console.table([[1,2]], new Set([1]))");
+        assert_eq!(out, "(index) | 1\n0 | 2");
+
+        let (out, _) = run_js_gc("console.table({get a(){return {x:1}}}, ['x'])", 1);
+        assert_eq!(out, "(index) | x\na | 1");
+
+        let out = run_js("console.table([{x:1}], [])");
+        assert_eq!(out, "(index)\n0");
+
+        let out = run_js_err_name("console.table([], [Symbol()])");
+        assert_eq!(out, "TypeError");
+
         let out = run_js("console.clear(); console.trace('m')");
         assert!(out.starts_with("Trace"));
     }

@@ -1352,6 +1352,40 @@ fn console_time_end(
     print_timer(heap, invoker, args, true)
 }
 
+fn console_table_columns(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    properties: JsValue,
+) -> JsResult<Vec<StrId>> {
+    if !properties.is_object_like() {
+        return Err(JsError::type_error("Table properties must be a sequence"));
+    }
+    let record = heap.get_iterator_record(invoker, properties, false)?;
+    heap.push_temp_root(record.iterator);
+    if let Some(next) = record.next_method {
+        heap.push_temp_root(next);
+    }
+    let mut columns = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let (item, false) = heap.iterator_record_step(invoker, record)? {
+        let mark = heap.push_gc_root(item);
+        let converted = heap.to_string_checked(invoker, item);
+        heap.truncate_gc_roots(mark);
+        let key = match converted {
+            Ok(id) => heap.intern_str_id(id),
+            Err(err) => {
+                heap.iterator_close_on_error(invoker, record.iterator, &err);
+                return Err(err);
+            }
+        };
+        if seen.insert(key) {
+            heap.push_temp_root(JsValue::from_str_id(key));
+            columns.push(key);
+        }
+    }
+    Ok(columns)
+}
+
 fn console_table(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -1359,13 +1393,27 @@ fn console_table(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if value.as_obj_id().is_none() && value.as_arr_id().is_none() {
-        console_line(heap, heap.format_console_value(value, 0), false);
-        return Ok(JsValue::UNDEFINED);
-    }
-
-    let mark = heap.push_gc_root(value);
+    let mark = heap.push_gc_roots(args);
     let result = (|| {
+        let columns = args
+            .get(1)
+            .filter(|v| !v.is_undefined())
+            .map(|&v| console_table_columns(heap, invoker, v))
+            .transpose()?;
+        if value.as_obj_id().is_none() && value.as_arr_id().is_none() {
+            console_line(heap, heap.format_console_value(value, 0), false);
+            return Ok(JsValue::UNDEFINED);
+        }
+
+        let mut header = "(index)".to_owned();
+        if let Some(columns) = &columns {
+            for &key in columns {
+                header.push_str(" | ");
+                header.push_str(heap.get_str(key));
+            }
+        } else {
+            header.push_str(" | Values");
+        }
         let keys = object_keys(heap, invoker, JsValue::UNDEFINED, args)?;
         heap.push_temp_root(keys);
         let id = keys.as_arr_id().unwrap();
@@ -1380,14 +1428,27 @@ fn console_table(
                 continue;
             }
             let element = heap.get_property_invoker(invoker, value, key)?;
-            let line = format!(
-                "{} | {}",
-                heap.get_str(key),
-                heap.format_console_value(element, 0)
-            );
+            let mut line = heap.get_str(key).to_owned();
+            if let Some(columns) = &columns {
+                let row_mark = heap.push_gc_root(element);
+                for &column in columns {
+                    line.push_str(" | ");
+                    if heap
+                        .get_own_prop_attrs_invoker(invoker, element, PropKey::Str(column))?
+                        .is_some()
+                    {
+                        let cell = heap.get_property_invoker(invoker, element, column)?;
+                        line.push_str(&heap.format_console_value(cell, 0));
+                    }
+                }
+                heap.truncate_gc_roots(row_mark);
+            } else {
+                line.push_str(" | ");
+                line.push_str(&heap.format_console_value(element, 0));
+            }
             rows.push(line);
         }
-        console_line(heap, "(index) | Values".to_owned(), false);
+        console_line(heap, header, false);
         for row in rows {
             console_line(heap, row, false);
         }
