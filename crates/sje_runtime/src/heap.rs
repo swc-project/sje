@@ -919,6 +919,8 @@ const OBJ_FLAG_FROZEN: u8 = 1 << 2;
 const OBJ_FLAG_HAS_DICT: u8 = 1 << 3;
 const OBJ_FLAG_HAS_ATTRS: u8 = 1 << 4;
 const OBJ_FLAG_HAS_EXOTIC: u8 = 1 << 5;
+/// The collection uses its extra properties object to store a custom prototype.
+const OBJ_FLAG_COLLECTION_PROTO: u8 = 1 << 6;
 /// Flags that make an object intercept a child's set of any key.
 const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 = OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_EXOTIC;
 
@@ -3862,6 +3864,16 @@ impl Heap {
         }
     }
 
+    pub(crate) fn collection_proto_override(&self, extra: Option<ObjId>) -> Option<JsValue> {
+        let obj = self.get_object(extra?);
+        (obj.flags & OBJ_FLAG_COLLECTION_PROTO != 0).then_some(obj.prototype)
+    }
+
+    pub(crate) fn set_collection_proto(&mut self, extra: ObjId, proto: JsValue) {
+        self.get_object_mut(extra).flags |= OBJ_FLAG_COLLECTION_PROTO;
+        self.set_object_prototype_value(extra, proto);
+    }
+
     /// Returns the `[[Prototype]]` of the object `value` without running Proxy
     /// traps, or `JsValue::NULL` when it has none or `value` is a primitive.
     pub fn ordinary_prototype_of(&self, value: JsValue) -> JsValue {
@@ -3873,12 +3885,18 @@ impl Heap {
                 .function_proto_override(value)
                 .unwrap_or(JsValue::from_obj_id(self.protos.function_proto));
         }
-        let proto = if value.is_array() {
-            self.protos.array_proto
-        } else if value.is_map() {
-            self.protos.map_proto
-        } else if value.is_set() {
-            self.protos.set_proto
+        let proto = if let Some(id) = value.as_arr_id() {
+            return self
+                .collection_proto_override(self.get_array(id).extra_props)
+                .unwrap_or(JsValue::from_obj_id(self.protos.array_proto));
+        } else if let Some(id) = value.as_map_id() {
+            return self
+                .collection_proto_override(self.get_map(id).extra_props)
+                .unwrap_or(JsValue::from_obj_id(self.protos.map_proto));
+        } else if let Some(id) = value.as_set_id() {
+            return self
+                .collection_proto_override(self.get_set(id).extra_props)
+                .unwrap_or(JsValue::from_obj_id(self.protos.set_proto));
         } else if value.is_error() {
             self.protos.error_proto
         } else {

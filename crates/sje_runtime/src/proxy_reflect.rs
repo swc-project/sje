@@ -2129,7 +2129,8 @@ impl Heap {
             if self.is_proxy_obj(oid) {
                 return self.proxy_set_prototype_of(invoker, oid, proto);
             }
-        } else if !target.is_callable() {
+        } else if !(target.is_callable() || target.is_array() || target.is_map() || target.is_set())
+        {
             return Ok(false);
         }
         if self.ordinary_prototype_of(target) == proto {
@@ -2152,8 +2153,21 @@ impl Heap {
         }
         if let Some(oid) = oid {
             self.set_object_prototype_value(oid, proto);
-        } else {
+        } else if target.is_callable() {
             self.set_function_proto(target, proto);
+        } else {
+            // The extra object is traced with the collection. Its presence also
+            // disables array fast paths that assume the intrinsic prototype.
+            let extra = if let Some(aid) = target.as_arr_id() {
+                self.get_array(aid).extra_props.unwrap_or_else(|| {
+                    let id = self.alloc_object();
+                    self.get_array_mut(aid).extra_props = Some(id);
+                    id
+                })
+            } else {
+                self.ensure_aux_extra_props(target).expect("Map or Set")
+            };
+            self.set_collection_proto(extra, proto);
         }
         Ok(true)
     }

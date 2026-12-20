@@ -10264,6 +10264,32 @@ mod tests {
     }
 
     #[test]
+    fn collection_prototypes() {
+        let out = run_js(
+            "class K extends Array { first(){return this[0]} } const k = new K(1,2); [k instanceof K, k.first(), k.map(x=>x) instanceof K].join()",
+        );
+        assert_eq!(out, "true,1,true");
+
+        let out = run_js("class S extends Set { get n(){return this.size} } new S([1]).n");
+        assert_eq!(out, "1");
+
+        let out = run_js("class M extends Map { get(){return 42} } new M().get()");
+        assert_eq!(out, "42");
+
+        let out = run_js("class F extends Function {} new F() instanceof F");
+        assert_eq!(out, "true");
+
+        let out = run_js("class K extends Array {} Reflect.construct(Array, [], K) instanceof K");
+        assert_eq!(out, "true");
+
+        let out = run_js("const a = []; a.__proto__ = {foo: 1}; a.foo");
+        assert_eq!(out, "1");
+
+        let out = run_js("const a = []; Object.setPrototypeOf(a, null); 'map' in a");
+        assert_eq!(out, "false");
+    }
+
+    #[test]
     fn array_prototype_species_sort_and_to_string() {
         let out = run_js("[].constructor === Array && Array[Symbol.species] === Array;");
         assert_eq!(out, "true");

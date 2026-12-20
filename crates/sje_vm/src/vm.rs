@@ -7355,20 +7355,27 @@ impl JsInvoker for Vm {
             self.invoke(heap, target, JsValue::UNDEFINED, args)?
         };
         if new_target != target
-            && let Some(inst_oid) = inst.as_obj_id()
-            && !heap.is_proxy_obj(inst_oid)
+            && inst.is_object_like()
+            && !inst.as_obj_id().is_some_and(|id| heap.is_proxy_obj(id))
         {
             let root_mark = heap.temp_roots_mark();
             heap.push_temp_root(inst);
             let proto_key = heap.well_known.prototype;
             let proto_res = heap.get_property_invoker(self, new_target, proto_key);
             heap.truncate_temp_roots(root_mark);
-            if let Some(pid) = proto_res?.as_obj_id() {
-                heap.set_object_prototype(inst_oid, Some(pid));
+            let proto = proto_res?;
+            if proto.is_object_like() {
+                if let Some(oid) = inst.as_obj_id() {
+                    heap.set_object_prototype_value(oid, proto);
+                } else if inst.is_array() || inst.is_map() || inst.is_set() || inst.is_callable() {
+                    heap.set_prototype_of_val(self, inst, proto)?;
+                }
             }
             // `RegExpAlloc` enables the legacy features only when `new.target`
             // is `%RegExp%`.
-            heap.disable_regexp_legacy_features(inst_oid);
+            if let Some(oid) = inst.as_obj_id() {
+                heap.disable_regexp_legacy_features(oid);
+            }
         }
         Ok(inst)
     }

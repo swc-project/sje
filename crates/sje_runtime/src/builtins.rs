@@ -3505,7 +3505,9 @@ fn object_set_prototype_of(
             "Cannot set the prototype of this object"
         }));
     }
-    if target.is_callable() && !heap.set_prototype_of_val(invoker, target, proto)? {
+    if (target.is_callable() || target.is_array() || target.is_map() || target.is_set())
+        && !heap.set_prototype_of_val(invoker, target, proto)?
+    {
         return Err(JsError::type_error(
             "Cannot set the prototype of this object",
         ));
