@@ -1,0 +1,17 @@
+[package]
+description = "Drive JavaScript workflows with host operations in the SJE VM"
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+name = "sje_workflow"
+publish = false
+repository.workspace = true
+version = "0.0.0"
+
+[dependencies]
+serde_json   = "1"
+sje_compiler = { workspace = true }
+sje_runtime  = { workspace = true }
+sje_value    = { workspace = true }
+sje_vm       = { workspace = true }
