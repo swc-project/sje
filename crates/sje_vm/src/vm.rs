@@ -831,6 +831,138 @@ fn vm_add_str_fast(heap: &mut Heap, a: JsValue, b: JsValue) -> Option<JsValue> {
     heap.add_str_fast(a, b)
 }
 
+const CALL_METHOD_MISS: u64 = u64::MAX;
+
+#[cold]
+#[inline(never)]
+unsafe fn fill_undef_regs_and_return(ptr: *mut JsValue, count: usize, result: u64) -> u64 {
+    // SAFETY: Caller guarantees `ptr..ptr.add(count)` is valid for writes.
+    unsafe {
+        std::slice::from_raw_parts_mut(ptr, count).fill(JsValue::UNDEFINED);
+    }
+    result
+}
+
+/// Outlined leaf monomorphic fast path for `OP_CALL_METHOD`, kept out of
+/// `run_loop_outcome` to avoid adding register pressure or stack spills to the
+/// hot bytecode dispatch loop.
+///
+/// On a hit, pushes the callee frame and returns `(target_proto as u64) |
+/// ((new_base as u64) << 32)`. On any miss or slow condition (including
+/// active execution limits, frame capacity growth, or register buffer growth),
+/// leaves `frames` and `regs_top` unchanged and returns [`CALL_METHOD_MISS`].
+#[inline(never)]
+fn exec_call_method_fast(
+    heap: &Heap,
+    prepared: &PreparedModule,
+    frames: &mut Vec<CallFrame>,
+    regs_vec: &mut Vec<JsValue>,
+    regs_top: &mut usize,
+    instr: PackedInstr,
+) -> u64 {
+    let frame_len = frames.len();
+    if heap.has_execution_limits() || frame_len >= frames.capacity() || frame_len >= 10_000 {
+        return CALL_METHOD_MISS;
+    }
+    debug_assert!(frame_len > 0);
+    // SAFETY: `run_loop_outcome` always has at least one active frame.
+    let caller = unsafe { frames.get_unchecked(frame_len - 1) };
+    let caller_base = caller.base as usize;
+    let caller_proto = caller.proto_id as usize;
+    debug_assert!(caller_base + (instr.b() as usize) < regs_vec.len());
+    // SAFETY: `caller_base + REG_WINDOW <= regs_vec.len()` and `instr.b() < 256`.
+    let recv = unsafe { *regs_vec.get_unchecked(caller_base + instr.b() as usize) };
+    let Some(oid) = recv.as_obj_id() else {
+        return CALL_METHOD_MISS;
+    };
+    let d = instr.d();
+    let ic_idx = (d & 0xffff) as usize;
+    debug_assert!(ic_idx < prepared.vm_ics[caller_proto].len());
+    // SAFETY: `lower_single` verified `ic < ic_count == vm_ics[caller_proto].len()`.
+    let Some(method_val) = (unsafe {
+        prepared
+            .vm_ics
+            .get_unchecked(caller_proto)
+            .get_unchecked(ic_idx)
+            .get_prop_fast(heap, oid)
+    }) else {
+        return CALL_METHOD_MISS;
+    };
+    let Some(fid) = method_val.as_func_id() else {
+        return CALL_METHOD_MISS;
+    };
+    let cl = heap.get_closure(fid);
+    let target_proto = cl.proto_id;
+    let Some(&meta) = prepared.func_meta.get(target_proto as usize) else {
+        return CALL_METHOD_MISS;
+    };
+    if !meta.is_simple || cl.module_exports.is_some() {
+        return CALL_METHOD_MISS;
+    }
+    let num_regs = meta.num_regs as usize;
+    let init_regs = meta.init_regs as usize;
+    let new_base = *regs_top;
+    let new_top = new_base + num_regs;
+    if new_top + REG_WINDOW > regs_vec.len() {
+        return CALL_METHOD_MISS;
+    }
+    let effective_this = cl.bound_this.unwrap_or(recv);
+    let argc = (d >> 16) as usize;
+    let copy_n = argc.min(meta.arity as usize);
+    let caller_args_start = caller_base + instr.c() as usize;
+    let ret_dst = (caller_base + instr.a() as usize) as u32;
+    debug_assert!(copy_n <= init_regs && init_regs <= num_regs);
+    debug_assert!(copy_n == 0 || caller_args_start + copy_n <= new_base);
+    debug_assert_ne!(target_proto, u32::MAX);
+    let result = (target_proto as u64) | ((new_base as u64) << 32);
+    // SAFETY: `frame_len < frames.capacity()` was checked above.
+    unsafe {
+        frames.as_mut_ptr().add(frame_len).write(CallFrame {
+            proto_id: target_proto,
+            closure_id: fid.0,
+            base: new_base as u32,
+            pc: 0,
+            ret_dst,
+            construct_obj: NONE_U32,
+            rare_idx: NONE_U32,
+            this_val: effective_this,
+        });
+        frames.set_len(frame_len + 1);
+    }
+    *regs_top = new_top;
+    let ptr = regs_vec.as_mut_ptr();
+    // SAFETY: `new_top + REG_WINDOW <= regs_vec.len()`,
+    // `caller_args_start + copy_n <= new_base` when `copy_n > 0`, and
+    // `copy_n <= init_regs <= num_regs`.
+    unsafe {
+        match copy_n {
+            0 => {}
+            1 => {
+                *ptr.add(new_base) = *ptr.add(caller_args_start);
+            }
+            2 => {
+                *ptr.add(new_base) = *ptr.add(caller_args_start);
+                *ptr.add(new_base + 1) = *ptr.add(caller_args_start + 1);
+            }
+            _ => {
+                let mut i = 0;
+                while i < copy_n {
+                    *ptr.add(new_base + i) = *ptr.add(caller_args_start + i);
+                    i += 1;
+                }
+            }
+        }
+        if init_regs > copy_n {
+            return fill_undef_regs_and_return(
+                ptr.add(new_base + copy_n),
+                init_regs - copy_n,
+                result,
+            );
+        }
+    }
+    result
+}
+
 #[cold]
 #[inline(never)]
 fn vm_define_own_prop_fast(heap: &mut Heap, obj: JsValue, key: StrId, val: JsValue) -> bool {
@@ -3599,7 +3731,33 @@ impl Vm {
                             }
                         }
                         OP_CALL_METHOD => {
-                            break InnerExit::CallMethod(instr.d());
+                            debug_assert_eq!(frame_idx + 1, frames.len());
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
+                            let res = exec_call_method_fast(
+                                heap, prepared, frames, regs_vec, regs_top, instr,
+                            );
+                            if res != CALL_METHOD_MISS {
+                                let target_idx = (res as u32) as usize;
+                                if target_idx != proto_id {
+                                    proto_id = target_idx;
+                                    // SAFETY: `target_idx` was bounds-checked against
+                                    // `prepared.func_meta`, which matches `packed_code` and `vm_ics`.
+                                    unsafe {
+                                        code_ptr =
+                                            prepared.packed_code.get_unchecked(proto_id).as_ptr();
+                                        vm_ics_ptr =
+                                            prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                    }
+                                }
+                                frame_idx += 1;
+                                base = (res >> 32) as usize;
+                                pc = 0;
+                                regs = reg_window(regs_vec, base);
+                            } else {
+                                cold_path();
+                                break InnerExit::CallMethod((pc - 1) as u32);
+                            }
                         }
                         OP_CONSTRUCT => {
                             break InnerExit::Construct {

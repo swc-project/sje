@@ -1260,6 +1260,52 @@ mod tests {
     }
 
     #[test]
+    fn call_method_fast_path() {
+        let out = run_js(
+            "const o = { x: 7, get() { return this.x; } };\nlet s = 0;\nfor (let i = 0; i < 4; i++) s += o.get();\ns;",
+        );
+        assert_eq!(out, "28");
+
+        let out = run_js(
+            "const o = { base: 1, sum(a, b, c) { return this.base + a + b + c; } };\nlet s = 0;\nfor (let i = 0; i < 4; i++) s += o.sum(2, 3, 4);\ns;",
+        );
+        assert_eq!(out, "40");
+
+        let out = run_js(
+            "const o = { f(a, b) { return [a, b, typeof b].join(','); } };\no.f(1, 2, 3) + '|' + o.f(1);",
+        );
+        assert_eq!(out, "1,2,number|1,,undefined");
+
+        let out = run_js(
+            "const outer = { tag: 'outer', make() { return { tag: 'inner', read: () => this.tag }; } };\nconst obj = outer.make();\nobj.read() + ',' + obj.read();",
+        );
+        assert_eq!(out, "outer,outer");
+
+        let out = run_js(
+            "function Box(v) { this.v = v; }\nBox.prototype.get = function () { return this.v; };\nconst b = new Box(3);\nlet r = b.get() + b.get();\nObject.defineProperty(Box.prototype, 'get', { get() { return function () { return this.v * 10; }; } });\nr + b.get();",
+        );
+        assert_eq!(out, "36");
+
+        let out = run_js(
+            "const o = { sum(...xs) { return xs.reduce((a, b) => a + b, 0); } };\no.sum(1, 2, 3, 4) + o.sum(5, 6);",
+        );
+        assert_eq!(out, "21");
+
+        let out = run_js_err_name("const o = { rec() { return this.rec(); } };\no.rec();");
+        assert_eq!(out, "RangeError");
+
+        let limits = ExecutionLimits {
+            call_depth: Some(4),
+            ..Default::default()
+        };
+        let reason = terminated(
+            "const o = { rec(n) { return n <= 0 ? 0 : this.rec(n - 1); } };\no.rec(10);",
+            limits,
+        );
+        assert_eq!(reason, TerminationReason::CallDepth);
+    }
+
+    #[test]
     fn string_exotic_objects() {
         assert_eq!(
             run_js(
