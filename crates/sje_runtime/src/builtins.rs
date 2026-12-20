@@ -3285,7 +3285,11 @@ fn object_keys(
             }
             Ok(out)
         } else {
-            Ok(Vec::new())
+            Ok(heap
+                .extra_props_enumerable_keys(target)?
+                .into_iter()
+                .map(JsValue::from_str_id)
+                .collect())
         }
     })();
     let out = res.map(|keys| JsValue::from_arr_id(heap.alloc_array(keys)));
@@ -3355,6 +3359,21 @@ fn object_values(
                 }
             } else {
                 vals = heap.get_array(aid).elements.clone();
+            }
+        } else {
+            // ECMA-262 EnumerableOwnProperties checks each property when it reaches it, so
+            // a getter can remove or hide a later property.
+            let keys = heap.extra_props_own_str_keys(target)?;
+            for &k in &keys {
+                heap.push_temp_root(JsValue::from_str_id(k));
+            }
+            for k in keys {
+                if !heap.extra_prop_is_enumerable(target, k) {
+                    continue;
+                }
+                let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
+                heap.push_temp_root(v);
+                vals.push(v);
             }
         }
         Ok(vals)
@@ -3437,6 +3456,21 @@ fn object_entries(
                     let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
                     pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
                 }
+            }
+        } else {
+            // ECMA-262 EnumerableOwnProperties checks each property when it reaches it.
+            let keys = heap.extra_props_own_str_keys(target)?;
+            for &k in &keys {
+                heap.push_temp_root(JsValue::from_str_id(k));
+            }
+            for k in keys {
+                if !heap.extra_prop_is_enumerable(target, k) {
+                    continue;
+                }
+                let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
+                let pair = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
+                heap.push_temp_root(pair);
+                pairs.push(pair);
             }
         }
         Ok(pairs)

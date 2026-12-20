@@ -1330,7 +1330,11 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
                 .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
                 .collect()
         } else {
-            Vec::new()
+            heap.extra_props_enumerable_keys(target)
+                .unwrap_or_default()
+                .into_iter()
+                .map(JsValue::from_str_id)
+                .collect()
         };
         let id = heap.alloc_array(keys);
         (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
