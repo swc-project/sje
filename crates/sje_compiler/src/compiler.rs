@@ -6573,9 +6573,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Records in [`Self::param_tdz_refs`] the references in the formal parameters `items` and
-    /// `rest` that use a parameter before it is initialized: a reference in a parameter to
-    /// the same parameter or a later one (ECMA-262 IteratorBindingInitialization of
-    /// FormalParameters). References in nested functions can run later and are skipped.
+    /// `rest` that use a parameter binding before it is initialized (ECMA-262
+    /// IteratorBindingInitialization of FormalParameters). The parameters bind their names in
+    /// source order, so such a reference is before the binding identifier, or in the
+    /// initializer of a pattern that contains the binding identifier. References in nested
+    /// functions can run later and are skipped.
     fn collect_param_tdz_refs(
         &mut self,
         items: SubRange<FormalParameterItem<B>>,
@@ -6610,33 +6612,42 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !has_expressions {
             return;
         }
-        let mut params: Vec<(FormalParameterPattern<B>, u32)> = Vec::new();
+        let mut params: Vec<(FormalParameterPattern<B>, Option<Span>)> = Vec::new();
         for id in items.iter() {
             let item = self.ast.get_node_in_sub_range(id);
             if let FormalParameterItemData::FormalParameter(fp) =
                 self.ast.formal_parameter_item_data(item)
             {
-                params.push((fp.pattern(self.ast), self.ast.span(item.node_id()).end));
+                let init = fp.initializer(self.ast).map(|e| self.ast.span(e.node_id()));
+                params.push((fp.pattern(self.ast), init));
             }
         }
         if let Some(r) = rest {
-            params.push((r.argument(self.ast), self.ast.span(r.node_id()).end));
+            params.push((r.argument(self.ast), None));
         }
-        let mut names = Vec::new();
-        for (pat, end) in params {
-            names.clear();
+        let mut bindings = Vec::new();
+        let mut initializers = Vec::new();
+        for (pat, init) in params {
+            bindings.clear();
+            initializers.clear();
+            initializers.extend(init);
             // SAFETY: Every formal parameter pattern node is a binding pattern node, as in
             // `bind_formal_param_pattern`.
             let pat = unsafe { BindingPattern::from_node_id_unchecked(pat.node_id()) };
-            self.collect_pat_idents(pat, &mut names);
-            for var in &names {
-                let Some(sym) = semantic.symbol_of(var.node) else {
+            self.collect_param_bindings(pat, &mut initializers, &mut bindings);
+            for (ident, ident_start, inits) in &bindings {
+                let Some(sym) = semantic.symbol_of(*ident) else {
                     continue;
                 };
                 let decl_scope = semantic.scope_of_symbol(sym);
                 for &ref_id in semantic.uses(sym) {
                     let reference = semantic.reference(ref_id);
-                    if raw_ast.span(reference.node).start >= end {
+                    let start = raw_ast.span(reference.node).start;
+                    if start >= *ident_start
+                        && !inits
+                            .iter()
+                            .any(|span| span.start <= start && start < span.end)
+                    {
                         continue;
                     }
                     let mut scope = reference.scope;
@@ -6661,6 +6672,49 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                 }
             }
+        }
+    }
+
+    /// Collects the binding identifiers of the parameter pattern `pat` into `out`, each with
+    /// its start position and the spans of the initializers of the patterns that contain it.
+    /// `initializers` holds the initializer spans of the patterns around `pat`.
+    fn collect_param_bindings(
+        &self,
+        pat: BindingPattern<B>,
+        initializers: &mut Vec<Span>,
+        out: &mut Vec<(NodeId, u32, Vec<Span>)>,
+    ) {
+        match self.ast.binding_pattern_data(pat) {
+            BindingPatternData::BindingIdentifier(ident) => {
+                let node = ident.node_id().into_raw();
+                let start = self.ast.span(ident.node_id()).start;
+                out.push((node, start, initializers.clone()));
+            }
+            BindingPatternData::AssignmentPattern(ap) => {
+                initializers.push(self.ast.span(ap.right(self.ast).node_id()));
+                self.collect_param_bindings(ap.left(self.ast), initializers, out);
+                initializers.pop();
+            }
+            BindingPatternData::BindingRestElement(re) => {
+                self.collect_param_bindings(re.argument(self.ast), initializers, out);
+            }
+            BindingPatternData::ArrayPattern(ap) => {
+                for id in ap.elements(self.ast).iter() {
+                    if let Some(el) = self.ast.get_node_in_sub_range(id) {
+                        self.collect_param_bindings(el, initializers, out);
+                    }
+                }
+            }
+            BindingPatternData::ObjectPattern(op) => {
+                for id in op.properties(self.ast).iter() {
+                    let prop = self.ast.get_node_in_sub_range(id);
+                    self.collect_param_bindings(prop.value(self.ast), initializers, out);
+                }
+                if let Some(rest) = op.rest(self.ast) {
+                    self.collect_param_bindings(rest.argument(self.ast), initializers, out);
+                }
+            }
+            _ => {}
         }
     }
 

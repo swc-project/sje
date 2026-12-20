@@ -1765,6 +1765,24 @@ mod tests {
 
         let out = run_js("function f(a, b = a + 1, c = () => b) { return c(); }\nf(1);");
         assert_eq!(out, "2");
+
+        let out = run_js("function f({ a = 1, b = a } = {}) { return b; }\nf();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f([a, b = a]) { return b; }\nf([3]);");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f([[a = 1, b = a] = []]) { return b; }\nf([]);");
+        assert_eq!(out, "1");
+
+        let out = run_js_err("var a = 0; function f([[a] = [a]]) {}\nf([])");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var a = 0; function f({ a } = { a }) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var b = 0; function f({ [b]: a, b }) {}\nf({})");
+        assert_eq!(out, "ReferenceError");
     }
 
     #[test]
