@@ -1049,6 +1049,11 @@ pub struct DirectEvalContext {
     /// Whether the variable environment of the call is the environment of a function, not
     /// the global environment.
     pub function_var_env: bool,
+    /// Whether the `this` binding of the call site is uninitialized, as in a derived class
+    /// constructor before `super()`. The eval code then throws a `ReferenceError` when it
+    /// reads `this` or a super property. The runtime sets this, and [`Self::encode`] does
+    /// not encode it.
+    pub uninitialized_this: bool,
     /// Names bound in the environments between the lexical environment and the variable
     /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
     /// code must not declare any of these names with `var` or a function declaration.
@@ -1172,6 +1177,7 @@ impl DirectEvalContext {
             new_target: flags & Self::NEW_TARGET != 0,
             new_target_arg: flags & Self::NEW_TARGET_ARG != 0,
             super_property: false,
+            uninitialized_this: false,
             function_var_env: flags & Self::FUNCTION_VAR_ENV != 0,
             lexical_names,
             private_names,

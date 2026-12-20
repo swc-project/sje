@@ -5303,11 +5303,8 @@ impl Vm {
                 let extra_start = base + args_start as usize + argc;
                 let extra: SmallVec<[JsValue; 2]> =
                     SmallVec::from_slice(&self.regs[extra_start..extra_start + extra]);
-                // An uninitialized `this` of a derived constructor is not passed on.
-                let this_val = match self.frames[frame_idx].this_val {
-                    v if v.is_empty() => JsValue::UNDEFINED,
-                    v => v,
-                };
+                // The eval code checks an uninitialized `this` of a derived constructor.
+                let this_val = self.lexical_this(heap, frame_idx);
                 let result =
                     self.perform_direct_eval(heap, arg, ctx, this_val, Some(frame_idx), &extra)?;
                 self.regs[base + dst as usize] = result;
@@ -6504,18 +6501,30 @@ impl Vm {
     /// uninitialized `this`. Its upvalue 0 is the `this` binding of the constructor, which
     /// `super()` initialized since then (see `Instr::SuperCallFrom`).
     fn super_receiver(&self, heap: &Heap, frame_idx: usize) -> JsResult<JsValue> {
-        let receiver = self.frames[frame_idx].this_val;
-        if !receiver.is_empty() {
-            return Ok(receiver);
+        let receiver = self.lexical_this(heap, frame_idx);
+        if receiver.is_empty() {
+            return Err(this_before_super());
         }
-        let lexical = self.frames[frame_idx]
+        Ok(receiver)
+    }
+
+    /// Returns the `this` value of the frame `frame_idx`, which is the uninitialized sentinel
+    /// in a derived constructor before `super()`. For an arrow function created there before
+    /// `super()`, this reads the `this` binding of the constructor from its upvalue 0 (see
+    /// `Instr::SuperCallFrom`).
+    fn lexical_this(&self, heap: &Heap, frame_idx: usize) -> JsValue {
+        let this_val = self.frames[frame_idx].this_val;
+        if !this_val.is_empty() {
+            return this_val;
+        }
+        self.frames[frame_idx]
             .closure_id()
             .map(|fid| heap.get_closure(fid))
             .filter(|cl| cl.is_arrow)
             .and_then(|cl| cl.upvalues.first())
             .map(|&uv| heap.get_upvalue(uv))
-            .filter(|v| !v.is_empty());
-        lexical.ok_or_else(this_before_super)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(this_val)
     }
 
     /// Returns the base of a super property reference in the running function (ECMA-262
@@ -6725,6 +6734,7 @@ impl Vm {
             .and_then(|idx| self.frames[idx].closure_id())
             .and_then(|fid| heap.get_closure(fid).home_object);
         ctx.super_property = home_object.is_some();
+        ctx.uninitialized_this = this_val.is_empty();
         // An arrow function passes the `new.target` of its enclosing function after the
         // private brands.
         let (brands, new_target) = match extra.split_last() {

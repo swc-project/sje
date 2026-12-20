@@ -7159,6 +7159,21 @@ mod tests {
         let out = run_js("class C { x = (() => new.target)(); }\nnew C().x;");
         assert_eq!(out, "undefined");
 
+        let out = run_js_err_name(
+            "class A { get x() { return 1; } }\nclass B extends A { constructor() { eval('super.x'); super(); } }\nnew B();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err_name(
+            "class A {}\nclass B extends A { constructor() { eval('(() => this)()'); super(); } }\nnew B();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "class A { m() { return 2; } }\nclass B extends A { constructor() { const f = () => eval('super.m()'); super(); this.v = f(); } }\nnew B().v;",
+        );
+        assert_eq!(out, "2");
+
         let out = run_js(
             "class A {}\nclass B extends A { constructor() { const f = () => new.target; super(); this.t = f(); } }\nnew B().t === B;",
         );

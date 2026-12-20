@@ -423,6 +423,7 @@ fn compile_with_source_type(
                 ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
             ctx.set_eval_context(eval_ctx);
             ctx.eval_new_target = eval_new_target;
+            ctx.eval_uninit_this = eval_ctx.is_some_and(|c| c.uninitialized_this);
             if let Some(eval_ctx) = eval_ctx {
                 ctx.eval_private_names = &eval_ctx.private_names;
             }
@@ -1213,6 +1214,10 @@ struct FunctionBuilder<'a, B> {
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
+    /// Whether this is the top level of direct eval code whose call site has an
+    /// uninitialized `this` ([`DirectEvalContext::uninitialized_this`]). Its `this` binding
+    /// stays uninitialized, so its arrow functions check `this` too.
+    eval_uninit_this: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1275,6 +1280,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             derived_ctor: false,
             derived_ctor_fn_var: None,
             this_initialized: false,
+            eval_uninit_this: false,
         }
     }
 
@@ -1947,6 +1953,9 @@ struct ModuleCompiler<'a, 's, B> {
     /// Set while a function of [`Self::lexical_new_target_fns`] is being compiled. Its
     /// builder takes it.
     pending_lexical_new_target: bool,
+    /// Whether this is direct eval code whose call site has an uninitialized `this`
+    /// ([`DirectEvalContext::uninitialized_this`]).
+    eval_uninit_this: bool,
     /// Whether this is direct eval code whose top level can contain `new.target`
     /// ([`DirectEvalContext::new_target`]).
     eval_new_target: bool,
@@ -1998,6 +2007,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             pending_derived_ctor: None,
             lexical_new_target_fns: FxHashSet::default(),
             pending_lexical_new_target: false,
+            eval_uninit_this: false,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2061,6 +2071,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             pending_derived_ctor: None,
             lexical_new_target_fns: FxHashSet::default(),
             pending_lexical_new_target: false,
+            eval_uninit_this: false,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2437,6 +2448,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .map(|p| p.brand + 1)
             .max()
             .unwrap_or(0);
+        let eval_uninit_this = self.eval_uninit_this;
         let builder = self.push_builder(main_name, eval_brands, false, false, true);
         builder.strict |= strict;
         if is_module || eval_top_scope {
@@ -2445,6 +2457,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
+        if eval_uninit_this {
+            // The eval code reads the uninitialized `this` of a derived class constructor.
+            builder.derived_ctor = true;
+            builder.eval_uninit_this = true;
+        }
         if self.eval_new_target
             && self
                 .lexical_new_target_fns
@@ -2861,7 +2878,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let name = self.intern_str("this");
             self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
         } else {
+            let checked = ctor.eval_uninit_this;
             self.cur_mut().emit(Instr::LoadThis { dst });
+            if checked {
+                let name = self.intern_str("this");
+                self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
+            }
         }
     }
 
@@ -2872,7 +2894,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return;
         };
         if (!self.cur().is_arrow && ctor.this_initialized)
-            || (self.cur().is_arrow && ctor.derived_ctor_fn_var.is_none())
+            || (self.cur().is_arrow && ctor.derived_ctor_fn_var.is_none() && !ctor.eval_uninit_this)
         {
             return;
         }
