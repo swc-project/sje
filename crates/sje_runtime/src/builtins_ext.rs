@@ -1541,6 +1541,15 @@ fn map_group_by(
     Ok(JsValue::from_map_id(mid))
 }
 
+/// `CanonicalizeKeyedCollectionKey(key)`: converts `-0` to `+0`.
+fn canonicalize_collection_key(key: JsValue) -> JsValue {
+    if key.as_number() == Some(0.0) {
+        JsValue::ZERO
+    } else {
+        key
+    }
+}
+
 fn map_get_or_insert(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
@@ -1552,7 +1561,7 @@ fn map_get_or_insert(
             "Map.prototype.getOrInsert requires a Map",
         ));
     };
-    let key = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = canonicalize_collection_key(a.first().copied().unwrap_or(JsValue::UNDEFINED));
     let default_val = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let ck = h.to_collection_key(key);
     if let Some(&slot) = h.get_map(mid).index.get(&ck)
@@ -1580,11 +1589,11 @@ fn map_get_or_insert_computed(
             "Map.prototype.getOrInsertComputed requires a Map",
         ));
     };
-    let key = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let cb = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !h.is_callable_val(cb) {
         return Err(JsError::type_error("callback is not a function"));
     }
+    let key = canonicalize_collection_key(a.first().copied().unwrap_or(JsValue::UNDEFINED));
     let ck = h.to_collection_key(key);
     if let Some(&slot) = h.get_map(mid).index.get(&ck)
         && let Some((_, val)) = h.get_map(mid).entries[slot]
