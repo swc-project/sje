@@ -559,6 +559,16 @@ mod tests {
         assert_eq!(vm, "2147483648");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both("function F() { this.t = eval('new.target'); }\nnew F().t === F;");
+        assert_eq!(vm, "true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "class A { m() { return 1; } }\nclass C extends A { m() { return eval('super.m()'); } }\nnew C().m();",
+        );
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
         // Pure i32 twin deoptimization on overflow, float arg, and -0.0 multiplication
         let (vm, aot) = run_both(
             "function add(a, b) { return a + b; }\n[add(1, 2), add(2147483647, 5), add(1.5, 2.5)].join(',');",

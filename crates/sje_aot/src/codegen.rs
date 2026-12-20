@@ -23,7 +23,7 @@ use cranelift_codegen::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId as ClFuncId, Linkage, Module, ModuleReloc};
-use sje_compiler::{CompiledModule, ConstValue, FunctionProto, Instr};
+use sje_compiler::{CompiledModule, ConstValue, DirectEvalContext, FunctionProto, Instr};
 use sje_runtime::{
     FastArrayView, FastObjectView, NativeRootFrame, ShapeIc, UpvalueCell, UpvalueId,
 };
@@ -437,6 +437,13 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             }
             Instr::GetUpval { idx, .. } | Instr::SetUpval { idx, .. }
                 if (idx as usize) >= proto.upvalues.len() =>
+            {
+                return false;
+            }
+            // Direct eval code in a function can use the `new.target` and the [[HomeObject]]
+            // of the caller frame, which only the VM tracks.
+            Instr::DirectEval { ctx, .. }
+                if DirectEvalContext::decode(&module.strings[ctx as usize]).new_target =>
             {
                 return false;
             }
