@@ -2830,22 +2830,22 @@ pub fn parse_js_number_str(raw: &str) -> f64 {
     if s == "-Infinity" {
         return f64::NEG_INFINITY;
     }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return i64::from_str_radix(hex, 16)
-            .map(|n| n as f64)
-            .unwrap_or(f64::NAN);
+    let radix = match s.as_bytes() {
+        [b'0', b'x' | b'X', ..] => 16,
+        [b'0', b'b' | b'B', ..] => 2,
+        [b'0', b'o' | b'O', ..] => 8,
+        _ => return s.parse::<f64>().unwrap_or(f64::NAN),
+    };
+    let digits = &s[2..];
+    if !digits.chars().all(|c| c.is_digit(radix)) {
+        return f64::NAN;
     }
-    if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
-        return i64::from_str_radix(bin, 2)
-            .map(|n| n as f64)
-            .unwrap_or(f64::NAN);
+    if let Ok(n) = u64::from_str_radix(digits, radix) {
+        return n as f64;
     }
-    if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
-        return i64::from_str_radix(oct, 8)
-            .map(|n| n as f64)
-            .unwrap_or(f64::NAN);
-    }
-    s.parse::<f64>().unwrap_or(f64::NAN)
+    BigInt::parse_bytes(digits.as_bytes(), radix)
+        .and_then(|n| n.to_f64())
+        .unwrap_or(f64::NAN)
 }
 
 /// Parses a JavaScript string into a `BigInt` per ECMA-262 `StringToBigInt`.

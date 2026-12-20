@@ -900,6 +900,27 @@ mod tests {
     }
 
     #[test]
+    fn non_decimal_number_strings() {
+        let result = run_js("Number('0xFFFFFFFFFFFFFFFF') === 2 ** 64");
+        assert_eq!(result, "true");
+
+        let result = run_js("Number('0b1' + '0'.repeat(100)) === 2 ** 100");
+        assert_eq!(result, "true");
+
+        let result = run_js("Number('0o1' + '0'.repeat(30)) === 2 ** 90");
+        assert_eq!(result, "true");
+
+        let result = run_js("Number('0x1_0')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Number('0x+1')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Number('0x')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
     fn bigint_symbols_and_property_descriptors() {
         assert_eq!(
             run_js("const a = 123456789012345678901234567890n; (a * 2n + 10n).toString();"),
