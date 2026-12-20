@@ -101,6 +101,7 @@ impl ModuleLoader for FileSystemLoader {
                 let mut candidate = joined.as_os_str().to_owned();
                 candidate.push(ext);
                 match fs::canonicalize(candidate) {
+                    Ok(path) if path.is_dir() => continue,
                     Ok(path) => return Ok(path.to_string_lossy().into_owned()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => {

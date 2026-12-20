@@ -18,6 +18,7 @@ fn extensionless_imports() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extensionless");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(dir.join("math")).unwrap();
     fs::write(dir.join("math.mjs"), "export default 'mjs';").unwrap();
     fs::write(dir.join("math.js"), "export default 'js';").unwrap();
 
@@ -37,6 +38,13 @@ fn extensionless_imports() {
     );
     assert_eq!(out, "true\n");
 
+    fs::remove_file(dir.join("math.mjs")).unwrap();
+    fs::write(dir.join("math.json"), "42").unwrap();
+    let out = run_module(&dir, "import x from './math'; console.log(x);");
+    assert_eq!(out, "42\n");
+
+    fs::remove_dir(dir.join("math")).unwrap();
+    fs::write(dir.join("math.mjs"), "export default 'mjs';").unwrap();
     fs::write(dir.join("math"), "export default 'exact';").unwrap();
     let out = run_module(
         &dir,
