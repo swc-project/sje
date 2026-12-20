@@ -7887,6 +7887,9 @@ mod tests {
         let out = run_js_err_name("delete null.x");
         assert_eq!(out, "TypeError");
 
+        let out = run_strict_err("async function f() {}\ndelete f.prototype");
+        assert_eq!(out, "ok");
+
         let out = run_js("let n = 0; [delete (n++, n), n].join();");
         assert_eq!(out, "true,1");
 
