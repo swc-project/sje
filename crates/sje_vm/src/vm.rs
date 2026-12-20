@@ -14,7 +14,9 @@ use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
     GeneratorStatus, GlobalDeclarationNames, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker,
     JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction,
-    PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId, from_usize_len,
+    PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
+    arguments::ArgumentsCallee,
+    from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
@@ -1954,7 +1956,13 @@ impl Vm {
             }
         }
         let arguments_obj = if proto.uses_arguments {
-            Some(alloc_arguments_obj(heap, args))
+            Some(alloc_arguments_obj(
+                heap,
+                proto,
+                self.arguments_callee(heap, proto, closure_id),
+                args,
+                &local_cells,
+            ))
         } else {
             None
         };
@@ -2550,7 +2558,13 @@ impl Vm {
                     }
                 }
                 let arguments_obj = if proto.uses_arguments {
-                    Some(alloc_arguments_obj(heap, args))
+                    Some(alloc_arguments_obj(
+                        heap,
+                        proto,
+                        self.arguments_callee(heap, proto, closure_id),
+                        args,
+                        &local_cells,
+                    ))
                 } else {
                     None
                 };
@@ -2581,6 +2595,26 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns the function object of a call of the function `proto` with the closure
+    /// `closure_id`, for the `callee` property of its mapped arguments object. A
+    /// `CallKnown` call has no closure: its function is a top-level function declaration
+    /// of a script that is never reassigned, so the global binding of its name holds it.
+    fn arguments_callee(
+        &self,
+        heap: &Heap,
+        proto: &FunctionProto,
+        closure_id: Option<FuncId>,
+    ) -> JsValue {
+        if let Some(cid) = closure_id {
+            return JsValue::from_func_id(cid);
+        }
+        if !proto.mapped_arguments {
+            return JsValue::UNDEFINED;
+        }
+        let name = self.prepared.str_ids[proto.name_str as usize];
+        heap.get_global(name).unwrap_or(JsValue::UNDEFINED)
+    }
+
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -2589,6 +2623,7 @@ impl Vm {
         heap: &mut Heap,
         proto_id: u32,
         base: usize,
+        closure_id: Option<FuncId>,
         caller_args_start: usize,
         argc: usize,
         module_exports: Option<ObjId>,
@@ -2610,7 +2645,13 @@ impl Vm {
                 .iter()
                 .copied()
                 .collect();
-            Some(alloc_arguments_obj(heap, &arg_slice))
+            Some(alloc_arguments_obj(
+                heap,
+                proto,
+                self.arguments_callee(heap, proto, closure_id),
+                &arg_slice,
+                &local_cells,
+            ))
         } else {
             None
         };
@@ -2682,6 +2723,7 @@ impl Vm {
                     heap,
                     proto_id,
                     base,
+                    closure_id,
                     caller_args_start,
                     argc,
                     module_exports,
@@ -5322,7 +5364,15 @@ impl Vm {
                 let obj = match self.frame_rare(frame_idx).and_then(|r| r.arguments_obj) {
                     Some(id) => id,
                     None => {
-                        let id = alloc_arguments_obj(heap, &[]);
+                        let proto = &self.prepared.module.functions[proto_id];
+                        let closure_id = self.frames[frame_idx].closure_id();
+                        let id = alloc_arguments_obj(
+                            heap,
+                            proto,
+                            self.arguments_callee(heap, proto, closure_id),
+                            &[],
+                            &[],
+                        );
                         self.ensure_top_frame_rare(frame_idx).arguments_obj = Some(id);
                         id
                     }
@@ -6598,28 +6648,28 @@ impl Vm {
     }
 }
 
-fn alloc_arguments_obj(heap: &mut Heap, args: &[JsValue]) -> ObjId {
-    let obj = heap.alloc_object();
-    heap.mark_arguments_object(obj);
-    for (i, &v) in args.iter().enumerate() {
-        let k = heap.intern(&i.to_string());
-        heap.set_object_prop(obj, k, v);
+/// Allocates the arguments object of a call of the function `proto` with the function
+/// object `callee`, the argument values `args`, and the local cells `local_cells`.
+fn alloc_arguments_obj(
+    heap: &mut Heap,
+    proto: &FunctionProto,
+    callee: JsValue,
+    args: &[JsValue],
+    local_cells: &[UpvalueId],
+) -> ObjId {
+    if !proto.mapped_arguments {
+        return heap.alloc_arguments_object(args, ArgumentsCallee::Thrower, &[]);
     }
-    let len_key = heap.well_known.length;
-    let _ = heap.object_define_own_property(
-        obj,
-        PropKey::Str(len_key),
-        Some(JsValue::from_i32(args.len() as i32)),
-        Some(true),
-        None,
-        None,
-        Some(false),
-        Some(true),
-    );
-    let sym_iter = heap.well_known_symbols.iterator;
-    let arr_iter = heap.get_object_symbol_prop(heap.protos.array_proto, sym_iter);
-    heap.set_object_symbol_prop(obj, sym_iter, arr_iter);
-    obj
+    // Each parameter for which an argument is passed is mapped to its local cell. The
+    // compiler puts the parameters of a function that references `arguments` in cells.
+    let mapped_len = args.len().min(proto.arity as usize);
+    let mapped: SmallVec<[(usize, UpvalueId); 8]> = proto
+        .captured_params
+        .iter()
+        .filter(|&&(reg, _)| (reg as usize) < mapped_len)
+        .filter_map(|&(reg, slot)| Some((reg as usize, *local_cells.get(slot as usize)?)))
+        .collect();
+    heap.alloc_arguments_object(args, ArgumentsCallee::Function(callee), &mapped)
 }
 
 fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, site_off: u32) {

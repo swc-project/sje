@@ -840,6 +840,84 @@ mod tests {
     }
 
     #[test]
+    fn arguments_objects() {
+        let result = run_js("(function (a) { a = 2; return arguments[0]; })(1)");
+        assert_eq!(result, "2");
+
+        let result = run_js("(function (a) { arguments[0] = 2; return a; })(1)");
+        assert_eq!(result, "2");
+
+        let result =
+            run_js("(function (a, b) { b = 2; return arguments.length + ',' + arguments[1]; })(1)");
+        assert_eq!(result, "1,undefined");
+
+        let result =
+            run_js("(function (a) { delete arguments[0]; a = 2; return arguments[0]; })(1)");
+        assert_eq!(result, "undefined");
+
+        let result = run_js(
+            "(function (a) { Object.defineProperty(arguments, '0', { writable: false }); a = 2; return arguments[0]; })(1)",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js(
+            "(function (a) { Object.defineProperty(arguments, '0', { configurable: false }); a = 2; return Object.getOwnPropertyDescriptor(arguments, '0').value; })(1)",
+        );
+        assert_eq!(result, "2");
+
+        let result =
+            run_js("(function (a) { Object.freeze(arguments); a = 2; return arguments[0]; })(1)");
+        assert_eq!(result, "1");
+
+        let result = run_js("(function (a) { Reflect.set(arguments, '0', 2); return a; })(1)");
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "(function (a) { Object.defineProperty(arguments, '0', { get() { return 3; } }); return a; })(1)",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js("(function (a) { 'use strict'; a = 2; return arguments[0]; })(1)");
+        assert_eq!(result, "1");
+
+        let result = run_js("(function (a = 0) { a = 2; return arguments[0]; })(1)");
+        assert_eq!(result, "1");
+
+        let result = run_js(
+            "function f(a) { a = 2; return [...arguments].join() + ',' + (arguments.callee === f); }\nf(1, 3)",
+        );
+        assert_eq!(result, "2,3,true");
+
+        let result = run_js_err_name("(function () { 'use strict'; return arguments.callee; })()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "const d = Object.getOwnPropertyDescriptor((function () { 'use strict'; return arguments; })(), 'callee');\n[d.get === Object.getOwnPropertyDescriptor(Function.prototype, 'caller').get, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(result, "true,false,false");
+
+        let result = run_js(
+            "Object.getOwnPropertyDescriptor((function () { return arguments; })(), Symbol.iterator).enumerable",
+        );
+        assert_eq!(result, "false");
+
+        let result = run_js("(function () { return (() => arguments[0])(); })(1)");
+        assert_eq!(result, "1");
+
+        let result = run_js("(function () { return () => typeof arguments; })()()");
+        assert_eq!(result, "object");
+
+        let result =
+            run_js("(function (a) { const g = () => arguments; a = 2; return g()[0]; })(1)");
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "(function (g = () => arguments) { var arguments = []; return g().length; })(undefined, 1)",
+        );
+        assert_eq!(result, "2");
+    }
+
+    #[test]
     fn function_prototype_property() {
         let result = run_js("Object.getPrototypeOf(Function.prototype) === Object.prototype");
         assert_eq!(result, "true");
@@ -10853,6 +10931,7 @@ mod tests {
                 is_async: false,
                 is_method: false,
                 uses_arguments: false,
+                mapped_arguments: false,
                 strict: false,
                 num_regs,
                 num_local_cells: 0,
@@ -10883,6 +10962,7 @@ mod tests {
                 is_async: false,
                 is_method: false,
                 uses_arguments: false,
+                mapped_arguments: false,
                 strict: false,
                 num_regs: 3,
                 num_local_cells: 0,
@@ -10916,6 +10996,7 @@ mod tests {
                 is_async: false,
                 is_method: false,
                 uses_arguments: false,
+                mapped_arguments: false,
                 strict: false,
                 num_regs: 1,
                 num_local_cells: 0,
@@ -11865,6 +11946,7 @@ mod tests {
                 is_async: false,
                 is_method: false,
                 uses_arguments: false,
+                mapped_arguments: false,
                 strict: false,
                 num_regs,
                 num_local_cells: 0,

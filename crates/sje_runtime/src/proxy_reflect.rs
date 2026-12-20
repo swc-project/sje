@@ -1642,14 +1642,17 @@ impl Heap {
     /// Returns whether `oid` is a non-`Proxy` object whose own properties all follow
     /// the ordinary object rules, so that its integrity flags describe them fully.
     fn has_ordinary_own_props(&self, oid: ObjId) -> bool {
-        !matches!(
-            self.get_object(oid).exotic(),
-            Some(
-                ExoticObject::Proxy(_)
-                    | ExoticObject::TypedArray(_)
-                    | ExoticObject::ModuleNamespace(_)
+        // Freezing or sealing a mapped arguments object must remove its mappings, so it
+        // uses `[[DefineOwnProperty]]`.
+        !self.has_argument_mappings(oid)
+            && !matches!(
+                self.get_object(oid).exotic(),
+                Some(
+                    ExoticObject::Proxy(_)
+                        | ExoticObject::TypedArray(_)
+                        | ExoticObject::ModuleNamespace(_)
+                )
             )
-        )
     }
 
     /// Runs `[[IsExtensible]]` on the object `target`.
@@ -2600,6 +2603,10 @@ impl Heap {
             }
             let is_accessor = get.is_some() || set.is_some();
             if let Some(oid) = target.as_obj_id() {
+                if let Some(cell) = self.mapped_argument_cell(oid, key) {
+                    return self
+                        .mapped_arguments_define_own_property(invoker, oid, key, cell, desc);
+                }
                 return self.object_define_own_property_invoker(
                     invoker,
                     oid,

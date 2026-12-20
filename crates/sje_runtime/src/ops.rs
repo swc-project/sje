@@ -1349,6 +1349,11 @@ impl Heap {
         let mut is_own = true;
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
+            if obj.has_exotic()
+                && let Some(cell) = self.mapped_argument_cell(oid, pkey)
+            {
+                return Ok(self.get_upvalue(cell));
+            }
             let found = match pkey {
                 PropKey::Str(key) => {
                     if let Some(dict) = obj.dict() {
@@ -2118,6 +2123,13 @@ impl Heap {
         if self.is_module_namespace(obj_id) {
             // `[[Set]]` of a module namespace object always fails.
             return Ok(false);
+        }
+        // A mapped index of an arguments object is a writable data property, and its
+        // parameter holds its value (ECMA-262 10.4.4.4 [[Set]]).
+        if receiver == JsValue::from_obj_id(obj_id)
+            && let Some(cell) = self.mapped_argument_cell(obj_id, pkey)
+        {
+            self.set_upvalue(cell, value);
         }
         if let PropKey::Str(key) = pkey
             && matches!(

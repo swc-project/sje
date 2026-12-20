@@ -4392,6 +4392,7 @@ mod tests {
             is_async: false,
             is_method: false,
             uses_arguments: false,
+            mapped_arguments: false,
             strict: false,
             num_regs: 2,
             num_local_cells: 0,
