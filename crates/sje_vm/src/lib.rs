@@ -3766,10 +3766,10 @@ mod tests {
         );
         assert_eq!(out, "TypeError");
 
-        let out = run_js(
-            "const b = new ArrayBuffer(4); const a = new Uint8Array(b, 2); b.transfer(); a.subarray(0).length;",
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4); const a = new Uint8Array(b, 2); b.transfer(); a.subarray(0)",
         );
-        assert_eq!(out, "0");
+        assert_eq!(out, "TypeError");
 
         assert_eq!(run_js("new Uint8Array(0).slice().length"), "0");
 
@@ -4187,6 +4187,67 @@ mod tests {
         );
 
         assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
+    }
+
+    /// Runs `expr` with `a` bound to `Uint8Array [1, 2, 3]` whose `constructor` has
+    /// `species` as its `Symbol.species`.
+    fn run_typed_array_species(species: &str, expr: &str) -> String {
+        run_js(&format!(
+            "const a = new Uint8Array([1, 2, 3]); a.constructor = {{ [Symbol.species]: {species} }}; {expr}"
+        ))
+    }
+
+    #[test]
+    fn typed_array_species_create() {
+        let out = run_typed_array_species(
+            "Int16Array",
+            "const r = a.map(x => x * 200); [r instanceof Int16Array, r.join()].join('|')",
+        );
+        assert_eq!(out, "true|200,400,600");
+
+        let out = run_typed_array_species(
+            "Int16Array",
+            "const r = a.filter(x => x > 1); [r instanceof Int16Array, r.join()].join('|')",
+        );
+        assert_eq!(out, "true|2,3");
+
+        let out = run_typed_array_species(
+            "Float64Array",
+            "const r = a.slice(1); [r instanceof Float64Array, r.join()].join('|')",
+        );
+        assert_eq!(out, "true|2,3");
+
+        let out = run_typed_array_species(
+            "function (b, o, n) { return new Uint8Array(b, o, n); }",
+            "const r = a.subarray(1, 2); [r.buffer === a.buffer, r.byteOffset, r.length, r[0]].join()",
+        );
+        assert_eq!(out, "true,1,1,2");
+
+        let out = run_js(
+            "const a = new Uint8Array([10, 20, 30, 40, 50, 60]); a.constructor = { [Symbol.species]: function () { return new Uint8Array(a.buffer, 2); } }; a.slice(1, 4).join()",
+        );
+        assert_eq!(out, "20,20,20,60");
+
+        assert_eq!(
+            run_typed_array_species(
+                "BigInt64Array",
+                "try { a.map(x => x); } catch (e) { e.name; }"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_typed_array_species(
+                "function () { return new Uint8Array(1); }",
+                "try { a.slice(); } catch (e) { e.name; }"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_typed_array_species("Uint8Array", "try { a.map(1); } catch (e) { e.name; }"),
+            "TypeError"
+        );
     }
 
     #[test]
