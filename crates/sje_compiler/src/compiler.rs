@@ -5749,6 +5749,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let idx_reg = self.cur_mut().alloc_reg();
         let len_reg = self.cur_mut().alloc_reg();
         let item_reg = self.cur_mut().alloc_reg();
+        let has_reg = self.cur_mut().alloc_reg();
 
         // Annex B.3.5: `for (var x = init in obj)` assigns `init` before `obj` is evaluated.
         let left = fin.left(self.ast);
@@ -5793,6 +5794,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             obj: keys_reg,
             key: idx_reg,
         });
+        // Skip a key whose property the loop body deleted before the loop reached it.
+        self.cur_mut().emit(Instr::ForInHas {
+            state: has_reg,
+            obj: obj_reg,
+            key: item_reg,
+            idx: idx_reg,
+        });
+        let skip_jump = self.cur_mut().emit(Instr::JumpIfFalse {
+            cond: has_reg,
+            target: 0,
+        });
 
         self.bind_for_left_per_iteration(fin.left(self.ast), item_reg, head_end)?;
 
@@ -5806,6 +5818,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.compile_stmt(fin.body(self.ast))?;
 
         let update_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip_jump, update_pc);
         self.cur_mut().emit(Instr::Inc { reg: idx_reg });
         self.cur_mut().emit(Instr::Jump { target: test_pc });
 
