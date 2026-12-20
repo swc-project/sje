@@ -1192,9 +1192,7 @@ impl Parser {
                 let name = self.parse_group_name()?;
                 Ok(Node::NamedBackref(name))
             }
-            Some('1'..='9') if !self.is_unicode() => {
-                // Annex B: a decimal escape is a backreference only when it does not
-                // exceed the number of groups; otherwise it is a legacy octal or identity escape.
+            Some('1'..='9') => {
                 let start = self.pos - 1;
                 let mut end = self.pos;
                 while self
@@ -1209,23 +1207,14 @@ impl Parser {
                     self.pos = end;
                     return Ok(Node::Backref(n));
                 }
-                Ok(Node::Literal(self.decode_char_escape(u, false)?))
-            }
-            Some(c @ '1'..='9') => {
-                let mut n = (c as u32 - '0' as u32) as usize;
-                while let Some(d) = self.peek().and_then(char::from_u32) {
-                    if !d.is_ascii_digit() {
-                        break;
-                    }
-                    let next_n = n * 10 + (d as u32 - '0' as u32) as usize;
-                    if next_n <= self.capture_count.max(99) {
-                        self.pos += 1;
-                        n = next_n;
-                    } else {
-                        break;
-                    }
+                if self.is_unicode() {
+                    return Err(JsError::syntax_error(
+                        "Backreference to a nonexistent capturing group",
+                    ));
                 }
-                Ok(Node::Backref(n))
+                // Annex B: a decimal escape that exceeds the number of groups
+                // is a legacy octal or identity escape.
+                Ok(Node::Literal(self.decode_char_escape(u, false)?))
             }
             _ => Ok(Node::Literal(self.decode_char_escape(u, false)?)),
         }

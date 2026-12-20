@@ -1552,6 +1552,19 @@ mod tests {
     }
 
     #[test]
+    fn regexp_unicode_mode_backreferences() {
+        assert!(regexp_rejects(r"\2", "u"));
+
+        assert!(regexp_rejects(r"(a)\2", "v"));
+
+        assert!(regexp_matches(r"^(a)\1$", "u", "aa"));
+
+        assert!(regexp_matches(r"^\1(a)$", "u", "a"));
+
+        assert!(regexp_matches(r"^\2$", "", "\u{2}"));
+    }
+
+    #[test]
     fn regexp_original_builtins_survive_gc() {
         let mut heap = Heap::new();
         let k_ctor = heap.well_known.constructor;
