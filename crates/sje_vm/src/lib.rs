@@ -6334,6 +6334,27 @@ mod tests {
         assert_eq!(out, "default,default,default");
 
         let out = run_esm(
+            "import f from './f.mjs'; f(); export default f;",
+            &[("f.mjs", "export default function fn() { fn = 2; }")],
+        );
+        assert_eq!(out, "2");
+
+        let out = run_esm(
+            "import f from './f.mjs'; export default f();",
+            &[(
+                "f.mjs",
+                "import g from './f.mjs'; export const v = g(); export default function () { return 4; }",
+            )],
+        );
+        assert_eq!(out, "4");
+
+        let out = run_esm(
+            "import * as ns from './entry.mjs'; const r = 'v' in ns; export var v = 1; export default r;",
+            &[],
+        );
+        assert_eq!(out, "true");
+
+        let out = run_esm(
             "import { count, inc } from './counter.mjs'; const before = count; inc(); inc(); export default before + '->' + count;",
             &[(
                 "counter.mjs",

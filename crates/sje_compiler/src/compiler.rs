@@ -2315,6 +2315,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Pass 1: Pre-reserve proto_ids for top-level (and exported) function declarations.
+        // The last field is the inferred name of an anonymous `export default function`.
         type HoistedFn<'a, B> = (Function<B>, u32, &'a str, Option<&'static str>);
         let mut hoisted_fns: Vec<HoistedFn<'a, B>> =
             Vec::with_capacity(self.fn_scope_count.min(body_stmts.len()).min(16));
@@ -2385,9 +2386,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     }
-                    hoisted_fns.push((func, proto_id, name, default_export_name));
+                    hoisted_fns.push((func, proto_id, name, None));
                 } else if self.is_fast() {
                     return Err(CompileFailure::Bail);
+                } else if let Some(default_name) = default_export_name {
+                    // An anonymous `export default function` is hoisted like a declaration
+                    // and binds the local name `*default*`.
+                    let proto_id = self.reserve_proto();
+                    hoisted_fns.push((func, proto_id, "*default*", Some(default_name)));
                 }
             }
         }
@@ -2469,9 +2475,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // Compile hoisted top-level functions and bind them to globals (script), module
         // locals, or eval code locals.
-        for (func, proto_id, name, default_exp) in hoisted_fns {
+        for (func, proto_id, name, inferred_name) in hoisted_fns {
             bind_lexical_names_before(self, func);
-            self.compile_function_into(func, Some(proto_id), false, None)?;
+            self.compile_function_into(
+                func,
+                Some(proto_id),
+                false,
+                inferred_name.map(Cow::Borrowed),
+            )?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
                 .emit(Instr::MakeClosure { dst: tmp, proto_id });
@@ -2479,13 +2490,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let storage = self.cur_mut().declare_local(Cow::Borrowed(name), true);
                 self.emit_store_storage(storage, tmp);
                 self.emit_live_export_sync(name, tmp);
-                if let Some(dname) = default_exp {
-                    let did = self.intern_str(dname);
-                    self.cur_mut().emit(Instr::ExportBinding {
-                        name: did,
-                        val: tmp,
-                    });
-                }
             } else if self.local_var_env {
                 let storage = self
                     .cur()
@@ -2533,7 +2537,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if matches!(
                             self.ast
                                 .export_default_declaration_kind_data(exp.declaration(self.ast)),
-                            ExportDefaultDeclarationKindData::Function(f) if f.id(self.ast).is_some()
+                            ExportDefaultDeclarationKindData::Function(_)
                         ) =>
                     {
                         continue;
@@ -2897,6 +2901,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn predeclare_module_bindings(&mut self, stmts: SubRange<Stmt<B>>) {
+        // `var` declarations of `export var`, which `collect_hoisted_vars` does not visit.
+        let mut exported_vars = Vec::new();
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
             let decl_opt = match self.ast.stmt_data(stmt) {
@@ -2934,6 +2940,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             vd.kind(self.ast),
                             VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing
                         );
+                        let is_exported_var = vd.kind(self.ast) == VariableKind::Var
+                            && matches!(
+                                self.ast.stmt_data(stmt),
+                                StmtData::ExportNamedDeclaration(_)
+                            );
                         for id in vd.declarators(self.ast).iter() {
                             let d = self.ast.get_node_in_sub_range(id);
                             let mut names = Vec::new();
@@ -2944,6 +2955,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                     true,
                                     is_const,
                                 );
+                                if is_exported_var {
+                                    exported_vars.push(name);
+                                }
                             }
                         }
                     }
@@ -2963,6 +2977,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 self.predeclare_tdz_decl(decl, init_end, false);
             }
+        }
+        // A `var` binding is initialized to `undefined` when the module is instantiated.
+        if !exported_vars.is_empty() {
+            let save = self.cur().next_reg;
+            let reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: reg });
+            for name in exported_vars {
+                self.emit_live_export_sync(name, reg);
+            }
+            self.cur_mut().next_reg = save;
         }
         if self.has_any_var {
             let mut hoisted_vars = Vec::new();
@@ -2987,6 +3011,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn prescan_module_exports(&mut self, stmts: SubRange<Stmt<B>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
+            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt)
+                && let ExportDefaultDeclarationKindData::Function(f) = self
+                    .ast
+                    .export_default_declaration_kind_data(exp.declaration(self.ast))
+            {
+                // A hoisted default function updates the default export when its local
+                // binding changes.
+                let local = f
+                    .id(self.ast)
+                    .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast)));
+                self.exported_locals
+                    .entry(Cow::Borrowed(local))
+                    .or_default()
+                    .push(Cow::Borrowed("default"));
+            }
             if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt) {
                 if let Some(decl) = exp.declaration(self.ast) {
                     match self.ast.decl_data(decl) {
