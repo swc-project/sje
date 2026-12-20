@@ -6331,10 +6331,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => false,
             }
         });
-        let entered_class_scope = has_computed_keys || has_private_members;
+        let inner_name = name.filter(|_| !bind_decl);
+        let entered_class_scope = has_computed_keys || has_private_members || inner_name.is_some();
         if entered_class_scope {
             self.enter_scope();
         }
+        let inner_binding = inner_name.map(|name| {
+            self.cur_mut()
+                .declare_local_with_const(Cow::Borrowed(name), true, true)
+        });
 
         let save = self.cur().next_reg;
 
@@ -6593,6 +6598,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst,
             proto_id: ctor_proto_id,
         });
+        if let Some(binding) = inner_binding {
+            self.emit_store_storage(binding, dst);
+        }
         if name.is_none()
             && let Some(FnName::Key { reg, prefix }) = inferred_name
         {
@@ -7325,8 +7333,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::ArrayExpression(arr) => self.compile_array_literal(arr, dst),
             ExprData::ObjectExpression(obj) => self.compile_object_literal(obj, dst),
             ExprData::Function(func) => {
+                let inner_binding = func.id(self.ast).map(|id| {
+                    let name = self.ast.get_utf8(id.name(self.ast));
+                    self.enter_scope();
+                    self.cur_mut()
+                        .declare_local_with_const(Cow::Borrowed(name), true, true)
+                });
                 let proto_id = self.compile_function_into(func, None, false, None)?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
+                if let Some(binding) = inner_binding {
+                    self.emit_store_storage(binding, dst);
+                    self.leave_scope();
+                }
                 Ok(())
             }
             ExprData::ArrowFunctionExpression(arrow) => {

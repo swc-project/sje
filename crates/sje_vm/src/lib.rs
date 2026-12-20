@@ -349,6 +349,30 @@ mod tests {
     }
 
     #[test]
+    fn named_expression_bindings() {
+        let result = run_js("const f = function recur(n) { return n ? recur(n - 1) : 42 }; f(3)");
+        assert_eq!(result, "42");
+
+        let result = run_js("const f = function inner() { return () => inner }; f()() === f");
+        assert_eq!(result, "true");
+
+        let result = run_js("const f = function inner(inner) { return inner }; f(3)");
+        assert_eq!(result, "3");
+
+        let result =
+            run_js("const C = class Inner { static self() { return Inner } }; C.self() === C");
+        assert_eq!(result, "true");
+
+        let result = run_js("const C = class Inner { static value = Inner }; C.value === C");
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const Inner = 1; const C = class Inner { get() { return Inner } }; new C().get() === C && Inner === 1",
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn function_and_class_names() {
         let out = run_js("var f = function () {};\nf.name;");
         assert_eq!(out, "f");
