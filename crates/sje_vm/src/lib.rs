@@ -6578,6 +6578,45 @@ mod tests {
     }
 
     #[test]
+    fn array_from_and_of() {
+        let out = run_js(
+            "function C() { this.c = 1; } const r = Array.from.call(C, [1, 2]); [r instanceof C, r.length, r[1]].join();",
+        );
+        assert_eq!(out, "true,2,2");
+
+        let out = run_js(
+            "function C(n) { this.n = n; } const r = Array.from.call(C, { length: 2, 0: 'a' }); [r.n, r.length, r[0]].join();",
+        );
+        assert_eq!(out, "2,2,a");
+
+        let out = run_js(
+            "function C(n) { this.n = n; } const r = Array.of.call(C, 'x'); [r instanceof C, r.n, r.length, r[0]].join();",
+        );
+        assert_eq!(out, "true,1,1,x");
+
+        let out = run_js(
+            "const r = Array.from({ length: 2 }); [r.length, 0 in r, Array.isArray(Array.of.call(undefined, 1))].join();",
+        );
+        assert_eq!(out, "2,true,true");
+
+        let out = run_js(
+            "const log = []; function* g() { log.push('next'); yield 1; log.push('next'); yield 2; } Array.from(g(), (v) => log.push('map')); log.join();",
+        );
+        assert_eq!(out, "next,map,next,map");
+
+        let out = run_js(
+            "let closed = false; const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return() { closed = true; return {}; } }; } }; try { Array.from(it, () => { throw 1; }); } catch {} closed;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("Array.from([], null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Array.from(null);");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
     fn object_to_string_builtin_tags() {
         let out = run_js("Object.prototype.toString.call(Math);");
         assert_eq!(out, "[object Math]");

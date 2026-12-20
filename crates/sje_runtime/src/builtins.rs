@@ -303,8 +303,8 @@ fn install_string(heap: &mut Heap) {
 fn install_array(heap: &mut Heap) {
     let obj = heap.alloc_object();
     install_method_on_obj(heap, obj, "isArray", 1, array_is_array);
-    install_method_on_obj(heap, obj, "from", 1, array_from);
-    install_method_on_obj(heap, obj, "of", 0, array_of);
+    install_method_on_obj(heap, obj, "from", 1, array_proto::from);
+    install_method_on_obj(heap, obj, "of", 0, array_proto::of);
 
     let proto = heap.protos.array_proto;
     let methods: &[(&str, u16, NativeFn)] = &[
@@ -2692,68 +2692,6 @@ fn array_is_array(
 ) -> JsResult<JsValue> {
     let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     Ok(JsValue::from_bool(array_proto::is_array(heap, v)?))
-}
-
-fn array_from(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
-    let items = if src.is_array() || src.is_string() || src.is_set() || src.is_map() {
-        heap.collect_iterable(invoker, src)?
-    } else if let Some(oid) = src.as_obj_id() {
-        let sym_iter = heap.well_known_symbols.iterator;
-        let has_iter = heap.has_object_symbol_prop(oid, sym_iter);
-        if has_iter {
-            heap.collect_iterable(invoker, src)?
-        } else {
-            let len_val = heap.get_object_prop(oid, heap.well_known.length);
-            let len = heap.to_uint32_val(len_val) as usize;
-            heap.check_heap_request(len.saturating_mul(size_of::<JsValue>()))?;
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                let v = heap.get_element(src, JsValue::from_i32(i as i32))?;
-                out.push(v);
-            }
-            out
-        }
-    } else {
-        Vec::new()
-    };
-
-    let out_id = heap.alloc_array(items);
-    if let Some(cb) = map_fn {
-        let root_mark = heap.push_gc_root(JsValue::from_arr_id(out_id));
-        let res = (|| -> JsResult<()> {
-            let len = heap.get_array(out_id).elements.len();
-            for i in 0..len {
-                let item = heap.get_array(out_id).elements[i];
-                let mapped = invoker.invoke(
-                    heap,
-                    cb,
-                    JsValue::UNDEFINED,
-                    &[item, JsValue::from_i32(i as i32)],
-                )?;
-                heap.get_array_mut(out_id).elements[i] = mapped;
-            }
-            Ok(())
-        })();
-        heap.truncate_gc_roots(root_mark);
-        res?;
-    }
-    Ok(JsValue::from_arr_id(out_id))
-}
-
-fn array_of(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(JsValue::from_arr_id(heap.alloc_array(args.to_vec())))
 }
 
 fn array_push(
