@@ -4783,16 +4783,17 @@ pub fn regexp_sym_replace(
             Some(sid)
         };
         match heap.pristine_regexp(this_val) {
-            Some(compiled) => {
+            // The fast template parser reads UTF-8. Use GetSubstitution on
+            // exact code units when the template contains a lone surrogate.
+            Some(compiled) if repl_sid.is_none_or(|sid| heap.unpaired_units(sid).is_none()) => {
                 let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
                 let repl_str = repl_sid.map(|sid| heap.get_str(sid).to_owned());
                 sym_replace_fast(
                     heap, invoker, re_oid, &compiled, input_sid, repl_val, repl_str,
                 )
             }
-            None => {
-                let template: Option<Vec<u16>> =
-                    repl_sid.map(|sid| heap.get_str(sid).encode_utf16().collect());
+            _ => {
+                let template = repl_sid.map(|sid| heap.string_units(sid));
                 regexp_protocol::sym_replace(
                     heap,
                     invoker,

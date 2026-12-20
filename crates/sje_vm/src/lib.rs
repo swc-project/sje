@@ -4621,6 +4621,13 @@ mod tests {
 
     #[test]
     fn regexp_matching_and_string_methods() {
+        let out = run_js("'x'.replace(/x/, '$&' + '😀'.match(/./)[0]).charCodeAt(1)");
+        assert_eq!(out, "55357");
+
+        let out =
+            run_js("let r=/x/; r.exec=r.exec; 'x'.replace(r,'😀'.match(/./)[0]).charCodeAt()");
+        assert_eq!(out, "55357");
+
         let out = run_js(r"'😀'.replace(/[\s\S]/g, c => c) === '😀'");
         assert_eq!(out, "true");
 
