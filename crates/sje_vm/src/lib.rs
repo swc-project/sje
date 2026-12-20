@@ -2931,6 +2931,18 @@ mod tests {
     }
 
     #[test]
+    fn date_parsing() {
+        let result = run_js("Date.parse('2020-01-01T12:34:60Z')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("new Date('2020-01-01T12:34:60.001Z').getTime()");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("new Date('2020-01-01T12:34:59.1Z').toISOString()");
+        assert_eq!(result, "2020-01-01T12:34:59.100Z");
+    }
+
+    #[test]
     fn annex_b_builtins() {
         let out = run_js("escape('a b+@*_-./\\u00e4\\u0100')");
         assert_eq!(out, "a%20b+@*_-./%E4%u0100");

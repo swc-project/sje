@@ -230,15 +230,20 @@ fn parse_date_string(s: &str) -> f64 {
             _ => return f64::NAN,
         };
         if tparts.len() == 3 {
-            if let Some((sp, fp)) = tparts[2].split_once('.') {
-                sec = sp.parse::<f64>().unwrap_or(f64::NAN);
-                let mut frac = fp.to_owned();
-                while frac.len() < 3 {
-                    frac.push('0');
-                }
-                ms = frac[..3].parse::<f64>().unwrap_or(f64::NAN);
-            } else {
-                sec = tparts[2].parse::<f64>().unwrap_or(f64::NAN);
+            let (seconds, fraction) = tparts[2].split_once('.').unwrap_or((tparts[2], "0"));
+            if seconds.len() != 2
+                || !seconds.bytes().all(|b| b.is_ascii_digit())
+                || fraction.is_empty()
+                || !fraction.bytes().all(|b| b.is_ascii_digit())
+            {
+                return f64::NAN;
+            }
+            sec = seconds.parse::<f64>().unwrap();
+            if sec > 59.0 {
+                return f64::NAN;
+            }
+            for (digit, weight) in fraction.bytes().zip([100.0, 10.0, 1.0]) {
+                ms += f64::from(digit - b'0') * weight;
             }
         }
         if let Some(off) = tz {
