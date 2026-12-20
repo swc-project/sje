@@ -108,10 +108,12 @@ impl Context {
     /// With [`Self::track_rejections`] enabled, each poll consumes any rejections
     /// still unhandled after draining microtasks and returns one as an exception.
     pub fn poll_jobs(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<()>> {
+        self.check_execution()?;
         self.drain_microtasks()?;
         let count = self.jobs.0.borrow().len();
         let mut pending = 0;
         for _ in 0..count {
+            self.check_execution()?;
             // No queue borrow may cross a poll or a JS invocation. Either can
             // run conversions and reactions that enqueue additional work.
             let mut job = self.jobs.0.borrow_mut().pop_front().unwrap();
@@ -134,6 +136,7 @@ impl Context {
             }
             self.drain_microtasks()?;
         }
+        self.check_execution()?;
         let remaining = self.jobs.0.borrow().len();
         if remaining > pending {
             // Jobs submitted by a reaction have not received a waker yet.

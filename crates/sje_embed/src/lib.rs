@@ -16,6 +16,7 @@ mod convert;
 mod jobs;
 
 pub use bindings::{Host, HostFunction};
+pub use sje_runtime::{CancellationToken, ExecutionLimits, TerminationReason};
 
 #[cfg(feature = "serde")]
 pub use convert::Json;
@@ -113,7 +114,27 @@ impl Engine {
 
     /// Creates a fresh global environment and heap.
     pub fn context(&self) -> Context {
-        let mut heap = Heap::new();
+        self.context_with_limits(ExecutionLimits::default())
+    }
+
+    /// Creates a context with cooperative execution limits. All calls, scripts
+    /// and microtasks share the budgets for the lifetime of this context.
+    /// After termination, discard the context. Other contexts are independent.
+    ///
+    /// These limits do not bound compilation, host callbacks or process memory.
+    /// A cancellation request does not wake a sleeping Rust future.
+    ///
+    /// ```
+    /// use sje_embed::{Engine, ExecutionLimits, TerminationReason};
+    /// let mut cx = Engine::new().context_with_limits(ExecutionLimits {
+    ///     instructions: Some(1000),
+    ///     ..Default::default()
+    /// });
+    /// assert!(cx.eval("while (true) {}").is_err());
+    /// assert_eq!(cx.termination_reason(), Some(TerminationReason::Instructions));
+    /// ```
+    pub fn context_with_limits(&self, limits: ExecutionLimits) -> Context {
+        let mut heap = Heap::with_limits(limits);
         let vm = Vm::new(self.initial.clone(), &mut heap);
         Context {
             heap,
@@ -136,6 +157,19 @@ pub struct Context {
 }
 
 impl Context {
+    /// Returns the first host limit that stopped execution. JavaScript
+    /// exceptions cannot set or clear the reason.
+    pub fn termination_reason(&self) -> Option<TerminationReason> {
+        self.heap.termination_reason()
+    }
+
+    fn check_execution(&mut self) -> Result<()> {
+        if let Err(error) = self.heap.check_execution() {
+            finish(&mut self.heap, Err(error))?;
+        }
+        Ok(())
+    }
+
     /// Evaluates a JavaScript script and returns its completion value.
     pub fn eval(&mut self, source: &str) -> Result<Value> {
         self.eval_named(source, "<eval>")
@@ -143,6 +177,7 @@ impl Context {
 
     /// Evaluates a script with a file name for compiler diagnostics.
     pub fn eval_named(&mut self, source: &str, filename: &str) -> Result<Value> {
+        self.check_execution()?;
         let module = compile_source(source, filename).map_err(|e| Error::Syntax(e.message))?;
         let entry = self.vm.append_module(module, &mut self.heap);
         let global = JsValue::from_obj_id(self.heap.global_obj);
@@ -164,6 +199,7 @@ impl Context {
         this: Option<&Value>,
         args: &[Value],
     ) -> Result<Value> {
+        self.check_execution()?;
         let callee = function.raw(&self.heap)?;
         let receiver = this
             .map(|v| v.raw(&self.heap))
@@ -190,6 +226,7 @@ impl Context {
         {
             finish(&mut self.heap, Err(error))?;
         }
+        self.check_execution()?;
         completion
     }
 
@@ -247,6 +284,58 @@ mod tests {
         assert!(matches!(result, Err(Error::Exception { .. })));
         let n = cx.eval("n")?;
         assert_eq!(cx.display(&n)?, "3");
+        Ok(())
+    }
+
+    #[test]
+    fn execution_limits() -> Result<()> {
+        let engine = Engine::new();
+        let mut cx = engine.context_with_limits(ExecutionLimits {
+            instructions: Some(100),
+            ..Default::default()
+        });
+        let spin = cx.eval("() => { while (true) {} }")?;
+        assert!(cx.call(&spin, &[]).is_err());
+        assert_eq!(
+            cx.termination_reason(),
+            Some(TerminationReason::Instructions)
+        );
+        assert!(cx.eval("1").is_err());
+
+        let mut cx = engine.context_with_limits(ExecutionLimits {
+            call_depth: Some(2),
+            ..Default::default()
+        });
+        assert!(cx.eval("(function recur() { recur() })()").is_err());
+        assert_eq!(cx.termination_reason(), Some(TerminationReason::CallDepth));
+
+        let mut cx = engine.context_with_limits(ExecutionLimits {
+            microtasks: Some(0),
+            ..Default::default()
+        });
+        assert!(cx.eval("queueMicrotask(() => {})").is_err());
+        assert_eq!(cx.termination_reason(), Some(TerminationReason::Microtasks));
+
+        let mut cx = engine.context_with_limits(ExecutionLimits {
+            heap_bytes: Some(1024),
+            ..Default::default()
+        });
+        assert!(cx.eval("new ArrayBuffer(4096)").is_err());
+        assert_eq!(cx.termination_reason(), Some(TerminationReason::HeapBytes));
+
+        let token = CancellationToken::default();
+        let mut cx = engine.context_with_limits(ExecutionLimits {
+            cancellation: Some(token.clone()),
+            ..Default::default()
+        });
+        std::thread::spawn(move || token.cancel()).join().unwrap();
+        assert!(cx.eval("42").is_err());
+        assert_eq!(cx.termination_reason(), Some(TerminationReason::Cancelled));
+
+        let mut cx = engine.context();
+        assert!(cx.eval("throw 'TerminationError'").is_err());
+        assert_eq!(cx.termination_reason(), None);
+        assert!(cx.eval("42").is_ok());
         Ok(())
     }
 
