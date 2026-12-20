@@ -64,8 +64,8 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121`) and the `#[repr(C, u8)]`
-/// layout enables direct tag reads and shape-driven `.sjec` serialization.
+/// Discriminants match `.sjec` wire opcodes (`0..=121` and `190..=191`) and the
+/// `#[repr(C, u8)]` layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
 pub enum Instr {
@@ -135,6 +135,17 @@ pub enum Instr {
     ReboxLocalCell {
         slot: u16,
     } = 77,
+    /// Stores the uninitialized sentinel in `dst`, so that a later `CheckTdz` on a
+    /// `let`, `const`, or `class` binding before its declaration runs throws.
+    LoadEmpty {
+        dst: u16,
+    } = 190,
+    /// Throws a `ReferenceError` for the binding named by string `name` if `src` holds
+    /// the uninitialized sentinel (the binding is in its temporal dead zone).
+    CheckTdz {
+        src: u16,
+        name: u32,
+    } = 191,
     LoadNewTarget {
         dst: u16,
     } = 78,
@@ -679,6 +690,9 @@ pub struct FunctionProto {
     pub is_async: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
+    /// Whether this function is strict mode code. A failed assignment in strict mode code
+    /// throws (ECMA-262 PutValue).
+    pub strict: bool,
     /// Total registers in this function's frame.
     pub num_regs: u16,
     /// Number of heap upvalue cells allocated when entering this function.
@@ -707,6 +721,65 @@ pub struct ModuleDep {
     pub is_json: bool,
 }
 
+/// Name field of a [`ModuleRecord`] entry that names no binding: the namespace object of a
+/// namespace import, or all exports of `export * as ns from "m"`.
+pub const MODULE_NAME_ALL: u32 = u32::MAX;
+
+/// Import entry of a module record (ECMA-262 ImportEntry Record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleImportEntry {
+    /// Specifier string index of the requested module.
+    pub request: u32,
+    /// Imported export name string index, or [`MODULE_NAME_ALL`] for `import * as ns`.
+    pub import_name: u32,
+}
+
+/// Local export entry of a module record (ECMA-262 ExportEntry Record without a module request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleLocalExport {
+    /// Exported name string index.
+    pub export_name: u32,
+    /// Local binding name string index.
+    pub local_name: u32,
+}
+
+/// Indirect export entry of a module record (`export { a as b } from "m"`, `export * as ns
+/// from "m"`, or `export { a }` of an imported binding `a`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleIndirectExport {
+    /// Exported name string index.
+    pub export_name: u32,
+    /// Specifier string index of the requested module.
+    pub request: u32,
+    /// Export name string index in the requested module, or [`MODULE_NAME_ALL`] for
+    /// `export * as ns`.
+    pub import_name: u32,
+}
+
+/// Static import and export entries of a Source Text Module Record. The runtime resolves them
+/// when it links the module graph, before any module code runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleRecord {
+    /// Import entries for named, default, and namespace imports.
+    pub imports: Vec<ModuleImportEntry>,
+    /// Exports of bindings that the module declares.
+    pub local_exports: Vec<ModuleLocalExport>,
+    /// Exports that forward a binding of another module.
+    pub indirect_exports: Vec<ModuleIndirectExport>,
+    /// Specifier string indices of `export * from "m"`.
+    pub star_exports: Vec<u32>,
+}
+
+impl ModuleRecord {
+    /// Returns `true` if the record has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.imports.is_empty()
+            && self.local_exports.is_empty()
+            && self.indirect_exports.is_empty()
+            && self.star_exports.is_empty()
+    }
+}
+
 /// Complete ahead-of-time compiled module ready for VM execution, Cranelift AOT
 /// codegen, or `.sjec` serialization.
 #[derive(Clone, Debug)]
@@ -721,6 +794,8 @@ pub struct CompiledModule {
     pub template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     /// Static ES module dependencies in source order (empty for scripts).
     pub module_deps: Vec<ModuleDep>,
+    /// Static import and export entries (empty for scripts).
+    pub module_record: ModuleRecord,
 }
 
 /// Static context of a direct eval call site (ECMA-262 PerformEval with `direct = true`).

@@ -8,6 +8,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jiff::{Timestamp, tz::TimeZone};
 use sje_value::{JsValue, ObjId};
 use unicode_normalization::UnicodeNormalization;
 
@@ -15,7 +16,7 @@ use crate::{
     array_proto,
     binary::{f16_bits_to_f64, f64_to_f16_bits},
     error::{JsError, JsResult},
-    exotic::{BoundFunctionState, ExoticObject, PromiseReaction},
+    exotic::{BoundFunctionState, ExoticObject},
     heap::{Heap, JsInvoker, NativeCallSlots, NativeFn, PropKey},
     json::{JsonParseNode, json_parse, json_parse_with_nodes},
 };
@@ -49,6 +50,29 @@ fn install_method(
 // ============================================================================
 // Full Date Built-in (Howard Hinnant exact Gregorian civil calendar math)
 // ============================================================================
+
+// JavaScript Date has a wider range than Jiff. Use UTC outside the range
+// for which the host time zone can supply an offset.
+pub(crate) fn local_time(ms: f64) -> f64 {
+    let Ok(instant) = Timestamp::from_millisecond(ms as i64) else {
+        return ms;
+    };
+    ms + f64::from(TimeZone::system().to_offset(instant).seconds()) * 1000.0
+}
+
+pub(crate) fn utc_from_local(ms: f64) -> f64 {
+    if !ms.is_finite() {
+        return f64::NAN;
+    }
+    let Ok(wall) = Timestamp::from_millisecond(ms as i64) else {
+        return time_clip(ms);
+    };
+    // Compatible disambiguation selects the earlier instant in a fold and
+    // advances by the gap when the local time does not exist.
+    TimeZone::system()
+        .to_timestamp(TimeZone::UTC.to_datetime(wall))
+        .map_or(f64::NAN, |ts| ts.as_millisecond() as f64)
+}
 
 fn now_epoch_ms() -> f64 {
     SystemTime::now()
@@ -230,20 +254,34 @@ fn parse_date_string(s: &str) -> f64 {
             _ => return f64::NAN,
         };
         if tparts.len() == 3 {
-            if let Some((sp, fp)) = tparts[2].split_once('.') {
-                sec = sp.parse::<f64>().unwrap_or(f64::NAN);
-                let mut frac = fp.to_owned();
-                while frac.len() < 3 {
-                    frac.push('0');
-                }
-                ms = frac[..3].parse::<f64>().unwrap_or(f64::NAN);
-            } else {
-                sec = tparts[2].parse::<f64>().unwrap_or(f64::NAN);
+            let (seconds, fraction) = tparts[2].split_once('.').unwrap_or((tparts[2], "0"));
+            if seconds.len() != 2
+                || !seconds.bytes().all(|b| b.is_ascii_digit())
+                || fraction.is_empty()
+                || !fraction.bytes().all(|b| b.is_ascii_digit())
+            {
+                return f64::NAN;
+            }
+            sec = seconds.parse::<f64>().unwrap();
+            if sec > 59.0 {
+                return f64::NAN;
+            }
+            for (digit, weight) in fraction.bytes().zip([100.0, 10.0, 1.0]) {
+                ms += f64::from(digit - b'0') * weight;
             }
         }
-        if let Some(off) = tz {
-            tz_offset_ms = off;
-        }
+        let Some(off) = tz else {
+            return utc_from_local(make_date_ms(
+                year as f64,
+                month as f64,
+                day as f64,
+                hour,
+                min,
+                sec,
+                ms,
+            ));
+        };
+        tz_offset_ms = off;
     }
     let raw = make_date_ms(year as f64, month as f64, day as f64, hour, min, sec, ms);
     time_clip(raw - tz_offset_ms)
@@ -288,36 +326,36 @@ fn install_full_date(heap: &mut Heap) {
         ("valueOf", 0, date_get_time),
         ("setTime", 1, date_set_time),
         ("getTimezoneOffset", 0, date_get_tz_offset),
-        ("getUTCFullYear", 0, date_get_full_year),
-        ("getFullYear", 0, date_get_full_year),
-        ("getUTCMonth", 0, date_get_month),
-        ("getMonth", 0, date_get_month),
-        ("getUTCDate", 0, date_get_date),
-        ("getDate", 0, date_get_date),
-        ("getUTCDay", 0, date_get_day),
-        ("getDay", 0, date_get_day),
-        ("getUTCHours", 0, date_get_hours),
-        ("getHours", 0, date_get_hours),
-        ("getUTCMinutes", 0, date_get_minutes),
-        ("getMinutes", 0, date_get_minutes),
-        ("getUTCSeconds", 0, date_get_seconds),
-        ("getSeconds", 0, date_get_seconds),
-        ("getUTCMilliseconds", 0, date_get_ms),
-        ("getMilliseconds", 0, date_get_ms),
-        ("setUTCFullYear", 3, date_set_full_year),
-        ("setFullYear", 3, date_set_full_year),
-        ("setUTCMonth", 2, date_set_month),
-        ("setMonth", 2, date_set_month),
-        ("setUTCDate", 1, date_set_date),
-        ("setDate", 1, date_set_date),
-        ("setUTCHours", 4, date_set_hours),
-        ("setHours", 4, date_set_hours),
-        ("setUTCMinutes", 3, date_set_minutes),
-        ("setMinutes", 3, date_set_minutes),
-        ("setUTCSeconds", 2, date_set_seconds),
-        ("setSeconds", 2, date_set_seconds),
-        ("setUTCMilliseconds", 1, date_set_ms),
-        ("setMilliseconds", 1, date_set_ms),
+        ("getUTCFullYear", 0, date_get_full_year::<false>),
+        ("getFullYear", 0, date_get_full_year::<true>),
+        ("getUTCMonth", 0, date_get_month::<false>),
+        ("getMonth", 0, date_get_month::<true>),
+        ("getUTCDate", 0, date_get_date::<false>),
+        ("getDate", 0, date_get_date::<true>),
+        ("getUTCDay", 0, date_get_day::<false>),
+        ("getDay", 0, date_get_day::<true>),
+        ("getUTCHours", 0, date_get_hours::<false>),
+        ("getHours", 0, date_get_hours::<true>),
+        ("getUTCMinutes", 0, date_get_minutes::<false>),
+        ("getMinutes", 0, date_get_minutes::<true>),
+        ("getUTCSeconds", 0, date_get_seconds::<false>),
+        ("getSeconds", 0, date_get_seconds::<true>),
+        ("getUTCMilliseconds", 0, date_get_ms::<false>),
+        ("getMilliseconds", 0, date_get_ms::<true>),
+        ("setUTCFullYear", 3, date_set_full_year::<false>),
+        ("setFullYear", 3, date_set_full_year::<true>),
+        ("setUTCMonth", 2, date_set_month::<false>),
+        ("setMonth", 2, date_set_month::<true>),
+        ("setUTCDate", 1, date_set_date::<false>),
+        ("setDate", 1, date_set_date::<true>),
+        ("setUTCHours", 4, date_set_hours::<false>),
+        ("setHours", 4, date_set_hours::<true>),
+        ("setUTCMinutes", 3, date_set_minutes::<false>),
+        ("setMinutes", 3, date_set_minutes::<true>),
+        ("setUTCSeconds", 2, date_set_seconds::<false>),
+        ("setSeconds", 2, date_set_seconds::<true>),
+        ("setUTCMilliseconds", 1, date_set_ms::<false>),
+        ("setMilliseconds", 1, date_set_ms::<true>),
         ("toISOString", 0, date_to_iso_string),
         ("toUTCString", 0, date_to_utc_string),
         ("toString", 0, date_to_utc_string),
@@ -386,7 +424,7 @@ fn date_ctor(
             }
         }
     } else {
-        date_from_components(heap, invoker, args)?
+        utc_from_local(date_from_components(heap, invoker, args)?)
     };
     let proto = heap.protos.date_proto;
     let oid = heap.alloc_exotic_object(Some(proto), ExoticObject::Date(ms));
@@ -495,13 +533,9 @@ fn date_get_tz_offset(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
-    Ok(JsValue::from_number(if ms.is_nan() {
-        f64::NAN
-    } else {
-        0.0
-    }))
+    Ok(JsValue::from_number((ms - local_time(ms)) / 60_000.0))
 }
-fn date_get_full_year(
+fn date_get_full_year<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -509,10 +543,10 @@ fn date_get_full_year(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.0 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.0 as f64),
     ))
 }
-fn date_get_month(
+fn date_get_month<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -520,10 +554,10 @@ fn date_get_month(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.1 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.1 as f64),
     ))
 }
-fn date_get_date(
+fn date_get_date<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -531,10 +565,10 @@ fn date_get_date(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.2 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.2 as f64),
     ))
 }
-fn date_get_day(
+fn date_get_day<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -542,10 +576,10 @@ fn date_get_day(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.3 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.3 as f64),
     ))
 }
-fn date_get_hours(
+fn date_get_hours<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -553,10 +587,10 @@ fn date_get_hours(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.4 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.4 as f64),
     ))
 }
-fn date_get_minutes(
+fn date_get_minutes<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -564,10 +598,10 @@ fn date_get_minutes(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.5 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.5 as f64),
     ))
 }
-fn date_get_seconds(
+fn date_get_seconds<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -575,10 +609,10 @@ fn date_get_seconds(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.6 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.6 as f64),
     ))
 }
-fn date_get_ms(
+fn date_get_ms<const LOCAL: bool>(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
     t: JsValue,
@@ -586,10 +620,10 @@ fn date_get_ms(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.7 as f64),
+        decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.7 as f64),
     ))
 }
-fn set_date_field(
+fn set_date_field<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
@@ -597,6 +631,7 @@ fn set_date_field(
     field: u8,
 ) -> JsResult<JsValue> {
     let (oid, cur) = require_date(h, t)?;
+    let cur = if LOCAL { local_time(cur) } else { cur };
     let (mut y, mut mo, mut d, _, mut hh, mut mm, mut ss, mut ms) = match decompose_ms(cur) {
         Some(c) => (
             c.0 as f64, c.1 as f64, c.2 as f64, c.3, c.4 as f64, c.5 as f64, c.6 as f64, c.7 as f64,
@@ -652,66 +687,67 @@ fn set_date_field(
         _ => ms = n0,
     }
     let next = make_date_ms(y, mo, d, hh, mm, ss, ms);
+    let next = if LOCAL { utc_from_local(next) } else { next };
     if let Some(ExoticObject::Date(slot)) = h.get_object_mut(oid).exotic_mut() {
         *slot = next;
     }
     Ok(JsValue::from_number(next))
 }
-fn date_set_full_year(
+fn date_set_full_year<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    set_date_field(h, inv, t, a, 0)
+    set_date_field::<LOCAL>(h, inv, t, a, 0)
 }
-fn date_set_month(
+fn date_set_month<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    set_date_field(h, inv, t, a, 1)
+    set_date_field::<LOCAL>(h, inv, t, a, 1)
 }
-fn date_set_date(
+fn date_set_date<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    set_date_field(h, inv, t, a, 2)
+    set_date_field::<LOCAL>(h, inv, t, a, 2)
 }
-fn date_set_hours(
+fn date_set_hours<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    set_date_field(h, inv, t, a, 3)
+    set_date_field::<LOCAL>(h, inv, t, a, 3)
 }
-fn date_set_minutes(
+fn date_set_minutes<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    set_date_field(h, inv, t, a, 4)
+    set_date_field::<LOCAL>(h, inv, t, a, 4)
 }
-fn date_set_seconds(
+fn date_set_seconds<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    set_date_field(h, inv, t, a, 5)
+    set_date_field::<LOCAL>(h, inv, t, a, 5)
 }
-fn date_set_ms(
+fn date_set_ms<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    set_date_field(h, inv, t, a, 6)
+    set_date_field::<LOCAL>(h, inv, t, a, 6)
 }
 fn date_to_iso_string(
     h: &mut Heap,
@@ -1024,233 +1060,14 @@ fn install_extended_array(heap: &mut Heap) {
     }
     let k_arr = heap.intern("Array");
     if let Some(arr_ctor) = heap.get_global(k_arr).and_then(JsValue::as_obj_id) {
-        install_method(heap, arr_ctor, "fromAsync", 1, array_from_async);
-    }
-}
-
-fn array_from_async(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let result_pid = heap.alloc_promise();
-    let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let map_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !map_arg.is_undefined() && !heap.is_callable_val(map_arg) {
-        let ev = crate::promise_iter::error_to_js_value(
+        install_method(
             heap,
-            JsError::type_error("Array.fromAsync mapfn is not a function"),
+            arr_ctor,
+            "fromAsync",
+            1,
+            crate::promise_iter::array_from_async,
         );
-        heap.reject_promise(result_pid, ev);
-        return Ok(JsValue::from_obj_id(result_pid));
     }
-    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let root_mark = heap.push_gc_roots(&[JsValue::from_obj_id(result_pid), map_arg, this_arg]);
-    let collected = heap.collect_iterable(invoker, src);
-    heap.truncate_gc_roots(root_mark);
-    let items = match collected {
-        Ok(v) => v,
-        Err(e) => {
-            let ev = crate::promise_iter::error_to_js_value(heap, e);
-            heap.reject_promise(result_pid, ev);
-            return Ok(JsValue::from_obj_id(result_pid));
-        }
-    };
-    if items.is_empty() {
-        let arr = heap.alloc_array(Vec::new());
-        heap.fulfill_promise_direct(result_pid, JsValue::from_arr_id(arr));
-        return Ok(JsValue::from_obj_id(result_pid));
-    }
-
-    let in_arr = heap.alloc_array(items);
-    let out_arr = heap.alloc_array(Vec::new());
-    let (_res, rej_fn) = heap.create_promise_resolvers(result_pid);
-    let state = heap.alloc_object_with_capacity(7);
-    let k_pid = heap.intern("__pid__");
-    let k_in = heap.intern("__in__");
-    let k_out = heap.intern("__out__");
-    let k_idx = heap.intern("__idx__");
-    let k_map = heap.intern("__map__");
-    let k_this = heap.intern("__this__");
-    let k_rej = heap.intern("__rej__");
-    heap.set_object_prop(state, k_pid, JsValue::from_obj_id(result_pid));
-    heap.set_object_prop(state, k_in, JsValue::from_arr_id(in_arr));
-    heap.set_object_prop(state, k_out, JsValue::from_arr_id(out_arr));
-    heap.set_object_prop(state, k_idx, JsValue::from_i32(0));
-    heap.set_object_prop(state, k_map, map_arg);
-    heap.set_object_prop(state, k_this, this_arg);
-    heap.set_object_prop(state, k_rej, rej_fn);
-
-    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
-    array_from_async_next(heap, invoker, state);
-    heap.truncate_gc_roots(root_mark);
-    Ok(JsValue::from_obj_id(result_pid))
-}
-
-fn array_from_async_next(heap: &mut Heap, invoker: &mut dyn JsInvoker, state: ObjId) {
-    let k_pid = heap.intern("__pid__");
-    let k_in = heap.intern("__in__");
-    let k_out = heap.intern("__out__");
-    let k_idx = heap.intern("__idx__");
-    let k_rej = heap.intern("__rej__");
-
-    let Some(pid) = heap.get_object_prop(state, k_pid).as_obj_id() else {
-        return;
-    };
-    let Some(in_arr) = heap.get_object_prop(state, k_in).as_arr_id() else {
-        return;
-    };
-    let Some(out_arr) = heap.get_object_prop(state, k_out).as_arr_id() else {
-        return;
-    };
-    let idx = heap.to_number(heap.get_object_prop(state, k_idx)) as usize;
-    let elems = &heap.get_array(in_arr).elements;
-    if idx >= elems.len() {
-        heap.fulfill_promise_direct(pid, JsValue::from_arr_id(out_arr));
-        return;
-    }
-    let raw_item = elems[idx];
-    let item = if raw_item.is_empty() {
-        JsValue::UNDEFINED
-    } else {
-        raw_item
-    };
-    let rej_fn = heap.get_object_prop(state, k_rej);
-    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
-    let resolved_promise = heap.promise_resolve_value(invoker, item);
-    heap.truncate_gc_roots(root_mark);
-    let item_promise = match resolved_promise {
-        Ok(p) => p,
-        Err(e) => {
-            let ev = crate::promise_iter::error_to_js_value(heap, e);
-            heap.reject_promise(pid, ev);
-            return;
-        }
-    };
-    let handler = heap.alloc_exotic_object(
-        Some(heap.protos.function_proto),
-        ExoticObject::BoundNative {
-            func: array_from_async_on_item,
-            state,
-            is_constructor: false,
-        },
-    );
-    let dummy = heap.alloc_promise();
-    heap.attach_promise_reaction(
-        item_promise,
-        PromiseReaction::Then {
-            on_fulfilled: Some(JsValue::from_obj_id(handler)),
-            on_rejected: Some(rej_fn),
-            target_promise: dummy,
-        },
-    );
-}
-
-fn array_from_async_on_item(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    state_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(state) = state_val.as_obj_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let k_pid = heap.intern("__pid__");
-    let k_out = heap.intern("__out__");
-    let k_idx = heap.intern("__idx__");
-    let k_map = heap.intern("__map__");
-    let k_this = heap.intern("__this__");
-    let k_rej = heap.intern("__rej__");
-
-    let Some(pid) = heap.get_object_prop(state, k_pid).as_obj_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let Some(out_arr) = heap.get_object_prop(state, k_out).as_arr_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let idx = heap.to_number(heap.get_object_prop(state, k_idx)) as usize;
-    let map_fn = heap.get_object_prop(state, k_map);
-    let resolved_item = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-
-    if map_fn.is_undefined() {
-        heap.charge_array_growth(1)?;
-        heap.get_array_mut(out_arr).elements.push(resolved_item);
-        heap.set_object_prop(state, k_idx, JsValue::from_number((idx + 1) as f64));
-        array_from_async_next(heap, invoker, state);
-        return Ok(JsValue::UNDEFINED);
-    }
-
-    let this_arg = heap.get_object_prop(state, k_this);
-    let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
-    let mapped = match invoker.invoke(
-        heap,
-        map_fn,
-        this_arg,
-        &[resolved_item, JsValue::from_number(idx as f64)],
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            heap.truncate_gc_roots(root_mark);
-            let ev = crate::promise_iter::error_to_js_value(heap, e);
-            heap.reject_promise(pid, ev);
-            return Ok(JsValue::UNDEFINED);
-        }
-    };
-    heap.push_gc_root(mapped);
-    let resolved_mapped = heap.promise_resolve_value(invoker, mapped);
-    heap.truncate_gc_roots(root_mark);
-    let mapped_promise = match resolved_mapped {
-        Ok(p) => p,
-        Err(e) => {
-            let ev = crate::promise_iter::error_to_js_value(heap, e);
-            heap.reject_promise(pid, ev);
-            return Ok(JsValue::UNDEFINED);
-        }
-    };
-    let rej_fn = heap.get_object_prop(state, k_rej);
-    let handler = heap.alloc_exotic_object(
-        Some(heap.protos.function_proto),
-        ExoticObject::BoundNative {
-            func: array_from_async_on_mapped,
-            state,
-            is_constructor: false,
-        },
-    );
-    let dummy = heap.alloc_promise();
-    heap.attach_promise_reaction(
-        mapped_promise,
-        PromiseReaction::Then {
-            on_fulfilled: Some(JsValue::from_obj_id(handler)),
-            on_rejected: Some(rej_fn),
-            target_promise: dummy,
-        },
-    );
-    Ok(JsValue::UNDEFINED)
-}
-
-fn array_from_async_on_mapped(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    state_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(state) = state_val.as_obj_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let k_out = heap.intern("__out__");
-    let k_idx = heap.intern("__idx__");
-
-    let Some(out_arr) = heap.get_object_prop(state, k_out).as_arr_id() else {
-        return Ok(JsValue::UNDEFINED);
-    };
-    let idx = heap.to_number(heap.get_object_prop(state, k_idx)) as usize;
-    let final_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    heap.charge_array_growth(1)?;
-    heap.get_array_mut(out_arr).elements.push(final_val);
-    heap.set_object_prop(state, k_idx, JsValue::from_number((idx + 1) as f64));
-    array_from_async_next(heap, invoker, state);
-    Ok(JsValue::UNDEFINED)
 }
 
 // ============================================================================
@@ -1314,8 +1131,10 @@ fn install_extended_string(heap: &mut Heap) {
             };
             Ok(JsValue::from_i32(ord))
         }),
-        ("valueOf", 0, |h, inv, t, _| {
-            Ok(JsValue::from_str_id(h.to_string_checked(inv, t)?))
+        ("valueOf", 0, |h, _, t, _| {
+            Ok(JsValue::from_str_id(
+                h.this_string_value(t, "String.prototype.valueOf")?,
+            ))
         }),
     ];
     for &(name, arity, f) in extra {
@@ -1372,10 +1191,15 @@ fn install_extended_number_and_boolean(heap: &mut Heap) {
         ("toExponential", 1, number_to_exponential),
         ("toPrecision", 1, number_to_precision),
         ("toLocaleString", 0, |h, _, t, _| {
-            let s = h.value_to_string(t);
+            let n = h.this_number_value(t, "Number.prototype.toLocaleString")?;
+            let s = h.value_to_string(JsValue::from_number(n));
             Ok(JsValue::from_str_id(h.alloc_string(s)))
         }),
-        ("valueOf", 0, |_, _, t, _| Ok(t)),
+        ("valueOf", 0, |h, _, t, _| {
+            Ok(JsValue::from_number(
+                h.this_number_value(t, "Number.prototype.valueOf")?,
+            ))
+        }),
     ];
     for &(name, arity, f) in nmethods {
         let fid = install_method(heap, nproto, name, arity, f);
@@ -1386,14 +1210,18 @@ fn install_extended_number_and_boolean(heap: &mut Heap) {
     let bproto = heap.protos.boolean_proto;
     let bmethods: &[(&str, u16, NativeFn)] = &[
         ("toString", 0, |h, _, t, _| {
-            let s = if t.as_bool() == Some(true) {
+            let s = if h.this_boolean_value(t, "Boolean.prototype.toString")? {
                 h.well_known.true_str
             } else {
                 h.well_known.false_str
             };
             Ok(JsValue::from_str_id(s))
         }),
-        ("valueOf", 0, |_, _, t, _| Ok(t)),
+        ("valueOf", 0, |h, _, t, _| {
+            Ok(JsValue::from_bool(
+                h.this_boolean_value(t, "Boolean.prototype.valueOf")?,
+            ))
+        }),
     ];
     for &(name, arity, f) in bmethods {
         let fid = install_method(heap, bproto, name, arity, f);
@@ -1408,7 +1236,7 @@ fn number_to_exponential(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, t)?;
+    let n = h.this_number_value(t, "Number.prototype.toExponential")?;
     if !n.is_finite() {
         return Ok(JsValue::from_str_id(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
@@ -1458,7 +1286,7 @@ fn number_to_precision(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let n = h.to_number_checked(inv, t)?;
+    let n = h.this_number_value(t, "Number.prototype.toPrecision")?;
     let Some(&prec_arg) = a.first() else {
         return Ok(JsValue::from_str_id(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
@@ -2662,6 +2490,11 @@ fn function_to_string(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
+    if !heap.is_callable_val(this_val) {
+        return Err(JsError::type_error(
+            "Function.prototype.toString requires a callable receiver",
+        ));
+    }
     let name = if let Some(fid) = this_val.as_func_id() {
         heap.get_str(heap.get_closure(fid).name).to_owned()
     } else if let Some(nid) = this_val.as_native_fn_id() {
@@ -2898,9 +2731,21 @@ pub fn json_stringify_full(
         JsonReplacer::Func(repl_arg)
     } else if let Some(aid) = repl_arg.as_arr_id() {
         let mut list = Vec::new();
-        let elems = heap.get_array(aid).elements.clone();
-        for e in elems {
-            if e.is_string() || e.is_number() {
+        // Read each entry when it is processed: the conversion of a wrapper entry
+        // can run JavaScript code that changes later entries.
+        let len = heap.get_array(aid).elements.len();
+        for i in 0..len {
+            let e = heap.get_element_invoker(invoker, repl_arg, JsValue::from_number(i as f64))?;
+            let is_wrapper = heap
+                .primitive_wrapper_value(e)
+                .is_some_and(|p| p.is_string() || p.is_number());
+            if is_wrapper {
+                let sid = heap.to_string_checked(invoker, e)?;
+                let s = heap.get_str(sid).to_owned();
+                if !list.contains(&s) {
+                    list.push(s);
+                }
+            } else if e.is_string() || e.is_number() {
                 let s = heap.value_to_string(e);
                 if !list.contains(&s) {
                     list.push(s);
@@ -2912,6 +2757,15 @@ pub fn json_stringify_full(
         JsonReplacer::None
     };
 
+    let space_arg = match heap.primitive_wrapper_value(space_arg) {
+        Some(p) if p.is_number() => {
+            JsValue::from_number(heap.to_number_checked(invoker, space_arg)?)
+        }
+        Some(p) if p.is_string() => {
+            JsValue::from_str_id(heap.to_string_checked(invoker, space_arg)?)
+        }
+        _ => space_arg,
+    };
     let gap = if space_arg.is_number() {
         let n = (heap.to_number(space_arg).trunc() as i32).clamp(0, 10) as usize;
         " ".repeat(n)
@@ -2972,6 +2826,17 @@ fn serialize_json_prop(
         if let JsonReplacer::Func(rf) = replacer {
             let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
             val = invoker.invoke(heap, *rf, holder, &[k_val, val])?;
+            heap.temp_roots[val_slot] = val;
+        }
+        // Unwrap Number, String, Boolean, and BigInt objects (ECMA-262 25.5.2.2 step 4).
+        if let Some(prim) = heap.primitive_wrapper_value(val) {
+            if prim.is_number() {
+                val = JsValue::from_number(heap.to_number_checked(invoker, val)?);
+            } else if prim.is_string() {
+                val = JsValue::from_str_id(heap.to_string_checked(invoker, val)?);
+            } else if prim.is_bool() || prim.is_bigint() {
+                val = prim;
+            }
             heap.temp_roots[val_slot] = val;
         }
 
