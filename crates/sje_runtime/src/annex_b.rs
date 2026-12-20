@@ -14,7 +14,7 @@ use std::sync::Arc;
 use sje_value::{JsValue, ObjId, StrId};
 
 use crate::{
-    builtins_ext::{decompose_ms, make_date_ms, require_date},
+    builtins_ext::{decompose_ms, local_time, make_date_ms, require_date, utc_from_local},
     error::{JsError, JsResult},
     exotic::ExoticObject,
     heap::{Heap, JsInvoker, NativeFn, PropKey, PropKind},
@@ -347,7 +347,7 @@ fn date_get_year(
 ) -> JsResult<JsValue> {
     let (_, ms) = require_date(h, t)?;
     Ok(JsValue::from_number(
-        decompose_ms(ms).map_or(f64::NAN, |c| c.0 as f64 - 1900.0),
+        decompose_ms(local_time(ms)).map_or(f64::NAN, |c| c.0 as f64 - 1900.0),
     ))
 }
 
@@ -370,14 +370,14 @@ fn date_set_year(
         } else {
             year
         };
-        let time = if time.is_nan() { 0.0 } else { time };
+        let time = if time.is_nan() { 0.0 } else { local_time(time) };
         let (_, month, day, _, hour, min, sec, msec) =
             decompose_ms(time).expect("finite time value");
         // Years this far out are outside the time value range; avoid overflow in the calendar math.
         if full_year.abs() > 1_000_000.0 {
             f64::NAN
         } else {
-            make_date_ms(
+            utc_from_local(make_date_ms(
                 full_year,
                 f64::from(month),
                 f64::from(day),
@@ -385,7 +385,7 @@ fn date_set_year(
                 f64::from(min),
                 f64::from(sec),
                 f64::from(msec),
-            )
+            ))
         }
     };
     if let Some(ExoticObject::Date(slot)) = h.get_object_mut(oid).exotic_mut() {
@@ -449,10 +449,10 @@ fn object_proto_set_proto(
     if !proto.is_null() && !proto.is_object_like() {
         return Ok(JsValue::UNDEFINED);
     }
-    // Primitives have no [[SetPrototypeOf]] to run. Arrays, functions, and the
-    // other non-ordinary value kinds keep their built-in prototype, as with
+    // Primitives have no [[SetPrototypeOf]] to run. Arrays and the other
+    // non-ordinary value kinds keep their built-in prototype, as with
     // `Object.setPrototypeOf`.
-    if t.as_obj_id().is_none() {
+    if t.as_obj_id().is_none() && !t.is_callable() {
         return Ok(JsValue::UNDEFINED);
     }
     if !h.set_prototype_of_val(inv, t, proto)? {

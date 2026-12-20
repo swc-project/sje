@@ -34,6 +34,10 @@ const MAX_CONST_BYTES: usize = 9;
 const MAX_INSTR_BYTES: usize = 17;
 const FAST_TAIL_MARGIN: usize = 11;
 const FUNC_HEADER_BYTES: usize = 21;
+/// Bit of the function header byte 6 that holds `FunctionProto::has_rest`.
+const HAS_REST_BIT: u8 = 1;
+/// Bit of the function header byte 6 that holds `FunctionProto::strict`.
+const HAS_REST_STRICT_BIT: u8 = 2;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -573,7 +577,10 @@ fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr>
 fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
     let hdr0 = (f.name_str as u64)
         | ((f.arity as u64) << 32)
-        | (u64::from(f.has_rest) << 48)
+        | (u64::from(
+            if f.has_rest { HAS_REST_BIT } else { 0 }
+                | if f.strict { HAS_REST_STRICT_BIT } else { 0 },
+        ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
         | (u64::from(f.is_async) << 8)
@@ -730,11 +737,12 @@ unsafe fn write_function_proto(
             name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
             arity: u16::from_le_bytes([prefix[4], prefix[5]]),
             length: u16::from_le_bytes([prefix[19], prefix[20]]),
-            has_rest: prefix[6] != 0,
+            has_rest: prefix[6] & HAS_REST_BIT != 0,
             is_arrow: prefix[7] != 0,
             is_generator: prefix[8] != 0,
             is_async: prefix[9] != 0,
             uses_arguments: prefix[10] != 0,
+            strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -795,7 +803,29 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
+/// Number of dense wire opcodes (`0..OPCODE_COUNT`).
 const OPCODE_COUNT: usize = 122;
+/// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
+/// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
+/// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
+const HIGH_OPCODES: [u8; 9] = [
+    180, 181, // Global declarations and `delete` of global bindings.
+    190, 191, // Temporal dead zone checks.
+    192, 193, 194, 195, // Super property references.
+    200, // Property key conversion before evaluating an assigned value.
+];
+
+/// Whether `op` is in [`HIGH_OPCODES`].
+const fn is_high_opcode(op: usize) -> bool {
+    let mut i = 0;
+    while i < HIGH_OPCODES.len() {
+        if HIGH_OPCODES[i] as usize == op {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -821,8 +851,8 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121` dispatch into a single dense jump table pointing directly at the 15
-/// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
+/// entire `0..=121` and [`HIGH_OPCODES`] dispatch into a single dense jump table pointing directly at
+/// the 15 compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
         $op:expr,
@@ -847,17 +877,17 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
-            45 | 96 => $u32,
+            | 113 | 190 | 192 => $u16,
+            45 | 96 | 180 | 195 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
-            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
+            | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
-            | 116 | 118 => $u16x3,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
+            | 116 | 118 | 193 => $u16x3,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
-            66 | 69 | 70 | 117 => $u16x4,
+            66 | 69 | 70 | 117 | 194 => $u16x4,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -897,14 +927,14 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 => $u16,
+            | 113 | 190 | 192 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 => $payload6,
-            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 117 => $payload8,
+            | 111 | 115 | 116 | 118 | 193 => $payload6,
+            0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
+            50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 => $payload8,
             110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -989,12 +1019,9 @@ const _: () = {
     assert!(1 + BUF_SLACK_BYTES >= MAX_INSTR_BYTES);
 
     let mut op = 0usize;
-    while op < OPCODE_COUNT {
-        assert!(shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8);
-        op += 1;
-    }
     while op < 256 {
-        assert!(shape_of_op(op as u8) as u8 == InstrShape::Invalid as u8);
+        let assigned = op < OPCODE_COUNT || is_high_opcode(op);
+        assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == assigned);
         op += 1;
     }
 
@@ -1194,6 +1221,15 @@ const _: () = {
             Instr::Dec { reg } => check_u16(&instr, 31, reg),
             Instr::ToNumber { dst, src } => check_u16x2(&instr, 32, dst, src),
             Instr::ToNumeric { dst, src } => check_u16x2(&instr, 121, dst, src),
+            Instr::GetSuperBase { dst } => check_u16(&instr, 192, dst),
+            Instr::GetSuperRef { dst, base, key } => check_u16x3(&instr, 193, dst, base, key),
+            Instr::SetSuperRef {
+                base,
+                key,
+                val,
+                strict,
+            } => check_u16x4(&instr, 194, base, key, val, strict),
+            Instr::ThrowReferenceError { msg } => check_u32(&instr, 195, msg),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
             Instr::StrictEq { dst, lhs, rhs } => check_u16x3(&instr, 35, dst, lhs, rhs),
@@ -1335,6 +1371,10 @@ const _: () = {
             } => check_u16_u32_u16x2(&instr, 94, handled, name, src, limit),
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
+            Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
+            Instr::LoadEmpty { dst } => check_u16(&instr, 190, dst),
+            Instr::CheckTdz { src, name } => check_u16_u32(&instr, 191, src, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
             Instr::DirectEval { .. } => check_rare(instr, 119),
             Instr::GetIterator { .. } => check_rare(instr, 98),
@@ -1359,6 +1399,7 @@ const _: () = {
                 check_u16x3(&instr, 118, dst, src, excluded)
             }
             Instr::ToPropKey { dst, src } => check_u16x2(&instr, 112, dst, src),
+            Instr::ToElemKey { obj, key } => check_u16x2(&instr, 200, obj, key),
             Instr::AllocPrivateBrand { dst } => check_u16(&instr, 113, dst),
             Instr::GetTemplateObject { dst, site_id } => check_u16_u32(&instr, 114, dst, site_id),
             Instr::MakeSuppressedError {
@@ -1767,11 +1808,38 @@ const _: () = {
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
     ];
+    const HIGH_SAMPLES: [Instr; HIGH_OPCODES.len()] = [
+        Instr::DeclareGlobals { decls: 0 },
+        Instr::DeleteGlobal { dst: 0, name: 0 },
+        Instr::LoadEmpty { dst: 0 },
+        Instr::CheckTdz { src: 0, name: 0 },
+        Instr::GetSuperBase { dst: 0 },
+        Instr::GetSuperRef {
+            dst: 0,
+            base: 0,
+            key: 0,
+        },
+        Instr::SetSuperRef {
+            base: 0,
+            key: 0,
+            val: 0,
+            strict: 0,
+        },
+        Instr::ThrowReferenceError { msg: 0 },
+        Instr::ToElemKey { obj: 0, key: 0 },
+    ];
 
     let mut i = 0;
     while i < OPCODE_COUNT {
         assert!(tag_of(&SAMPLES[i]) == i as u8);
         verify_variant(SAMPLES[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < HIGH_OPCODES.len() {
+        assert!(i == 0 || HIGH_OPCODES[i - 1] < HIGH_OPCODES[i]);
+        assert!(tag_of(&HIGH_SAMPLES[i]) == HIGH_OPCODES[i]);
+        verify_variant(HIGH_SAMPLES[i]);
         i += 1;
     }
 };
@@ -3145,6 +3213,7 @@ mod tests {
             assert_eq!(dec.is_generator, orig.is_generator);
             assert_eq!(dec.is_async, orig.is_async);
             assert_eq!(dec.uses_arguments, orig.uses_arguments);
+            assert_eq!(dec.strict, orig.strict);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3166,6 +3235,7 @@ mod tests {
             is_generator: true,
             is_async: true,
             uses_arguments: true,
+            strict: true,
             num_regs: 16,
             num_local_cells: 3,
             captured_params: vec![(0, 1), (2, 2)],
@@ -3476,6 +3546,19 @@ mod tests {
             },
             Instr::GetSuperProp { dst: 1, key: 801 },
             Instr::GetSuperElem { dst: 1, key: 2 },
+            Instr::GetSuperBase { dst: 1 },
+            Instr::GetSuperRef {
+                dst: 1,
+                base: 2,
+                key: 3,
+            },
+            Instr::SetSuperRef {
+                base: 1,
+                key: 2,
+                val: 3,
+                strict: 1,
+            },
+            Instr::ThrowReferenceError { msg: 803 },
             Instr::DefinePrivate {
                 obj: 1,
                 brand: 2,
@@ -3521,6 +3604,10 @@ mod tests {
                 is_async: true,
             },
             Instr::ThrowTypeError { msg: 808 },
+            Instr::LoadEmpty { dst: 1 },
+            Instr::CheckTdz { src: 2, name: 809 },
+            Instr::DeclareGlobals { decls: 810 },
+            Instr::DeleteGlobal { dst: 1, name: 811 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,
@@ -3582,6 +3669,7 @@ mod tests {
                 val: 3,
             },
             Instr::ToPropKey { dst: 1, src: 2 },
+            Instr::ToElemKey { obj: 3, key: 4 },
             Instr::AllocPrivateBrand { dst: 5 },
             Instr::GetTemplateObject {
                 dst: 1,
@@ -4549,6 +4637,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             uses_arguments: false,
+            strict: false,
             num_regs: 4,
             num_local_cells: 0,
             captured_params: Vec::new(),
@@ -4570,6 +4659,7 @@ mod tests {
             is_generator: false,
             is_async: true,
             uses_arguments: true,
+            strict: false,
             num_regs: 0x7788,
             num_local_cells: 0x99aa,
             captured_params: vec![],
@@ -5257,10 +5347,10 @@ mod tests {
                 rhs: 1,
             },
         ]);
-        mid_bad_op.push(200);
+        mid_bad_op.push(201);
         mid_bad_op.extend_from_slice(&[0u8; 8]);
         let res = decode_rejection(&module_with_single_function_code(4, &mid_bad_op));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(200)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(201)), true));
 
         // Truncated instructions at every distinct encoded length (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17)
         let prefix = [
@@ -5842,7 +5932,8 @@ mod tests {
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 function
         bytes.extend_from_slice(&0u32.to_le_bytes()); // name_str
         bytes.extend_from_slice(&1u16.to_le_bytes()); // arity
-        bytes.extend_from_slice(&[0x02, 0x03, 0x7f, 0x80, 0xff]); // 5 non-canonical bool flags
+        // has_rest | strict, then 4 non-canonical bool flags
+        bytes.extend_from_slice(&[HAS_REST_BIT | HAS_REST_STRICT_BIT, 0x03, 0x7f, 0x80, 0xff]);
         bytes.extend_from_slice(&4u16.to_le_bytes()); // num_regs
         bytes.extend_from_slice(&1u16.to_le_bytes()); // num_local_cells
         bytes.extend_from_slice(&0u32.to_le_bytes()); // ic_count
@@ -5873,6 +5964,7 @@ mod tests {
         );
         let f = &decoded.functions[0];
         assert!(f.has_rest && f.is_arrow && f.is_generator && f.is_async && f.uses_arguments);
+        assert!(f.strict);
         assert_eq!(
             f.upvalues,
             vec![UpvalueDesc {
@@ -6283,7 +6375,7 @@ mod tests {
 
         assert_unknown_opcode_boundaries(123);
 
-        assert_unknown_opcode_boundaries(200);
+        assert_unknown_opcode_boundaries(201);
 
         assert_unknown_opcode_boundaries(255);
     }

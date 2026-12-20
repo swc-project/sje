@@ -19,7 +19,8 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
-    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseReaction, PromiseStatus},
+    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
+    global_env::GlobalLexical,
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -47,6 +48,12 @@ pub trait JsInvoker {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",
         ))
+    }
+
+    /// Evaluates `source` as the eval code of an indirect eval call (ECMA-262 PerformEval
+    /// with `direct = false`).
+    fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
+        self.eval_source(heap, source)
     }
 
     fn resume_generator(
@@ -185,6 +192,9 @@ pub struct NativeFnEntry {
     /// State of the `length` own property.
     pub length_slot: FnNameSlot,
     pub extra_props: Option<ObjId>,
+    /// `[[Prototype]]` of the function when it is not `%Function.prototype%`.
+    /// `Some(JsValue::NULL)` is a null prototype.
+    pub proto_override: Option<JsValue>,
     /// Whether the function has a `[[Construct]]` internal method. Built-in methods
     /// and other non-constructor functions do not.
     pub is_constructor: bool,
@@ -916,6 +926,9 @@ pub struct JsObject {
     inline_cap: u8,
     flags: u8,
     pub is_error: bool,
+    /// `true` for an arguments object, which has the `Arguments` built-in tag
+    /// in `Object.prototype.toString`.
+    pub is_arguments: bool,
 }
 
 const _: () = {
@@ -953,6 +966,7 @@ impl JsObject {
             inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 
@@ -977,6 +991,7 @@ impl JsObject {
             inline_cap: 0,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 
@@ -1253,9 +1268,18 @@ pub struct JsClosure {
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
+    /// `true` when the closure has a `[[Construct]]` method: it is not an
+    /// arrow, generator, or async function.
+    pub is_constructor: bool,
     pub extra_props: Option<ObjId>,
     pub home_object: Option<JsValue>,
-    pub super_ctor: Option<JsValue>,
+    /// `[[Prototype]]` of the closure when it is not `%Function.prototype%`.
+    /// `Some(JsValue::NULL)` is a null prototype. For a derived class constructor,
+    /// this is the superclass constructor that `super()` calls.
+    pub proto_override: Option<JsValue>,
+    /// Whether the closure is a derived class constructor (`[[ConstructorKind]]`
+    /// is `derived`).
+    pub is_derived: bool,
     pub field_init: Option<JsValue>,
     pub module_exports: Option<ObjId>,
 }
@@ -1548,6 +1572,8 @@ pub struct Heap {
     free_strings: Vec<u32>,
     /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
     pub(crate) regexp_input_cache: crate::regexp::RegExpInputCache,
+    /// The original `RegExp` built-ins that the RegExp fast paths check for.
+    pub(crate) regexp_pristine: crate::regexp::RegExpPristine,
 
     objects: Vec<Option<JsObject>>,
     pub fast_objects: Vec<FastObjectView>,
@@ -1588,18 +1614,43 @@ pub struct Heap {
     pub protos: BuiltinPrototypes,
     /// The abstract `Iterator` constructor, which only subclasses can construct.
     pub iterator_ctor: Option<ObjId>,
+    /// The intrinsic `%Promise%` constructor.
+    pub promise_ctor: Option<ObjId>,
+    /// Native getter installed as the intrinsic `%Promise%[@@species]` accessor.
+    pub promise_species_getter: Option<NativeFnId>,
+    /// The intrinsic `%Promise.prototype.then%` function.
+    pub promise_then_fn: Option<NativeFnId>,
     pub object_ctor: Option<ObjId>,
     pub array_buffer_ctor: Option<ObjId>,
     pub shared_array_buffer_ctor: Option<ObjId>,
+    pub data_view_ctor: Option<ObjId>,
+    /// The 12 concrete TypedArray constructors, indexed by `TypedArrayKind`.
+    pub typed_array_ctors: [Option<ObjId>; 12],
     /// Intrinsic `%Array%` constructor used by `ArraySpeciesCreate`.
     pub array_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Array%[@@species]` accessor.
     pub array_species_getter: Option<NativeFnId>,
     /// Native function of the intrinsic `%eval%`, which a direct eval call must target.
     pub eval_fn: Option<NativeFnId>,
+    /// The global object, which backs the object record of the global environment.
     pub global_obj: ObjId,
-    pub globals: FxHashMap<StrId, JsValue>,
-    /// Monotonic version counter bumped on every mutation to `globals`.
+    /// The declarative record of the global environment: the `let`, `const`, and `class`
+    /// declarations of scripts.
+    pub global_lexicals: FxHashMap<StrId, GlobalLexical>,
+    /// The bindings of eval code that cannot be local to the eval code, in one environment
+    /// that all code shares, before the global environment:
+    ///
+    /// - the `var` and function bindings that non-strict direct eval code in a function
+    ///   creates in the variable environment of the function, because eval code cannot
+    ///   access the environments of the function;
+    /// - the bindings of eval code that contains a direct eval call, whose code cannot access
+    ///   the local bindings of the eval code: its lexical bindings, and its `var` and
+    ///   function bindings when it is strict mode code.
+    pub eval_bindings: FxHashMap<StrId, JsValue>,
+    /// Monotonic version counter bumped on every change to the global environment: to
+    /// `global_lexicals`, to `eval_bindings`, and to any state of the global object. A cached
+    /// value of a global
+    /// binding stays valid while the counter does not change.
     pub globals_version: u64,
     /// Monotonic version counter bumped whenever any object gains a prototype-set
     /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
@@ -1817,6 +1868,7 @@ impl Heap {
             intern_map,
             free_strings: Vec::new(),
             regexp_input_cache: crate::regexp::RegExpInputCache::default(),
+            regexp_pristine: crate::regexp::RegExpPristine::default(),
             objects,
             fast_objects,
             free_objects: Vec::new(),
@@ -1878,13 +1930,19 @@ impl Heap {
             },
             object_ctor: None,
             iterator_ctor: None,
+            promise_ctor: None,
+            promise_species_getter: None,
+            promise_then_fn: None,
             array_buffer_ctor: None,
             shared_array_buffer_ctor: None,
+            data_view_ctor: None,
+            typed_array_ctors: [None; 12],
             array_ctor: None,
             array_species_getter: None,
             eval_fn: None,
             global_obj,
-            globals: FxHashMap::default(),
+            global_lexicals: FxHashMap::default(),
+            eval_bindings: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
             array_methods: FxHashMap::default(),
@@ -2674,8 +2732,9 @@ impl Heap {
     /// Makes `ctor` a built-in function object with the native behavior in
     /// `slots`.
     ///
-    /// The object gets `Function.prototype` as its `[[Prototype]]` and own
-    /// `length` and `name` properties from the arity and name of `slots.call`.
+    /// The object gets own `length` and `name` properties from `slots.call`.
+    /// Its `[[Prototype]]` is `Function.prototype`, except for
+    /// `Function.prototype` itself, which inherits from `Object.prototype`.
     /// When `proto` is given, `ctor.prototype` and `proto.constructor` link the
     /// two objects with the attributes of built-in constructors.
     pub fn init_builtin_function(
@@ -2685,7 +2744,9 @@ impl Heap {
         proto: Option<ObjId>,
     ) {
         self.get_object_mut(ctor).rare_mut().native_call = Some(slots);
-        self.set_object_prototype(ctor, Some(self.protos.function_proto));
+        if ctor != self.protos.function_proto {
+            self.set_object_prototype(ctor, Some(self.protos.function_proto));
+        }
         let entry = self.native_fn(slots.call);
         let props = [
             (
@@ -3034,6 +3095,10 @@ impl Heap {
 
     #[inline(always)]
     pub(crate) fn get_object_mut(&mut self, id: ObjId) -> &mut JsObject {
+        if id == self.global_obj {
+            // Any change to the global object can change the value of a global binding.
+            self.bump_globals_version();
+        }
         self.objects[id.index()].as_mut().expect("valid ObjId")
     }
 
@@ -3264,6 +3329,7 @@ impl Heap {
             name_slot: FnNameSlot::Builtin,
             length_slot: FnNameSlot::Builtin,
             extra_props: None,
+            proto_override: None,
             is_constructor: false,
         });
         id
@@ -3303,7 +3369,6 @@ impl Heap {
         let key = self.intern(name);
         let id = self.register_native_fn_with_id(key, arity, func);
         let val = JsValue::from_native_fn_id(id);
-        self.set_global_by_id(key, val);
         self.set_object_prop(self.global_obj, key, val);
         id
     }
@@ -3350,6 +3415,60 @@ impl Heap {
     #[inline(always)]
     pub fn native_fn_mut(&mut self, id: NativeFnId) -> &mut NativeFnEntry {
         &mut self.native_fns[id.index()]
+    }
+
+    /// Returns the `[[Prototype]]` of the closure or native function `func` when it
+    /// is not `%Function.prototype%`. `Some(JsValue::NULL)` is a null prototype.
+    /// Returns `None` for the default prototype and for other values.
+    #[inline(always)]
+    pub fn function_proto_override(&self, func: JsValue) -> Option<JsValue> {
+        if let Some(fid) = func.as_func_id() {
+            return self.get_closure(fid).proto_override;
+        }
+        if let Some(nid) = func.as_native_fn_id() {
+            return self.native_fns[nid.index()].proto_override;
+        }
+        None
+    }
+
+    /// Sets the `[[Prototype]]` of the closure or native function `func` to `proto`,
+    /// which must be an object or null. Does nothing for other values.
+    pub fn set_function_proto(&mut self, func: JsValue, proto: JsValue) {
+        let proto_override =
+            (proto != JsValue::from_obj_id(self.protos.function_proto)).then_some(proto);
+        if let Some(fid) = func.as_func_id() {
+            self.get_closure_mut(fid).proto_override = proto_override;
+        } else if let Some(nid) = func.as_native_fn_id() {
+            self.native_fns[nid.index()].proto_override = proto_override;
+        }
+    }
+
+    /// Returns the `[[Prototype]]` of the object `value` without running Proxy
+    /// traps, or `JsValue::NULL` when it has none or `value` is a primitive.
+    pub fn ordinary_prototype_of(&self, value: JsValue) -> JsValue {
+        if let Some(oid) = value.as_obj_id() {
+            return self
+                .get_object(oid)
+                .prototype
+                .map_or(JsValue::NULL, JsValue::from_obj_id);
+        }
+        if value.is_callable() {
+            return self
+                .function_proto_override(value)
+                .unwrap_or(JsValue::from_obj_id(self.protos.function_proto));
+        }
+        let proto = if value.is_array() {
+            self.protos.array_proto
+        } else if value.is_map() {
+            self.protos.map_proto
+        } else if value.is_set() {
+            self.protos.set_proto
+        } else if value.is_error() {
+            self.protos.error_proto
+        } else {
+            return JsValue::NULL;
+        };
+        JsValue::from_obj_id(proto)
     }
 
     /// Allocates an empty `Map`.
@@ -3495,6 +3614,22 @@ impl Heap {
         self.sync_object_view(obj);
     }
 
+    /// Defines an own non-writable, non-enumerable, non-configurable data property, such as
+    /// a value property of a built-in object like `Math.PI`.
+    pub(crate) fn define_constant_prop(&mut self, obj: ObjId, key: StrId, value: JsValue) {
+        self.object_define_own_property(
+            obj,
+            PropKey::Str(key),
+            Some(value),
+            Some(false),
+            None,
+            None,
+            Some(false),
+            Some(false),
+        )
+        .expect("defining a built-in constant property succeeds");
+    }
+
     /// Allocates a unique `Symbol`.
     pub fn alloc_symbol(&mut self, description: Option<StrId>) -> SymId {
         self.charge_heap(size_of::<JsSymbol>());
@@ -3550,30 +3685,27 @@ impl Heap {
     }
 
     #[inline]
-    fn bump_globals_version(&mut self) {
+    pub(crate) fn bump_globals_version(&mut self) {
         let next = self.globals_version.wrapping_add(1);
         self.globals_version = if next == 0 { 1 } else { next };
     }
 
-    /// Defines a global binding both in the fast global map and on `globalThis`.
+    /// Defines the property `name` of the global object, which makes it a global binding.
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
-        self.globals.insert(key, value);
-        self.bump_globals_version();
         self.set_object_prop(self.global_obj, key, value);
     }
 
-    /// Sets a global binding by interned key.
-    #[inline]
-    pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
-        self.globals.insert(key, value);
-        self.bump_globals_version();
-    }
-
-    /// Gets a global binding by interned key.
+    /// Returns the value of the global binding `key` without running JavaScript code: a
+    /// global lexical binding or a data property of the global object. Returns `None` when
+    /// no such binding exists or the lexical binding is not initialized.
     #[inline]
     pub fn get_global(&self, key: StrId) -> Option<JsValue> {
-        self.globals.get(&key).copied()
+        if let Some(binding) = self.global_lexicals.get(&key) {
+            return (binding.value != JsValue::EMPTY).then_some(binding.value);
+        }
+        let (_, attrs, value) = self.lookup_prop_in_chain(self.global_obj, PropKey::Str(key))?;
+        matches!(attrs.kind, PropKind::Data { .. }).then_some(value)
     }
 
     /// Converts a `JsValue` into a `SameValueZero` collection key for `Map`/`Set`.
@@ -4639,18 +4771,40 @@ impl Heap {
         value: JsValue,
         ic: &mut ShapeIc,
     ) {
+        self.try_set_object_prop_ic(obj_id, key, value, ic);
+    }
+
+    /// Writes an own property on `obj_id` using a monomorphic inline cache. Returns
+    /// `false` when the write fails: the property is not writable, or it is new and the
+    /// object is not extensible.
+    #[inline(always)]
+    pub fn try_set_object_prop_ic(
+        &mut self,
+        obj_id: ObjId,
+        key: StrId,
+        value: JsValue,
+        ic: &mut ShapeIc,
+    ) -> bool {
         let obj = self.get_object_mut(obj_id);
         if obj.shape_id == ic.shape_id && obj.is_fast_shape() {
             obj.set_slot(ic.slot as usize, value);
-            return;
+            return true;
         }
-        self.set_object_prop_slow(obj_id, key, value, Some(ic));
+        self.set_object_prop_slow(obj_id, key, value, Some(ic))
     }
 
     /// Writes an own property on `obj_id`, transitioning its hidden class if needed.
     #[inline]
     pub fn set_object_prop(&mut self, obj_id: ObjId, key: StrId, value: JsValue) {
         self.set_object_prop_slow(obj_id, key, value, None);
+    }
+
+    /// Writes an own property on `obj_id` like [`Self::set_object_prop`]. Returns `false`
+    /// when the write fails: the property is not writable, or it is new and the object is
+    /// not extensible.
+    #[inline]
+    pub fn try_set_object_prop(&mut self, obj_id: ObjId, key: StrId, value: JsValue) -> bool {
+        self.set_object_prop_slow(obj_id, key, value, None)
     }
 
     /// Appends a new string property to a verified fast-shape object whose `shape_id`
@@ -4695,7 +4849,7 @@ impl Heap {
         key: StrId,
         value: JsValue,
         ic: Option<&mut ShapeIc>,
-    ) {
+    ) -> bool {
         let obj = self.get_object(obj_id);
         if obj.is_fast_shape() {
             let shape_id = obj.shape_id;
@@ -4705,13 +4859,13 @@ impl Heap {
                     cache.shape_id = shape_id;
                     cache.slot = slot;
                 }
-                return;
+                return true;
             }
             self.set_fast_shape_new_prop(obj_id, shape_id, key, value, ic);
-            return;
+            return true;
         }
         if obj.is_frozen() {
-            return;
+            return false;
         }
         let shape_id = obj.shape_id;
         let is_dict = obj.has_dict();
@@ -4727,13 +4881,13 @@ impl Heap {
             existing_slot.is_some() || (obj.has_exotic() && self.has_own_object_prop(obj_id, key))
         };
         if !exists && (!obj.is_extensible() || obj.is_sealed()) {
-            return;
+            return false;
         }
         if exists
             && let Some(attrs) = obj.attrs().and_then(|a| a.get(&PropKey::Str(key)))
             && !matches!(attrs.kind, PropKind::Data { writable: true })
         {
-            return;
+            return false;
         }
 
         if is_dict {
@@ -4743,25 +4897,26 @@ impl Heap {
             if inserted && let Some(order) = &mut rare.dict_order {
                 order.push(key);
             }
-            return;
+            return true;
         }
 
         if let Some(slot) = existing_slot {
             self.get_object_mut(obj_id).set_slot(slot as usize, value);
-            return;
+            return true;
         }
 
         if let Some((new_shape, _)) = self.shapes.transition(shape_id, key) {
             self.get_object_mut(obj_id).shape_id = new_shape;
             self.push_object_slot(obj_id, value);
             self.sync_object_view(obj_id);
-            return;
+            return true;
         }
 
         self.convert_object_to_dict(obj_id);
         let rare = self.get_object_mut(obj_id).rare_mut();
         rare.dict.as_mut().unwrap().insert(key, value);
         rare.dict_order.as_mut().unwrap().push(key);
+        true
     }
 
     /// Deletes an own property on `obj_id`, converting to dictionary mode if needed.
@@ -4802,7 +4957,7 @@ impl Heap {
         true
     }
 
-    fn convert_object_to_dict(&mut self, obj_id: ObjId) {
+    pub(crate) fn convert_object_to_dict(&mut self, obj_id: ObjId) {
         let shape_id = self.get_object(obj_id).shape_id;
         let keys = self.shapes.get(shape_id).keys.clone();
         let obj = self.get_object_mut(obj_id);
@@ -5287,7 +5442,7 @@ impl Heap {
     /// Returns `true` if `val` can be invoked as a constructor (`new` / `Reflect.construct`).
     pub fn is_constructor_val(&self, val: JsValue) -> bool {
         if let Some(fid) = val.as_func_id() {
-            return !self.get_closure(fid).is_arrow;
+            return self.get_closure(fid).is_constructor;
         }
         if let Some(nid) = val.as_native_fn_id() {
             return self.native_fn(nid).is_constructor;
@@ -5385,7 +5540,12 @@ impl Heap {
         let mut marked = GcMarkSets::default();
 
         let mut worklist: Vec<JsValue> = Vec::with_capacity(
-            roots.len() + self.temp_roots.len() + root_upvalues.len() + self.globals.len() + 20,
+            roots.len()
+                + self.temp_roots.len()
+                + root_upvalues.len()
+                + self.global_lexicals.len()
+                + self.eval_bindings.len()
+                + 20,
         );
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.temp_roots);
@@ -5402,7 +5562,8 @@ impl Heap {
                 worklist.push(self.upvalues[uid.index()].value);
             }
         }
-        worklist.extend(self.globals.values().copied());
+        worklist.extend(self.global_lexicals.values().map(|binding| binding.value));
+        worklist.extend(self.eval_bindings.values().copied());
         for sym in &self.symbols {
             if let Some(desc) = sym.description
                 && self.strings[desc.index()]
@@ -5416,6 +5577,9 @@ impl Heap {
         for nf in &self.native_fns {
             if let Some(extra) = nf.extra_props {
                 worklist.push(JsValue::from_obj_id(extra));
+            }
+            if let Some(proto) = nf.proto_override {
+                worklist.push(proto);
             }
         }
         worklist.push(JsValue::from_obj_id(self.global_obj));
@@ -5442,6 +5606,7 @@ impl Heap {
         ));
         worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
         worklist.push(JsValue::from_obj_id(self.protos.regexp_proto));
+        worklist.extend(self.regexp_pristine.gc_roots());
         worklist.push(JsValue::from_obj_id(self.protos.weak_map_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));
@@ -5462,13 +5627,21 @@ impl Heap {
         for p in self.protos.native_error_protos {
             worklist.push(JsValue::from_obj_id(p));
         }
-        for oid in [self.array_buffer_ctor, self.shared_array_buffer_ctor]
-            .into_iter()
-            .flatten()
+        for oid in [
+            self.array_buffer_ctor,
+            self.shared_array_buffer_ctor,
+            self.data_view_ctor,
+        ]
+        .into_iter()
+        .chain(self.typed_array_ctors)
+        .flatten()
         {
             worklist.push(JsValue::from_obj_id(oid));
         }
-        for oid in [self.object_ctor, self.iterator_ctor].into_iter().flatten() {
+        for oid in [self.object_ctor, self.iterator_ctor, self.promise_ctor]
+            .into_iter()
+            .flatten()
+        {
             worklist.push(JsValue::from_obj_id(oid));
         }
         if let Some(oid) = self.array_ctor {
@@ -5498,49 +5671,7 @@ impl Heap {
         }
 
         for mt in &self.microtasks {
-            match mt {
-                Microtask::PromiseReaction {
-                    promise_id,
-                    reaction,
-                } => {
-                    worklist.push(JsValue::from_obj_id(*promise_id));
-                    match reaction {
-                        PromiseReaction::Then {
-                            on_fulfilled,
-                            on_rejected,
-                            target_promise,
-                        } => {
-                            if let Some(f) = on_fulfilled {
-                                worklist.push(*f);
-                            }
-                            if let Some(f) = on_rejected {
-                                worklist.push(*f);
-                            }
-                            worklist.push(JsValue::from_obj_id(*target_promise));
-                        }
-                        PromiseReaction::ResumeAsync {
-                            gen_obj,
-                            promise_id: p,
-                        }
-                        | PromiseReaction::AsyncGenReturn {
-                            gen_obj,
-                            promise_id: p,
-                        } => {
-                            worklist.push(JsValue::from_obj_id(*gen_obj));
-                            worklist.push(JsValue::from_obj_id(*p));
-                        }
-                    }
-                }
-                Microtask::Invoke {
-                    callee,
-                    this_val,
-                    args,
-                } => {
-                    worklist.push(*callee);
-                    worklist.push(*this_val);
-                    worklist.extend(args.iter().copied());
-                }
-            }
+            mt.for_each_value(|v| worklist.push(v));
         }
 
         loop {
@@ -5630,35 +5761,7 @@ impl Heap {
                                             PromiseStatus::Pending => {}
                                         }
                                         for r in &p.reactions {
-                                            match r {
-                                                PromiseReaction::Then {
-                                                    on_fulfilled,
-                                                    on_rejected,
-                                                    target_promise,
-                                                } => {
-                                                    if let Some(f) = on_fulfilled {
-                                                        worklist.push(*f);
-                                                    }
-                                                    if let Some(f) = on_rejected {
-                                                        worklist.push(*f);
-                                                    }
-                                                    worklist.push(JsValue::from_obj_id(
-                                                        *target_promise,
-                                                    ));
-                                                }
-                                                PromiseReaction::ResumeAsync {
-                                                    gen_obj,
-                                                    promise_id,
-                                                }
-                                                | PromiseReaction::AsyncGenReturn {
-                                                    gen_obj,
-                                                    promise_id,
-                                                } => {
-                                                    worklist.push(JsValue::from_obj_id(*gen_obj));
-                                                    worklist
-                                                        .push(JsValue::from_obj_id(*promise_id));
-                                                }
-                                            }
+                                            r.for_each_value(|v| worklist.push(v));
                                         }
                                     }
                                     ExoticObject::ArrayIterator { target, .. } => {
@@ -5666,6 +5769,10 @@ impl Heap {
                                     }
                                     ExoticObject::StringIterator { target, .. } => {
                                         marked.strs.insert(target.0);
+                                    }
+                                    ExoticObject::RegExpStringIterator(state) => {
+                                        worklist.push(state.matcher);
+                                        marked.strs.insert(state.string.0);
                                     }
                                     ExoticObject::MapIterator { target, .. } => {
                                         worklist.push(JsValue::from_map_id(*target));
@@ -5773,8 +5880,8 @@ impl Heap {
                         if let Some(home) = cl.home_object {
                             worklist.push(home);
                         }
-                        if let Some(sc) = cl.super_ctor {
-                            worklist.push(sc);
+                        if let Some(proto) = cl.proto_override {
+                            worklist.push(proto);
                         }
                         if let Some(fi) = cl.field_init {
                             worklist.push(fi);

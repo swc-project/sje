@@ -299,6 +299,11 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             slice_insert(uses, val);
             InstrDef::None
         }
+        Instr::ToElemKey { obj, key } => {
+            slice_insert(uses, obj);
+            slice_insert(uses, key);
+            InstrDef::Reg(key)
+        }
         Instr::DefineAccessor { obj, key, func, .. }
         | Instr::DefineMethod { obj, key, func, .. } => {
             slice_insert(uses, obj);
@@ -892,6 +897,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             uses_arguments: false,
+            strict: false,
             num_regs: 2,
             num_local_cells: 0,
             captured_params: Vec::new(),

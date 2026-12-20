@@ -76,11 +76,58 @@ pub enum PromiseReaction {
         on_rejected: Option<JsValue>,
         target_promise: ObjId,
     },
+    /// `.then(onFulfilled, onRejected)` whose derived promise comes from a
+    /// `PromiseCapability` of a constructor other than the intrinsic `%Promise%`.
+    ThenCapability {
+        on_fulfilled: Option<JsValue>,
+        on_rejected: Option<JsValue>,
+        resolve: JsValue,
+        reject: JsValue,
+    },
     /// Internal `await` continuation resuming an `async` function or `async function*`.
     ResumeAsync { gen_obj: ObjId, promise_id: ObjId },
     /// Awaits the argument of an external `asyncGen.return(val)` call before
     /// settling the queued request and draining subsequent requests.
     AsyncGenReturn { gen_obj: ObjId, promise_id: ObjId },
+}
+
+impl PromiseReaction {
+    /// Calls `f` with every heap value that the reaction keeps alive.
+    pub fn for_each_value(&self, mut f: impl FnMut(JsValue)) {
+        match *self {
+            Self::Then {
+                on_fulfilled,
+                on_rejected,
+                target_promise,
+            } => {
+                on_fulfilled.into_iter().for_each(&mut f);
+                on_rejected.into_iter().for_each(&mut f);
+                f(JsValue::from_obj_id(target_promise));
+            }
+            Self::ThenCapability {
+                on_fulfilled,
+                on_rejected,
+                resolve,
+                reject,
+            } => {
+                on_fulfilled.into_iter().for_each(&mut f);
+                on_rejected.into_iter().for_each(&mut f);
+                f(resolve);
+                f(reject);
+            }
+            Self::ResumeAsync {
+                gen_obj,
+                promise_id,
+            }
+            | Self::AsyncGenReturn {
+                gen_obj,
+                promise_id,
+            } => {
+                f(JsValue::from_obj_id(gen_obj));
+                f(JsValue::from_obj_id(promise_id));
+            }
+        }
+    }
 }
 
 /// Internal slots of an ECMAScript `Promise` object.
@@ -285,6 +332,19 @@ pub struct BoundFunctionState {
     pub bound_args: Vec<JsValue>,
 }
 
+/// State of a RegExp String Iterator created by the generic
+/// `RegExp.prototype[Symbol.matchAll]`.
+#[derive(Clone, Debug)]
+pub struct RegExpStringIteratorState {
+    /// The RegExp object that `CreateRegExpStringIterator` received as `R`.
+    pub matcher: JsValue,
+    /// The string to match.
+    pub string: StrId,
+    pub global: bool,
+    pub full_unicode: bool,
+    pub done: bool,
+}
+
 /// Exotic internal slots attached to specialized ECMAScript objects.
 ///
 /// Any object carrying `ExoticObject` sets `FastObjectView.flags = 1`, keeping
@@ -302,6 +362,9 @@ pub enum ExoticObject {
         target: StrId,
         byte_offset: usize,
     },
+    /// A RegExp String Iterator that calls the `exec` method of `matcher` on
+    /// each step, for a matcher whose `exec` may be user code.
+    RegExpStringIterator(Box<RegExpStringIteratorState>),
     MapIterator {
         target: MapId,
         index: usize,
@@ -386,4 +449,39 @@ pub enum Microtask {
         this_val: JsValue,
         args: Vec<JsValue>,
     },
+    /// `NewPromiseResolveThenableJob` for a native `thenable` promise whose `then` is the
+    /// intrinsic `%Promise.prototype.then%`. It resolves `promise_id` without allocating
+    /// resolving functions when `thenable` uses the intrinsic `%Promise%` species.
+    ResolveThenable { promise_id: ObjId, thenable: ObjId },
+}
+
+impl Microtask {
+    /// Calls `f` with every heap value that the job keeps alive.
+    pub fn for_each_value(&self, mut f: impl FnMut(JsValue)) {
+        match self {
+            Self::PromiseReaction {
+                promise_id,
+                reaction,
+            } => {
+                f(JsValue::from_obj_id(*promise_id));
+                reaction.for_each_value(f);
+            }
+            Self::Invoke {
+                callee,
+                this_val,
+                args,
+            } => {
+                f(*callee);
+                f(*this_val);
+                args.iter().copied().for_each(f);
+            }
+            Self::ResolveThenable {
+                promise_id,
+                thenable,
+            } => {
+                f(JsValue::from_obj_id(*promise_id));
+                f(JsValue::from_obj_id(*thenable));
+            }
+        }
+    }
 }

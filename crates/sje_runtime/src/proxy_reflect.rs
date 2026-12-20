@@ -1,6 +1,7 @@
 //! ECMAScript `Proxy` (all 13 essential traps + `Proxy.revocable`) and `Reflect`
 //! (all 13 static reflection methods).
 
+use rustc_hash::FxHashSet;
 use sje_value::{ArrId, FuncId, JsValue, ObjId, StrId, format_js_number};
 
 use crate::{
@@ -40,20 +41,6 @@ pub struct PropertyDescriptor {
     pub set: Option<JsValue>,
     pub enumerable: Option<bool>,
     pub configurable: Option<bool>,
-}
-
-/// Fills the missing fields of `desc` with their defaults per ECMA-262
-/// `CompletePropertyDescriptor`.
-fn complete_property_descriptor(desc: &mut PropertyDescriptor) {
-    if desc.get.is_some() || desc.set.is_some() {
-        desc.get.get_or_insert(JsValue::UNDEFINED);
-        desc.set.get_or_insert(JsValue::UNDEFINED);
-    } else {
-        desc.value.get_or_insert(JsValue::UNDEFINED);
-        desc.writable.get_or_insert(false);
-    }
-    desc.enumerable.get_or_insert(false);
-    desc.configurable.get_or_insert(false);
 }
 
 pub(crate) fn parse_canonical_array_index(s: &str) -> Option<usize> {
@@ -351,7 +338,19 @@ impl Heap {
         let res = (|| -> JsResult<bool> {
             if let Some(trap) = self.get_proxy_trap(invoker, handler, "set")? {
                 let res = invoker.invoke(self, trap, handler, &[target, k, val, receiver])?;
-                return Ok(self.to_boolean(res));
+                let success = self.to_boolean(res);
+                if success
+                    && let Some(desc) = self.get_own_property_val(invoker, target, key)?
+                    && desc.configurable == Some(false)
+                    && (desc.set.is_some_and(|s| s.is_undefined())
+                        || (desc.writable == Some(false)
+                            && desc.value.is_some_and(|v| !self.same_value(v, val))))
+                {
+                    return Err(JsError::type_error(
+                        "Proxy set trap contradicts a non-configurable property",
+                    ));
+                }
+                return Ok(success);
             }
             self.ordinary_set(invoker, target, key, val, receiver)
         })();
@@ -914,7 +913,7 @@ impl Heap {
         }
     }
 
-    fn ordinary_set_on_receiver(
+    pub(crate) fn ordinary_set_on_receiver(
         &mut self,
         invoker: &mut dyn JsInvoker,
         receiver: JsValue,
@@ -1120,7 +1119,12 @@ impl Heap {
         let res = (|| -> JsResult<bool> {
             if let Some(trap) = self.get_proxy_trap(invoker, handler, "has")? {
                 let res = invoker.invoke(self, trap, handler, &[target, k])?;
-                return Ok(self.to_boolean(res));
+                let success = self.to_boolean(res);
+                if !success {
+                    let current = self.get_own_property_val(invoker, target, key)?;
+                    self.check_proxy_absence(invoker, target, current)?;
+                }
+                return Ok(success);
             }
             self.has_property_invoker(invoker, target, k)
         })();
@@ -1146,7 +1150,12 @@ impl Heap {
         let res = (|| -> JsResult<bool> {
             if let Some(trap) = self.get_proxy_trap(invoker, handler, "deleteProperty")? {
                 let res = invoker.invoke(self, trap, handler, &[target, k])?;
-                return Ok(self.to_boolean(res));
+                let success = self.to_boolean(res);
+                if success {
+                    let current = self.get_own_property_val(invoker, target, key)?;
+                    self.check_proxy_absence(invoker, target, current)?;
+                }
+                return Ok(success);
             }
             self.delete_element_invoker(invoker, target, k)
         })();
@@ -1238,18 +1247,54 @@ impl Heap {
             if let Some(trap) = self.get_proxy_trap(invoker, handler, "ownKeys")? {
                 let arr_val = invoker.invoke(self, trap, handler, &[target])?;
                 self.push_temp_root(arr_val);
-                let items = self.collect_iterable(invoker, arr_val)?;
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    if let Some(sym) = item.as_sym_id() {
-                        out.push(PropKey::Sym(sym));
+                if !arr_val.is_object_like() {
+                    return Err(JsError::type_error(
+                        "Proxy ownKeys trap must return an object",
+                    ));
+                }
+                let len = crate::array_proto::length_of_array_like(self, invoker, arr_val)?;
+                // CreateListFromArrayLike validates each key before reading the
+                // next. The reported length can be up to 2^53 - 1.
+                let mut out = Vec::new();
+                for i in 0..len {
+                    let item =
+                        self.get_element_invoker(invoker, arr_val, JsValue::from_number(i as f64))?;
+                    let key = if let Some(sym) = item.as_sym_id() {
+                        PropKey::Sym(sym)
                     } else if let Some(s) = item.as_str_id() {
-                        out.push(PropKey::Str(self.intern_str_id(s)));
+                        PropKey::Str(self.intern_str_id(s))
                     } else {
                         return Err(JsError::type_error(
                             "Proxy ownKeys trap must return strings or symbols",
                         ));
+                    };
+                    self.push_temp_root(self.prop_key_to_js(key));
+                    out.push(key);
+                }
+                let mut remaining: FxHashSet<_> = out.iter().copied().collect();
+                if remaining.len() != out.len() {
+                    return Err(JsError::type_error(
+                        "Proxy ownKeys trap returned a duplicate key",
+                    ));
+                }
+                let extensible = self.is_extensible_val(invoker, target)?;
+                let keys = self.own_property_keys_val(invoker, target)?;
+                for &key in &keys {
+                    self.push_temp_root(self.prop_key_to_js(key));
+                }
+                let mut missing = false;
+                for key in keys {
+                    let desc = self.get_own_property_val(invoker, target, key)?;
+                    if !remaining.remove(&key)
+                        && (!extensible || desc.is_some_and(|d| d.configurable == Some(false)))
+                    {
+                        missing = true;
                     }
+                }
+                if missing || (!extensible && !remaining.is_empty()) {
+                    return Err(JsError::type_error(
+                        "Proxy ownKeys trap returned inconsistent keys",
+                    ));
                 }
                 return Ok(out);
             }
@@ -1362,6 +1407,45 @@ impl Heap {
         Ok(keys)
     }
 
+    /// Returns the own string keys of a function or of another value whose own properties
+    /// live in an `extra_props` object (`Map`, `Set`, error), in `[[OwnPropertyKeys]]`
+    /// order: array indices in ascending order, then the other keys in creation order.
+    ///
+    /// Returns no keys when the value has no `extra_props` object, because the built-in
+    /// `length`, `name`, and `prototype` properties are not enumerable.
+    pub fn extra_props_own_str_keys(&mut self, target: JsValue) -> JsResult<Vec<StrId>> {
+        if self.extra_props_of(target).is_none() {
+            return Ok(Vec::new());
+        }
+        let mut keys: Vec<StrId> = self
+            .ordinary_own_keys(target)?
+            .into_iter()
+            .filter_map(|k| match k {
+                PropKey::Str(s) => Some(s),
+                PropKey::Sym(_) => None,
+            })
+            .collect();
+        keys.sort_by_key(|&s| parse_canonical_array_index(self.get_str(s)).unwrap_or(usize::MAX));
+        Ok(keys)
+    }
+
+    /// Returns `true` if `key` is an enumerable own property in the `extra_props` object of
+    /// `target`. Only keys of that object can be enumerable.
+    pub fn extra_prop_is_enumerable(&self, target: JsValue, key: StrId) -> bool {
+        self.extra_props_of(target).is_some_and(|extra| {
+            self.get_own_prop_attrs(extra, PropKey::Str(key))
+                .is_some_and(|attrs| attrs.enumerable)
+        })
+    }
+
+    /// Returns the enumerable own string keys of a value that
+    /// [`Heap::extra_props_own_str_keys`] accepts, in `[[OwnPropertyKeys]]` order.
+    pub fn extra_props_enumerable_keys(&mut self, target: JsValue) -> JsResult<Vec<StrId>> {
+        let mut keys = self.extra_props_own_str_keys(target)?;
+        keys.retain(|&k| self.extra_prop_is_enumerable(target, k));
+        Ok(keys)
+    }
+
     /// Dispatches `[[GetPrototypeOf]]` through a `Proxy` trap.
     pub fn proxy_get_prototype_of(
         &mut self,
@@ -1381,6 +1465,15 @@ impl Heap {
                     return Err(JsError::type_error(
                         "'getPrototypeOf' on proxy: trap returned neither object nor null",
                     ));
+                }
+                self.push_temp_root(res);
+                if !self.is_extensible_val(invoker, target)? {
+                    let actual = self.get_prototype_of_val(invoker, target)?;
+                    if !self.same_value(actual, res) {
+                        return Err(JsError::type_error(
+                            "Proxy getPrototypeOf trap returned a different prototype for a non-extensible target",
+                        ));
+                    }
                 }
                 return Ok(res);
             }
@@ -1407,7 +1500,16 @@ impl Heap {
         let res = (|| -> JsResult<bool> {
             if let Some(trap) = self.get_proxy_trap(invoker, handler, "setPrototypeOf")? {
                 let res = invoker.invoke(self, trap, handler, &[target, proto])?;
-                return Ok(self.to_boolean(res));
+                let success = self.to_boolean(res);
+                if success && !self.is_extensible_val(invoker, target)? {
+                    let actual = self.get_prototype_of_val(invoker, target)?;
+                    if !self.same_value(actual, proto) {
+                        return Err(JsError::type_error(
+                            "Proxy setPrototypeOf trap cannot change the prototype of a non-extensible target",
+                        ));
+                    }
+                }
+                return Ok(success);
             }
             self.set_prototype_of_val(invoker, target, proto)
         })();
@@ -1792,6 +1894,83 @@ impl Heap {
         self.to_property_descriptor(invoker, desc).map(Some)
     }
 
+    fn check_proxy_absence(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        current: Option<PropertyDescriptor>,
+    ) -> JsResult<()> {
+        if let Some(desc) = current
+            && (desc.configurable == Some(false) || !self.is_extensible_val(invoker, target)?)
+        {
+            return Err(JsError::type_error(
+                "Proxy trap cannot hide this own property",
+            ));
+        }
+        Ok(())
+    }
+
+    fn root_descriptor(&mut self, desc: PropertyDescriptor) {
+        for v in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            self.push_temp_root(v);
+        }
+    }
+
+    // Both descriptor traps must report a compatible descriptor. They also
+    // cannot claim that the target has made a property non-configurable or
+    // non-writable unless the target has already done so.
+    fn check_proxy_descriptor(
+        &self,
+        current: Option<PropertyDescriptor>,
+        desc: PropertyDescriptor,
+        extensible: bool,
+    ) -> JsResult<()> {
+        let invalid =
+            || JsError::type_error("Proxy trap returned an incompatible property descriptor");
+        let Some(old) = current else {
+            return if !extensible || desc.configurable == Some(false) {
+                Err(invalid())
+            } else {
+                Ok(())
+            };
+        };
+        if old.configurable == Some(true) {
+            return if desc.configurable == Some(false) {
+                Err(invalid())
+            } else {
+                Ok(())
+            };
+        }
+        if desc.configurable == Some(true)
+            || (desc.enumerable.is_some() && desc.enumerable != old.enumerable)
+        {
+            return Err(invalid());
+        }
+        if let Some(writable) = old.writable {
+            if desc.get.is_some()
+                || desc.set.is_some()
+                || desc.writable.is_some_and(|w| w != writable)
+                || (!writable
+                    && desc
+                        .value
+                        .is_some_and(|v| !self.same_value(v, old.value.unwrap())))
+            {
+                return Err(invalid());
+            }
+        } else if desc.value.is_some()
+            || desc.writable.is_some()
+            || desc
+                .get
+                .is_some_and(|v| !self.same_value(v, old.get.unwrap()))
+            || desc
+                .set
+                .is_some_and(|v| !self.same_value(v, old.set.unwrap()))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Dispatches `[[GetOwnProperty]]` through a `Proxy` trap.
     pub fn proxy_get_own_property_descriptor(
         &mut self,
@@ -1808,110 +1987,41 @@ impl Heap {
         self.push_temp_root(handler);
         self.push_temp_root(k);
         let res = (|| -> JsResult<JsValue> {
-            let Some(trap) = self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")?
-            else {
-                return self.get_own_property_descriptor_val(invoker, target, key);
-            };
-            let trap_result = invoker.invoke(self, trap, handler, &[target, k])?;
-            if !trap_result.is_undefined() && !trap_result.is_object_like() {
-                return Err(JsError::type_error(
-                    "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
-                ));
-            }
-            self.push_temp_root(trap_result);
-            let target_desc = self.get_own_property_descriptor_val(invoker, target, key)?;
-            self.push_temp_root(target_desc);
-            let target_desc = if target_desc.is_undefined() {
-                None
-            } else {
-                let desc = self.to_property_descriptor(invoker, target_desc)?;
-                self.push_descriptor_roots(desc);
-                Some(desc)
-            };
-            if trap_result.is_undefined() {
-                let Some(target_desc) = target_desc else {
-                    return Ok(JsValue::UNDEFINED);
-                };
-                if target_desc.configurable == Some(false) {
+            if let Some(trap) = self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")? {
+                let res = invoker.invoke(self, trap, handler, &[target, k])?;
+                if !res.is_undefined() && !res.is_object_like() {
                     return Err(JsError::type_error(
-                        "'getOwnPropertyDescriptor' on proxy: trap returned undefined for a non-configurable property",
+                        "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
                     ));
                 }
-                if !self.is_extensible_val(invoker, target)? {
-                    return Err(JsError::type_error(
-                        "'getOwnPropertyDescriptor' on proxy: trap returned undefined for an existing property of a non-extensible target",
-                    ));
+                self.push_temp_root(res);
+                let current = self.get_own_property_val(invoker, target, key)?;
+                if res.is_undefined() {
+                    self.check_proxy_absence(invoker, target, current)?;
+                    return Ok(res);
                 }
-                return Ok(JsValue::UNDEFINED);
-            }
-            let extensible = self.is_extensible_val(invoker, target)?;
-            let mut desc = self.to_property_descriptor(invoker, trap_result)?;
-            self.push_descriptor_roots(desc);
-            complete_property_descriptor(&mut desc);
-            if !self.is_compatible_property_descriptor(extensible, desc, target_desc) {
-                return Err(JsError::type_error(
-                    "'getOwnPropertyDescriptor' on proxy: trap returned a descriptor that is incompatible with the target property",
-                ));
-            }
-            if desc.configurable == Some(false) {
-                let Some(target_desc) = target_desc.filter(|d| d.configurable == Some(false))
-                else {
-                    return Err(JsError::type_error(
-                        "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for a configurable or missing property",
-                    ));
-                };
-                if desc.writable == Some(false) && target_desc.writable == Some(true) {
-                    return Err(JsError::type_error(
-                        "'getOwnPropertyDescriptor' on proxy: trap reported a non-writable property for a writable target property",
-                    ));
+                if let Some(old) = current {
+                    self.root_descriptor(old);
                 }
+                let extensible = self.is_extensible_val(invoker, target)?;
+                let mut desc = self.to_property_descriptor(invoker, res)?;
+                self.root_descriptor(desc);
+                if desc.get.is_some() || desc.set.is_some() {
+                    desc.get.get_or_insert(JsValue::UNDEFINED);
+                    desc.set.get_or_insert(JsValue::UNDEFINED);
+                } else {
+                    desc.value.get_or_insert(JsValue::UNDEFINED);
+                    desc.writable.get_or_insert(false);
+                }
+                desc.enumerable.get_or_insert(false);
+                desc.configurable.get_or_insert(false);
+                self.check_proxy_descriptor(current, desc, extensible)?;
+                return Ok(JsValue::from_obj_id(self.alloc_descriptor_obj(desc)));
             }
-            Ok(JsValue::from_obj_id(self.alloc_descriptor_obj(desc)))
+            self.get_own_property_descriptor_val(invoker, target, key)
         })();
         self.truncate_temp_roots(root_mark);
         res
-    }
-
-    /// Pushes the values of `desc` as temporary GC roots.
-    fn push_descriptor_roots(&mut self, desc: PropertyDescriptor) {
-        for v in [desc.value, desc.get, desc.set].into_iter().flatten() {
-            self.push_temp_root(v);
-        }
-    }
-
-    /// Evaluates ECMA-262 `IsCompatiblePropertyDescriptor(extensible, desc,
-    /// current)` for a complete `desc`.
-    fn is_compatible_property_descriptor(
-        &self,
-        extensible: bool,
-        desc: PropertyDescriptor,
-        current: Option<PropertyDescriptor>,
-    ) -> bool {
-        let Some(current) = current else {
-            return extensible;
-        };
-        if current.configurable != Some(false) {
-            return true;
-        }
-        if desc.configurable == Some(true) || desc.enumerable != current.enumerable {
-            return false;
-        }
-        let desc_is_accessor = desc.get.is_some() || desc.set.is_some();
-        let current_is_accessor = current.get.is_some() || current.set.is_some();
-        if desc_is_accessor != current_is_accessor {
-            return false;
-        }
-        let same = |a: Option<JsValue>, b: Option<JsValue>| {
-            self.same_value(
-                a.unwrap_or(JsValue::UNDEFINED),
-                b.unwrap_or(JsValue::UNDEFINED),
-            )
-        };
-        if current_is_accessor {
-            return same(desc.get, current.get) && same(desc.set, current.set);
-        }
-        current.writable != Some(false)
-            || (desc.writable != Some(true) && same(desc.value, current.value))
     }
 
     /// Dispatches `[[DefineOwnProperty]]` through a `Proxy` trap.
@@ -1932,11 +2042,24 @@ impl Heap {
         self.push_temp_root(k);
         self.push_temp_root(desc_obj);
         let res = (|| -> JsResult<bool> {
+            let desc = self.to_property_descriptor(invoker, desc_obj)?;
+            self.root_descriptor(desc);
             if let Some(trap) = self.get_proxy_trap(invoker, handler, "defineProperty")? {
-                let res = invoker.invoke(self, trap, handler, &[target, k, desc_obj])?;
-                return Ok(self.to_boolean(res));
+                let copy = JsValue::from_obj_id(self.alloc_descriptor_obj(desc));
+                self.push_temp_root(copy);
+                let res = invoker.invoke(self, trap, handler, &[target, k, copy])?;
+                if !self.to_boolean(res) {
+                    return Ok(false);
+                }
+                let current = self.get_own_property_val(invoker, target, key)?;
+                if let Some(old) = current {
+                    self.root_descriptor(old);
+                }
+                let extensible = self.is_extensible_val(invoker, target)?;
+                self.check_proxy_descriptor(current, desc, extensible)?;
+                return Ok(true);
             }
-            self.define_property_from_desc(invoker, target, key, desc_obj)
+            self.define_own_property_with_descriptor(invoker, target, key, desc)
         })();
         self.truncate_temp_roots(root_mark);
         res
@@ -1948,32 +2071,12 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         target: JsValue,
     ) -> JsResult<JsValue> {
-        if let Some(oid) = target.as_obj_id() {
-            if self.is_proxy_obj(oid) {
-                return self.proxy_get_prototype_of(invoker, oid);
-            }
-            return Ok(self
-                .get_object(oid)
-                .prototype
-                .map(JsValue::from_obj_id)
-                .unwrap_or(JsValue::NULL));
+        if let Some(oid) = target.as_obj_id()
+            && self.is_proxy_obj(oid)
+        {
+            return self.proxy_get_prototype_of(invoker, oid);
         }
-        if target.is_array() {
-            return Ok(JsValue::from_obj_id(self.protos.array_proto));
-        }
-        if target.is_callable() {
-            return Ok(JsValue::from_obj_id(self.protos.function_proto));
-        }
-        if target.is_map() {
-            return Ok(JsValue::from_obj_id(self.protos.map_proto));
-        }
-        if target.is_set() {
-            return Ok(JsValue::from_obj_id(self.protos.set_proto));
-        }
-        if target.is_error() {
-            return Ok(JsValue::from_obj_id(self.protos.error_proto));
-        }
-        Ok(JsValue::NULL)
+        Ok(self.ordinary_prototype_of(target))
     }
 
     /// Helper: sets prototype of an object (handling Proxy transparently).
@@ -1987,6 +2090,9 @@ impl Heap {
             return Err(JsError::type_error(
                 "Object prototype may only be an Object or null",
             ));
+        }
+        if target.is_callable() {
+            return self.function_set_prototype_of(invoker, target, proto);
         }
         let Some(oid) = target.as_obj_id() else {
             return Ok(false);
@@ -2015,6 +2121,35 @@ impl Heap {
             cur = self.get_object(p).prototype;
         }
         self.set_object_prototype(oid, new_proto);
+        Ok(true)
+    }
+
+    /// Runs `OrdinarySetPrototypeOf` on the closure or native function `target`.
+    fn function_set_prototype_of(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+        proto: JsValue,
+    ) -> JsResult<bool> {
+        if self.ordinary_prototype_of(target) == proto {
+            return Ok(true);
+        }
+        if !self.is_extensible_val(invoker, target)? {
+            return Ok(false);
+        }
+        // Reject a cycle. The walk stops at a Proxy, whose prototype is not known
+        // without running its trap.
+        let mut cur = proto;
+        while !cur.is_null() {
+            if cur == target {
+                return Ok(false);
+            }
+            if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {
+                break;
+            }
+            cur = self.ordinary_prototype_of(cur);
+        }
+        self.set_function_proto(target, proto);
         Ok(true)
     }
 
@@ -2049,7 +2184,7 @@ impl Heap {
                 }
                 if let Some(idx) = parse_canonical_array_index(self.get_str(s)) {
                     let arr = self.get_array(aid);
-                    let elem = arr.elements.get(idx).copied();
+                    let elem = arr.elements.get(idx).copied().filter(|v| !v.is_empty());
                     let mutable = !arr.frozen;
                     return Ok(match elem.filter(|v| !v.is_empty()) {
                         Some(val) => JsValue::from_obj_id(
@@ -2260,33 +2395,9 @@ impl Heap {
     ) -> JsResult<bool> {
         if let Some(oid) = target.as_obj_id() {
             if self.is_proxy_obj(oid) {
-                let Some((proxy_target, handler)) = self.proxy_parts(oid)? else {
-                    return Ok(false);
-                };
-                let key_val = JsValue::from_str_id(key);
-                let root_mark = self.temp_roots_mark();
-                self.push_temp_root(proxy_target);
-                self.push_temp_root(handler);
-                self.push_temp_root(key_val);
-                let res = (|| -> JsResult<bool> {
-                    if let Some(trap) =
-                        self.get_proxy_trap(invoker, handler, "getOwnPropertyDescriptor")?
-                    {
-                        let res = invoker.invoke(self, trap, handler, &[proxy_target, key_val])?;
-                        if res.is_undefined() {
-                            return Ok(false);
-                        }
-                        if !res.is_object_like() {
-                            return Err(JsError::type_error(
-                                "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined",
-                            ));
-                        }
-                        return Ok(true);
-                    }
-                    self.has_own_property_invoker(invoker, proxy_target, key)
-                })();
-                self.truncate_temp_roots(root_mark);
-                return res;
+                return Ok(!self
+                    .proxy_get_own_property_descriptor(invoker, oid, PropKey::Str(key))?
+                    .is_undefined());
             }
             return Ok(self.has_own_object_prop(oid, key));
         }
@@ -2322,7 +2433,7 @@ impl Heap {
 
     /// Defines an own property from a JS descriptor object (returning bool success).
     ///
-    /// A `Proxy` target receives `desc_val` as is. Any other target reads it with
+    /// A proxy receives a copy of the converted descriptor. Other targets read it with
     /// [`Self::to_property_descriptor`] and defines it with
     /// [`Self::define_own_property_with_descriptor`].
     pub fn define_property_from_desc(

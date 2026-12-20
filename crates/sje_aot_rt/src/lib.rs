@@ -349,6 +349,8 @@ define_runtime_symbols!(
     sje_rt_eq,
     sje_rt_lt,
     sje_rt_le,
+    sje_rt_gt,
+    sje_rt_ge,
     sje_rt_in,
     sje_rt_instanceof,
     sje_rt_get_global,
@@ -376,6 +378,7 @@ define_runtime_symbols!(
     sje_rt_set_proto,
     sje_rt_define_accessor,
     sje_rt_to_prop_key,
+    sje_rt_to_elem_key,
     sje_rt_set_function_name,
     sje_rt_make_closure,
     sje_rt_call,
@@ -391,6 +394,7 @@ define_runtime_symbols!(
     sje_rt_gc_safepoint,
     sje_rt_direct_eval,
     sje_rt_coerce_this,
+    sje_rt_declare_globals,
 );
 
 #[inline(always)]
@@ -780,20 +784,68 @@ unsafe extern "C" fn sje_rt_strict_eq(ctx: *mut AotContext, a: u64, b: u64) -> u
     unsafe { (*ctx).heap().strict_eq(v(a), v(b)) as u64 }
 }
 
+/// Evaluates `==` when exactly one operand is an object, which calls
+/// `ToPrimitive`, with both operands rooted. Returns `0` or `1`, or
+/// [`EXCEPTION_SENTINEL`] when the conversion throws.
+#[cold]
+#[inline(never)]
+unsafe fn sje_rt_loose_eq_slow(ctx: *mut AotContext, va: JsValue, vb: JsValue) -> u64 {
+    unsafe {
+        let head = (*ctx).native_roots_head;
+        let prev = *head;
+        let root = PairNativeRoot {
+            header: NativeRootFrame { prev, len: 2 },
+            values: [va.raw_bits(), vb.raw_bits()],
+        };
+        *head = (&raw const root).cast::<NativeRootFrame>();
+        let _guard = NativeRootGuard { head, prev };
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.loose_eq_invoker(vm, va, vb);
+        (*ctx).refresh_views();
+        match res {
+            Ok(b) => b as u64,
+            Err(e) => {
+                (*ctx).last_error = Some(e);
+                EXCEPTION_SENTINEL
+            }
+        }
+    }
+}
+
+/// Evaluates `a == b`. Returns `0`, `1`, or [`EXCEPTION_SENTINEL`].
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_eq(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().abstract_eq(v(a), v(b)) as u64 }
+    let (va, vb) = (v(a), v(b));
+    if va.is_object_like() != vb.is_object_like() && !va.is_nullish() && !vb.is_nullish() {
+        return unsafe { sje_rt_loose_eq_slow(ctx, va, vb) };
+    }
+    unsafe { (*ctx).heap().abstract_eq(va, vb) as u64 }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_lt(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().less_than(v(a), v(b)) as u64 }
+macro_rules! relational_helper {
+    ($name:ident, $compare:ident) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+            unsafe {
+                let heap = (*ctx).heap();
+                let result = heap
+                    .relational_operands((*ctx).vm(), v(a), v(b))
+                    .map(|(lhs, rhs)| heap.$compare(lhs, rhs));
+                (*ctx).refresh_views();
+                match result {
+                    Ok(value) => value as u64,
+                    Err(err) => (*ctx).finish(Err(err)),
+                }
+            }
+        }
+    };
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_le(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().less_eq(v(a), v(b)) as u64 }
-}
+relational_helper!(sje_rt_lt, less_than);
+relational_helper!(sje_rt_le, less_eq);
+relational_helper!(sje_rt_gt, greater_than);
+relational_helper!(sje_rt_ge, greater_eq);
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_in(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
@@ -828,22 +880,22 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
         let key = vm.prepared().str_ids()[idx];
-        match heap.get_global(key) {
-            Some(val) => {
-                vm.global_cache_mut()[idx] = GlobalCacheEntry {
-                    version: ver,
-                    value: val,
-                };
-                val.raw_bits()
-            }
-            None => {
-                (*ctx).last_error = Some(JsError::reference_error(format!(
-                    "{} is not defined",
-                    heap.get_str(key)
-                )));
-                EXCEPTION_SENTINEL
-            }
+        if let Some(val) = heap.global_binding_cacheable(key) {
+            vm.global_cache_mut()[idx] = GlobalCacheEntry {
+                version: ver,
+                value: val,
+            };
+            return val.raw_bits();
         }
+        // Reading an accessor property of the global object can run JavaScript code.
+        let res = heap.get_global_binding(vm, key);
+        (*ctx).refresh_views();
+        let res = res.and_then(|val| {
+            val.ok_or_else(|| {
+                JsError::reference_error(format!("{} is not defined", heap.get_str(key)))
+            })
+        });
+        (*ctx).finish(res)
     }
 }
 
@@ -876,11 +928,48 @@ unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> 
     }
 }
 
+/// Runs `Instr::DeclareGlobals` for the declarations in module string `decls_idx`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val: u64) {
+unsafe extern "C" fn sje_rt_declare_globals(ctx: *mut AotContext, decls_idx: u32) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let res = (*ctx)
+            .vm()
+            .declare_globals(heap, decls_idx)
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_set_global(
+    ctx: *mut AotContext,
+    name_idx: u32,
+    val: u64,
+    strict: u32,
+) -> u64 {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(name_idx as usize));
-        (*ctx).heap().set_global_by_id(key, v(val));
+        let heap = (*ctx).heap();
+        if heap.try_set_global_binding_fast(key, v(val)) {
+            return JsValue::UNDEFINED.raw_bits();
+        }
+        set_global_slow(ctx, key, val, strict != 0)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn set_global_slow(ctx: *mut AotContext, key: StrId, val: u64, strict: bool) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        // Assigning to an accessor property of the global object can run JavaScript code.
+        let res = heap
+            .set_global_binding(vm, key, v(val), strict)
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
@@ -1168,10 +1257,10 @@ unsafe fn sje_rt_set_prop_slow(
                 obj_ref.is_fast_shape().then_some(obj_ref.shape_id)
             };
             let mut ic = ShapeIc::new();
-            let res = heap
-                .set_property_ic_invoker(vm, target, key, value, &mut ic)
-                .map(|()| JsValue::UNDEFINED);
-            if res.is_ok() {
+            let res = heap.set_property_ic_invoker(vm, target, key, value, &mut ic);
+            let succeeded = matches!(res, Ok(true));
+            let res = finish_set(heap, vm, res, proto_id, PropKey::Str(key));
+            if succeeded {
                 let (ics, vm_ics) = vm.ic_slots_mut(pid);
                 if ic.shape_id != IC_UNINITIALIZED {
                     ics[ic_i] = ic;
@@ -1183,11 +1272,29 @@ unsafe fn sje_rt_set_prop_slow(
             (*ctx).refresh_views();
             return (*ctx).finish(res);
         }
-        let res = heap
-            .set_prop_key_invoker(vm, target, PropKey::Str(key), value)
-            .map(|()| JsValue::UNDEFINED);
+        let res = heap.set_prop_key_invoker(vm, target, PropKey::Str(key), value);
+        let res = finish_set(heap, vm, res, proto_id, PropKey::Str(key));
         (*ctx).refresh_views();
         (*ctx).finish(res)
+    }
+}
+
+/// Finishes a property assignment in the function `proto_id`: a rejected `[[Set]]` throws
+/// a `TypeError` in strict mode code and is ignored otherwise (ECMA-262 PutValue).
+#[inline]
+fn finish_set(
+    heap: &Heap,
+    vm: &Vm,
+    res: JsResult<bool>,
+    proto_id: u32,
+    key: PropKey,
+) -> JsResult<JsValue> {
+    match res {
+        Ok(false) if vm.prepared().module().functions[proto_id as usize].strict => {
+            Err(heap.failed_assignment_error(key))
+        }
+        Ok(_) => Ok(JsValue::UNDEFINED),
+        Err(e) => Err(e),
     }
 }
 
@@ -1229,13 +1336,21 @@ unsafe extern "C" fn sje_rt_get_elem(ctx: *mut AotContext, obj: u64, key: u64) -
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, val: u64) -> u64 {
+unsafe extern "C" fn sje_rt_set_elem(
+    ctx: *mut AotContext,
+    obj: u64,
+    key: u64,
+    val: u64,
+    strict: u32,
+) -> u64 {
     unsafe {
         let vm = (*ctx).vm();
-        let res = (*ctx)
-            .heap()
-            .set_element_invoker(vm, v(obj), v(key), v(val))
-            .map(|()| JsValue::UNDEFINED);
+        let heap = (*ctx).heap();
+        let res = match heap.set_element_invoker(vm, v(obj), v(key), v(val)) {
+            Ok(false) if strict != 0 => Err(heap.failed_assignment_error_val(v(key))),
+            Ok(_) => Ok(JsValue::UNDEFINED),
+            Err(e) => Err(e),
+        };
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -1327,7 +1442,11 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
         } else if let Some(aid) = target.as_arr_id() {
             heap.array_enumerable_index_keys(aid)
         } else {
-            Vec::new()
+            heap.extra_props_enumerable_keys(target)
+                .unwrap_or_default()
+                .into_iter()
+                .map(JsValue::from_str_id)
+                .collect()
         };
         let id = heap.alloc_array(keys);
         (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
@@ -1382,6 +1501,20 @@ unsafe extern "C" fn sje_rt_to_prop_key(ctx: *mut AotContext, a: u64) -> u64 {
     }
 }
 
+/// Converts the object key `key` of the computed member reference `obj[key]`
+/// with `ToPrimitive`. Returns the key, or [`EXCEPTION_SENTINEL`] when the
+/// conversion throws.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_to_elem_key(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap.to_elem_key_invoker(vm, v(obj), v(key));
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_set_function_name(
     ctx: *mut AotContext,
@@ -1411,6 +1544,7 @@ unsafe extern "C" fn sje_rt_make_closure(
         let name = vm.prepared().str_ids()[child.name_str as usize];
         let arity = child.length;
         let is_arrow = child.is_arrow;
+        let is_constructor = !is_arrow && !child.is_generator && !child.is_async;
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
         let fid = (*ctx).heap().alloc_closure(JsClosure {
             proto_id,
@@ -1423,9 +1557,11 @@ unsafe extern "C" fn sje_rt_make_closure(
             prototype_writable: true,
             bound_this,
             is_arrow,
+            is_constructor,
             extra_props: None,
             home_object: None,
-            super_ctor: None,
+            proto_override: None,
+            is_derived: false,
             field_init: None,
             module_exports: None,
         });
@@ -1473,7 +1609,7 @@ unsafe fn lookup_native_construct_entry(
     callee_fid: FuncId,
 ) -> Option<(NativeFnEntry, Option<ObjId>)> {
     let cl = unsafe { (*(*ctx).heap).get_closure(callee_fid) };
-    if cl.super_ctor.is_some() || cl.field_init.is_some() {
+    if cl.is_derived || cl.field_init.is_some() {
         return None;
     }
     let entry = unsafe { lookup_native_entry_from_closure(ctx, cl) }?;
@@ -2471,7 +2607,7 @@ unsafe fn try_construct_pure_ctor_fast(
         let (ctor_idx, mut proto_opt) = {
             let cl = (&*(*ctx).heap).get_closure(fid);
             if cl.is_arrow
-                || cl.super_ctor.is_some()
+                || cl.is_derived
                 || cl.field_init.is_some()
                 || cl.bound_this.is_some()
                 || cl.module_exports.is_some()

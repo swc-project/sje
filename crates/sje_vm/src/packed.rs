@@ -118,6 +118,13 @@ pub(crate) const OP_ADD_LE_BACK: u8 = 87;
 pub(crate) const OP_ADD_UPVAL_INT_IMM: u8 = 88;
 /// `CoerceThis`: falls back to the original instruction only when `this` is not an object.
 pub(crate) const OP_COERCE_THIS: u8 = 89;
+/// `regs[a] = EMPTY` (the uninitialized sentinel of a lexical binding).
+pub(crate) const OP_LOAD_EMPTY: u8 = 190;
+/// Falls back to `Instr::CheckTdz`, which throws, when `regs[a]` is `EMPTY`.
+pub(crate) const OP_CHECK_TDZ: u8 = 191;
+/// `ToElemKey`: falls back to the original instruction only when the key is an
+/// object and the base is not `null` or `undefined`.
+pub(crate) const OP_TO_ELEM_KEY: u8 = 200;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -802,6 +809,18 @@ fn lower_single(
             None => orig(),
         },
         Instr::CoerceThis => PackedInstr::new(OP_COERCE_THIS, 0, 0, 0, 0),
+        Instr::LoadEmpty { dst } => match fit_reg(dst, num_regs) {
+            Some(a) => PackedInstr::new(OP_LOAD_EMPTY, a, 0, 0, 0),
+            None => orig(),
+        },
+        Instr::CheckTdz { src, .. } => match fit_reg(src, num_regs) {
+            Some(a) => PackedInstr::new(OP_CHECK_TDZ, a, 0, 0, 0),
+            None => orig(),
+        },
+        Instr::ToElemKey { obj, key } => match (fit_reg(obj, num_regs), fit_reg(key, num_regs)) {
+            (Some(a), Some(b)) => PackedInstr::new(OP_TO_ELEM_KEY, a, b, 0, 0),
+            _ => orig(),
+        },
         Instr::Move { dst, src } => match (fit_reg(dst, num_regs), fit_reg(src, num_regs)) {
             (Some(a), Some(b)) => PackedInstr::new(OP_MOVE, a, b, 0, 0),
             _ => orig(),
@@ -1350,9 +1369,12 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::LoadThis { .. }
         | Instr::GetGlobal { .. }
         | Instr::GetGlobalOrUndef { .. }
+        | Instr::DeleteGlobal { .. }
+        | Instr::DeclareGlobals { .. }
         | Instr::GetUpval { .. }
         | Instr::GetLocalCell { .. }
         | Instr::ReboxLocalCell { .. }
+        | Instr::LoadEmpty { .. }
         | Instr::LoadNewTarget { .. }
         | Instr::LoadArguments { .. }
         | Instr::Jump { .. }
@@ -1363,6 +1385,8 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
+        | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
         | Instr::ImportModule { .. }
@@ -1370,6 +1394,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Nop => false,
 
         Instr::Move { src, .. }
+        | Instr::CheckTdz { src, .. }
         | Instr::SetGlobal { src, .. }
         | Instr::SetUpval { src, .. }
         | Instr::SetLocalCell { src, .. }
@@ -1441,12 +1466,18 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::GetSuperRef {
+            base: lhs,
+            key: rhs,
+            ..
+        }
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
         }
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::ToElemKey { obj: lhs, key: rhs }
         | Instr::SetProto {
             obj: lhs,
             proto: rhs,
@@ -1490,6 +1521,12 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         } => reg == lhs || reg == rhs,
 
         Instr::SetElem { obj, key, val }
+        | Instr::SetSuperRef {
+            base: obj,
+            key,
+            val,
+            ..
+        }
         | Instr::DefineDataProp { obj, key, val }
         | Instr::DefineAccessor {
             obj,
@@ -1580,6 +1617,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         Instr::LoadConst { dst, .. }
         | Instr::LoadInt { dst, .. }
         | Instr::LoadUndef { dst }
+        | Instr::LoadEmpty { dst }
         | Instr::LoadNull { dst }
         | Instr::LoadTrue { dst }
         | Instr::LoadFalse { dst }
@@ -1587,6 +1625,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Move { dst, .. }
         | Instr::GetGlobal { dst, .. }
         | Instr::GetGlobalOrUndef { dst, .. }
+        | Instr::DeleteGlobal { dst, .. }
         | Instr::GetUpval { dst, .. }
         | Instr::GetLocalCell { dst, .. }
         | Instr::LoadNewTarget { dst }
@@ -1632,6 +1671,8 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
         | Instr::GetSuperProp { dst, .. }
+        | Instr::GetSuperBase { dst }
+        | Instr::GetSuperRef { dst, .. }
         | Instr::GetSuperElem { dst, .. }
         | Instr::AllocPrivateBrand { dst }
         | Instr::GetPrivate { dst, .. }
@@ -1746,7 +1787,10 @@ pub(crate) fn compute_needs_reg_init(func: &FunctionProto, is_simple: bool) -> b
         };
 
         match instr {
-            Instr::Return { .. } | Instr::Throw { .. } | Instr::ThrowTypeError { .. } => {}
+            Instr::Return { .. }
+            | Instr::Throw { .. }
+            | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. } => {}
             Instr::Jump { target } => {
                 if !push_succ(target as usize) {
                     return true;
@@ -1813,9 +1857,12 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::LoadThis { .. }
         | Instr::GetGlobal { .. }
         | Instr::GetGlobalOrUndef { .. }
+        | Instr::DeleteGlobal { .. }
+        | Instr::DeclareGlobals { .. }
         | Instr::GetUpval { .. }
         | Instr::GetLocalCell { .. }
         | Instr::ReboxLocalCell { .. }
+        | Instr::LoadEmpty { .. }
         | Instr::LoadNewTarget { .. }
         | Instr::LoadArguments { .. }
         | Instr::Jump { .. }
@@ -1826,6 +1873,8 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
+        | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
         | Instr::ImportModule { .. }
@@ -1833,6 +1882,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Nop => Some(0),
 
         Instr::Move { src, .. }
+        | Instr::CheckTdz { src, .. }
         | Instr::SetGlobal { src, .. }
         | Instr::SetUpval { src, .. }
         | Instr::SetLocalCell { src, .. }
@@ -1904,12 +1954,18 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::GetSuperRef {
+            base: lhs,
+            key: rhs,
+            ..
+        }
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
         }
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::ToElemKey { obj: lhs, key: rhs }
         | Instr::SetProto {
             obj: lhs,
             proto: rhs,
@@ -1953,6 +2009,12 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         } => Some(reg_bit(lhs, num_regs)? | reg_bit(rhs, num_regs)?),
 
         Instr::SetElem { obj, key, val }
+        | Instr::SetSuperRef {
+            base: obj,
+            key,
+            val,
+            ..
+        }
         | Instr::DefineDataProp { obj, key, val }
         | Instr::DefineAccessor {
             obj,
@@ -2060,6 +2122,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         Instr::LoadConst { dst, .. }
         | Instr::LoadInt { dst, .. }
         | Instr::LoadUndef { dst }
+        | Instr::LoadEmpty { dst }
         | Instr::LoadNull { dst }
         | Instr::LoadTrue { dst }
         | Instr::LoadFalse { dst }
@@ -2067,6 +2130,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Move { dst, .. }
         | Instr::GetGlobal { dst, .. }
         | Instr::GetGlobalOrUndef { dst, .. }
+        | Instr::DeleteGlobal { dst, .. }
         | Instr::GetUpval { dst, .. }
         | Instr::GetLocalCell { dst, .. }
         | Instr::LoadNewTarget { dst }
@@ -2112,6 +2176,8 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
         | Instr::GetSuperProp { dst, .. }
+        | Instr::GetSuperBase { dst }
+        | Instr::GetSuperRef { dst, .. }
         | Instr::GetSuperElem { dst, .. }
         | Instr::AllocPrivateBrand { dst }
         | Instr::GetPrivate { dst, .. }
@@ -2153,6 +2219,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::SetUpval { .. }
         | Instr::SetLocalCell { .. }
         | Instr::ReboxLocalCell { .. }
+        | Instr::CheckTdz { .. }
         | Instr::Jump { .. }
         | Instr::JumpIfFalse { .. }
         | Instr::JumpIfTrue { .. }
@@ -2166,6 +2233,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ObjectSpread { .. }
         | Instr::SetProp { .. }
         | Instr::SetElem { .. }
+        | Instr::ToElemKey { .. }
         | Instr::DefineOwnProp { .. }
         | Instr::DefineDataProp { .. }
         | Instr::SetProto { .. }
@@ -2182,7 +2250,10 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::Dispose { .. }
+        | Instr::DeclareGlobals { .. }
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
+        | Instr::SetSuperRef { .. }
         | Instr::Return { .. }
         | Instr::Throw { .. }
         | Instr::IterClose { .. }

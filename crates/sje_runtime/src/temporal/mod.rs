@@ -92,7 +92,6 @@ pub fn install_temporal(heap: &mut Heap) {
     zoned::install(heap, ns);
     now::install(heap, ns);
     let key = heap.intern("Temporal");
-    heap.set_global_by_id(key, JsValue::from_obj_id(ns));
     let global = heap.global_obj;
     define_hidden(heap, global, key, JsValue::from_obj_id(ns));
 }

@@ -14,9 +14,10 @@ use swc_next_ecma_semantic::{
 use crate::{
     ir::{
         CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
-        METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep, ModuleImportEntry,
-        ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
+        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
+        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep,
+        ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
+        UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -364,6 +365,7 @@ fn compile_with_source_type(
             let fast_result: Option<CompiledModule> = parsed.ast.with(|ast| {
                 let total_fn_count = fast_prefilter_script(ast)?;
                 let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
+                ctx.set_eval_context(eval_ctx);
                 ctx.compile_program(ast.root_program())
                     .ok()
                     .map(|()| ctx.finish())
@@ -398,7 +400,9 @@ fn compile_with_source_type(
             check_direct_eval_early_errors(raw_ast, semantic, eval_ctx)?;
         }
         parsed.ast.with(|ast| {
-            let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
+            let mut ctx =
+                ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
+            ctx.set_eval_context(eval_ctx);
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
@@ -969,6 +973,16 @@ enum MemberTargetKey<'a> {
     Computed(u16),
 }
 
+/// Reference of a member assignment target, evaluated before the value to store.
+#[derive(Clone, Copy, Debug)]
+enum MemberTargetRef<'a> {
+    /// `obj.key`, `obj[key]`, or `obj.#key`, with the object value in `obj`.
+    Member { obj: u16, key: MemberTargetKey<'a> },
+    /// `super.key` or `super[key]`, with the value of `GetSuperBase` in `base` and the
+    /// unconverted key in `key`.
+    Super { base: u16, key: u16 },
+}
+
 #[derive(Clone, Copy, Debug)]
 enum VarStorage {
     /// Stored directly in a flat register of the current function.
@@ -983,9 +997,19 @@ enum VarStorage {
 #[derive(Clone, Copy, Debug)]
 struct HoistedVar<'a> {
     name: &'a str,
+    /// The binding identifier node.
+    node: NodeId,
     captured: bool,
     /// Whether the name is the Annex B.3.2 var binding of a block-level function.
     annex_b: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingKind {
+    Mutable,
+    Const,
+    /// A named function expression has a non-strict immutable binding.
+    FunctionName,
 }
 
 #[derive(Clone, Debug)]
@@ -993,7 +1017,7 @@ struct LocalBinding<'a> {
     name: Cow<'a, str>,
     storage: VarStorage,
     scope_depth: u32,
-    is_const: bool,
+    kind: BindingKind,
 }
 
 #[derive(Clone, Debug)]
@@ -1202,6 +1226,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             Instr::LoadThis { .. }
                 | Instr::GetSuperProp { .. }
                 | Instr::GetSuperElem { .. }
+                | Instr::GetSuperBase { .. }
                 | Instr::DirectEval { .. }
         ) {
             self.uses_this = true;
@@ -1314,6 +1339,20 @@ impl<'a, B> FunctionBuilder<'a, B> {
         captured: bool,
         is_const: bool,
     ) -> VarStorage {
+        let kind = if is_const {
+            BindingKind::Const
+        } else {
+            BindingKind::Mutable
+        };
+        self.declare_binding(name, captured, kind)
+    }
+
+    fn declare_binding(
+        &mut self,
+        name: Cow<'a, str>,
+        captured: bool,
+        kind: BindingKind,
+    ) -> VarStorage {
         for b in self.locals.iter().rev() {
             if b.scope_depth != self.scope_depth {
                 break;
@@ -1332,7 +1371,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             name,
             storage,
             scope_depth: self.scope_depth,
-            is_const,
+            kind,
         });
         storage
     }
@@ -1368,7 +1407,11 @@ impl<'a, B> FunctionBuilder<'a, B> {
             name,
             storage,
             scope_depth: self.scope_depth,
-            is_const,
+            kind: if is_const {
+                BindingKind::Const
+            } else {
+                BindingKind::Mutable
+            },
         });
         Ok(storage)
     }
@@ -1386,10 +1429,10 @@ impl<'a, B> FunctionBuilder<'a, B> {
         None
     }
 
-    fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, bool)> {
+    fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, BindingKind)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some((b.storage, b.scope_depth, b.is_const));
+                return Some((b.storage, b.scope_depth, b.kind));
             }
         }
         None
@@ -1398,7 +1441,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some((b.storage, b.is_const));
+                return Some((b.storage, b.kind == BindingKind::Const));
             }
         }
         None
@@ -1433,7 +1476,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
         for b in self.locals.iter().rev() {
             if b.name == name {
-                return Some(b.is_const);
+                return Some(b.kind == BindingKind::Const);
             }
         }
         None
@@ -1449,6 +1492,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_generator: self.is_generator,
             is_async: self.is_async,
             uses_arguments: self.uses_arguments,
+            strict: self.strict,
             num_regs: self.max_regs,
             num_local_cells: self.num_local_cells,
             captured_params: self.captured_params,
@@ -1471,6 +1515,7 @@ fn placeholder_proto() -> FunctionProto {
         is_generator: false,
         is_async: false,
         uses_arguments: false,
+        strict: false,
         num_regs: 0,
         num_local_cells: 0,
         captured_params: Vec::new(),
@@ -1782,6 +1827,30 @@ struct ModuleCompiler<'a, 's, B> {
     /// Name nodes of function declarations already instantiated at the start of their
     /// block, which their statement only re-evaluates for Annex B.3.2.
     hoisted_block_fns: FxHashSet<NodeId>,
+    /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
+    is_eval: bool,
+    /// Whether this compilation unit is eval code that keeps its `var` and function bindings
+    /// in `Heap::eval_bindings`: eval code from a direct eval call whose variable
+    /// environment is a function's ([`DirectEvalContext::function_var_env`]), and strict eval
+    /// code that contains a direct eval call.
+    eval_in_function: bool,
+    /// Whether this compilation unit is eval code that contains a direct eval call. The
+    /// nested eval code cannot access local bindings of this code, so its lexical bindings
+    /// are in `Heap::eval_bindings`.
+    eval_has_nested_eval: bool,
+    /// Whether the top-level code of this eval code keeps its declarations in its own
+    /// environment at scope depth 1. Its `let`, `const`, and `class` declarations are always
+    /// there, and its `var` and function declarations are there when `local_var_env` is set.
+    eval_top_scope: bool,
+    /// Whether this eval code is strict mode code, which keeps its `var` and function
+    /// declarations in its own variable environment.
+    local_var_env: bool,
+    /// Identifier nodes of the references to `let`, `const`, and `class` bindings that can run
+    /// while the binding is in its temporal dead zone. Each one gets a `CheckTdz`.
+    tdz_refs: FxHashSet<NodeId>,
+    /// Binding identifier nodes of the lexical declarations whose bindings are created
+    /// uninitialized before the declaration runs (see [`Self::predeclare_tdz_binding`]).
+    tdz_bindings: FxHashSet<NodeId>,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1813,6 +1882,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            is_eval: false,
+            eval_in_function: false,
+            eval_has_nested_eval: false,
+            eval_top_scope: false,
+            local_var_env: false,
+            tdz_refs: FxHashSet::default(),
+            tdz_bindings: FxHashSet::default(),
         }
     }
 
@@ -1821,8 +1897,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         raw_ast: &'s Ast<'a>,
         semantic: &'s Semantic<'a>,
         is_module: bool,
+        is_eval: bool,
     ) -> Self {
-        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module);
+        // The top-level lexical declarations of a module or of eval code are local bindings.
+        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module || is_eval);
         let fn_scope_count = semantic
             .iter_scopes()
             .filter(|entry| entry.scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Function)
@@ -1858,6 +1936,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            is_eval: false,
+            eval_in_function: false,
+            eval_has_nested_eval: false,
+            eval_top_scope: false,
+            local_var_env: false,
+            tdz_refs: FxHashSet::default(),
+            tdz_bindings: FxHashSet::default(),
         }
     }
 
@@ -2178,21 +2263,50 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Records that the code is the eval code of a call with the static context `eval_ctx`,
+    /// or of an indirect eval call when it is the default context.
+    fn set_eval_context(&mut self, eval_ctx: Option<&DirectEvalContext>) {
+        self.is_eval = eval_ctx.is_some();
+        self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
+    }
+
     fn compile_program(&mut self, program: Program<B>) -> CompileResult {
         let main_name = self.intern_str("<main>");
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
         let strict = self.has_use_strict(program.directives(self.ast));
+        let body_stmts = program.body(self.ast);
+        if self.is_eval {
+            // Eval code has its own lexical environment (ECMA-262 PerformEval), and strict eval
+            // code also has its own variable environment.
+            if self.is_fast() {
+                if strict || self.has_top_level_lexical_decl(body_stmts) {
+                    return Err(CompileFailure::Bail);
+                }
+            } else {
+                // The code of a nested direct eval call cannot access the local bindings of this
+                // eval code. Such eval code keeps its bindings in `Heap::eval_bindings`, so the
+                // nested eval code can access them.
+                self.eval_has_nested_eval = self.references_name("eval");
+                self.eval_top_scope = !self.eval_has_nested_eval;
+                if strict {
+                    if self.eval_has_nested_eval {
+                        self.eval_in_function = true;
+                    } else {
+                        self.local_var_env = true;
+                    }
+                }
+            }
+        }
+        let eval_top_scope = self.eval_top_scope;
         let builder = self.push_builder(main_name, 0, false, false, true);
         builder.strict |= strict;
-        if is_module {
+        if is_module || eval_top_scope {
             builder.scope_depth = 1;
         }
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
-
-        let body_stmts = program.body(self.ast);
 
         // Pre-scan module exports so live updates know which local names are exported.
         if self.is_module {
@@ -2242,8 +2356,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
                     // Eligible for CallKnown if script top-level & never written to.
                     // On the fast path, speculatively register every top-level function
-                    // and bail if any global write targets a registered name.
-                    if !self.is_module && !func.generator(self.ast) && !func.r#async(self.ast) {
+                    // and bail if any global write targets a registered name. A function of
+                    // full-path eval code can capture the lexical bindings of the eval code,
+                    // which `CallKnown` does not provide.
+                    if !self.is_module
+                        && !self.eval_top_scope
+                        && !func.generator(self.ast)
+                        && !func.r#async(self.ast)
+                    {
                         match &self.semantic {
                             SemanticData::Fast(_) => {
                                 self.known_functions.insert(None, name, proto_id);
@@ -2306,28 +2426,51 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
-        // Annex B.3.2.2: create the global `var` binding of each eligible block-level function,
-        // initialized to `undefined` unless the global already exists.
-        if !self.is_module && self.has_any_var {
-            let mut hoisted_vars = Vec::new();
-            self.collect_hoisted_vars(body_stmts, &mut hoisted_vars);
-            let tmp = self.cur_mut().alloc_reg();
-            for var in hoisted_vars.into_iter().filter(|var| var.annex_b) {
-                let name_id = self.intern_str(var.name);
-                self.cur_mut().emit(Instr::GetGlobalOrUndef {
-                    dst: tmp,
-                    name: name_id,
-                });
-                self.cur_mut().emit(Instr::SetGlobal {
-                    name: name_id,
-                    src: tmp,
-                });
+        // GlobalDeclarationInstantiation (or EvalDeclarationInstantiation): check the
+        // declarations against the existing global bindings and create their bindings,
+        // including the `var` binding of each eligible block-level function (Annex B.3.2.2).
+        if !self.is_module && !self.local_var_env {
+            let fn_names: Vec<&'a str> = hoisted_fns.iter().map(|&(_, _, name, _)| name).collect();
+            let decls = self.global_declarations(body_stmts, &fn_names);
+            if !decls.is_empty() {
+                let decls = self.intern_cow(Cow::Owned(decls.encode()));
+                self.cur_mut().emit(Instr::DeclareGlobals { decls });
             }
-            self.cur_mut().next_reg = tmp;
         }
+        if self.local_var_env {
+            // EvalDeclarationInstantiation with a variable environment of the eval code.
+            self.hoist_var_declarations(body_stmts);
+            for &(_, _, name, _) in &hoisted_fns {
+                self.cur_mut().declare_local(Cow::Borrowed(name), true);
+            }
+        }
+        // Bind the lexical names of eval code before compiling the functions that can
+        // reference them, as a function body does.
+        if self.eval_top_scope {
+            self.predeclare_tdz_stmts(body_stmts, false);
+        }
+        let mut lexical_stmts = body_stmts.iter();
+        let mut bind_lexical_names_before = |this: &mut Self, func: Function<B>| {
+            if !this.eval_top_scope {
+                return;
+            }
+            for id in lexical_stmts.by_ref() {
+                let stmt = this.ast.get_node_in_sub_range(id);
+                let is_func = this.block_function_decl(stmt).is_some_and(|(_, id)| {
+                    func.id(this.ast)
+                        .is_some_and(|func_id| func_id.node_id() == id.node_id())
+                });
+                if is_func {
+                    break;
+                }
+                this.predeclare_lexical_stmt(stmt);
+            }
+        };
 
-        // Compile hoisted top-level functions and bind them to globals (script) or module locals.
+        // Compile hoisted top-level functions and bind them to globals (script), module
+        // locals, or eval code locals.
         for (func, proto_id, name, default_exp) in hoisted_fns {
+            bind_lexical_names_before(self, func);
             self.compile_function_into(func, Some(proto_id), false, None)?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
@@ -2343,6 +2486,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         val: tmp,
                     });
                 }
+            } else if self.local_var_env {
+                let storage = self
+                    .cur()
+                    .lookup_local(name)
+                    .expect("eval code function binding must be declared");
+                self.emit_store_storage(storage, tmp);
             } else {
                 let name_str = self.intern_str(name);
                 self.cur_mut().emit(Instr::SetGlobal {
@@ -2439,7 +2588,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
         }
-        if fn_idx == 0 {
+        // An ordinary function supplies its own arguments object unless a
+        // parameter or local already shadowed it. The expression name is outer.
+        if fn_idx == 0 || (name == "arguments" && !self.cur().is_arrow) {
             return None;
         }
         self.resolve_upvalue_at(fn_idx, name).map(|(s, _)| s)
@@ -2642,10 +2793,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) -> CompileResult {
         let fn_idx = self.fn_stack.len() - 1;
-        if let Some((storage, scope_depth, is_const)) =
-            self.fn_stack[fn_idx].lookup_local_full(name)
-        {
-            if is_const {
+        if let Some((storage, scope_depth, kind)) = self.fn_stack[fn_idx].lookup_local_full(name) {
+            if kind != BindingKind::Mutable {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
@@ -2660,14 +2809,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let mut outer_match = None;
         for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
-            if let Some((_, scope_depth, is_const)) = fb.lookup_local_full(name) {
-                outer_match = Some((idx, scope_depth, is_const));
+            if let Some((_, scope_depth, kind)) = fb.lookup_local_full(name) {
+                outer_match = Some((idx, scope_depth, kind));
                 break;
             }
         }
 
-        if let Some((idx, scope_depth, is_const)) = outer_match {
-            if is_const {
+        if let Some((idx, scope_depth, kind)) = outer_match {
+            if kind == BindingKind::FunctionName && !self.cur().strict && self.class_depth == 0 {
+                return Ok(());
+            }
+            if kind != BindingKind::Mutable {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
@@ -2775,6 +2927,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => None,
             };
             if let Some(decl) = decl_opt {
+                let init_end = self.ast.span(stmt.node_id()).end;
                 match self.ast.decl_data(decl) {
                     DeclData::VariableDeclaration(vd) => {
                         let is_const = matches!(
@@ -2808,6 +2961,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                     _ => {}
                 }
+                self.predeclare_tdz_decl(decl, init_end, false);
             }
         }
         if self.has_any_var {
@@ -3425,6 +3579,247 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Declares ahead of time the `let`, `const`, `using`, `await using`, and `class` bindings
+    /// of `stmts` that a reference can use before the declaration initializes them, and puts
+    /// them in their temporal dead zone. Other lexical bindings are declared when their
+    /// declaration runs. With `every_ref`, every reference can run before the initialization,
+    /// as in the case block of a `switch` statement, where a case clause can skip it.
+    fn predeclare_tdz_stmts(&mut self, stmts: SubRange<Stmt<B>>, every_ref: bool) {
+        if self.is_fast() {
+            return;
+        }
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) {
+                let init_end = self.ast.span(stmt.node_id()).end;
+                self.predeclare_tdz_decl(decl, init_end, every_ref);
+            }
+        }
+    }
+
+    /// Declares the bindings of `decl` in their temporal dead zone if a reference can use them
+    /// before they are initialized. A class declaration initializes its binding when evaluation
+    /// reaches `init_end`. See [`Self::predeclare_tdz_stmts`].
+    fn predeclare_tdz_decl(&mut self, decl: Decl<B>, init_end: u32, every_ref: bool) {
+        match self.ast.decl_data(decl) {
+            DeclData::VariableDeclaration(vd) => {
+                self.predeclare_tdz_var_decl(vd, None, every_ref);
+            }
+            DeclData::Class(cls) => self.predeclare_tdz_class(cls, false, init_end, every_ref),
+            _ => {}
+        }
+    }
+
+    fn predeclare_tdz_class(
+        &mut self,
+        cls: Class<B>,
+        is_const: bool,
+        init_end: u32,
+        every_ref: bool,
+    ) {
+        let Some(id) = cls.id(self.ast) else {
+            return;
+        };
+        // The class binding is initialized before any method, field initializer, or
+        // static block can run, so only the references in the class heritage, in the
+        // computed keys, and outside the class can use the binding before that.
+        let mut safe = Vec::new();
+        for id in cls.body(self.ast).body(self.ast).iter() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            let node = match self.ast.class_element_data(elem) {
+                ClassElementData::MethodDefinition(md) => md.value(self.ast).node_id(),
+                ClassElementData::PropertyDefinition(pd) => match pd.value(self.ast) {
+                    Some(value) => value.node_id(),
+                    None => continue,
+                },
+                ClassElementData::StaticBlock(sb) => sb.node_id(),
+                _ => continue,
+            };
+            safe.push(self.ast.span(node));
+        }
+        let var = HoistedVar {
+            name: self.ast.get_utf8(id.name(self.ast)),
+            node: id.node_id().into_raw(),
+            captured: self.is_captured(id.node_id().into_raw()),
+            annex_b: false,
+        };
+        self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
+    }
+
+    /// Declares the bindings of the lexical declaration `vd` in their temporal dead zone if a
+    /// reference can use them before they are initialized. Each binding is initialized at the
+    /// end of its declarator, or at `head_end` in the head of a `for-in` or `for-of` loop.
+    fn predeclare_tdz_var_decl(
+        &mut self,
+        vd: VariableDeclaration<B>,
+        head_end: Option<u32>,
+        every_ref: bool,
+    ) {
+        let is_const = match vd.kind(self.ast) {
+            VariableKind::Var => return,
+            VariableKind::Let => false,
+            VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing => true,
+        };
+        let mut names = Vec::new();
+        let mut safe = Vec::new();
+        for id in vd.declarators(self.ast).iter() {
+            let d = self.ast.get_node_in_sub_range(id);
+            let init_end = head_end.unwrap_or_else(|| self.ast.span(d.node_id()).end);
+            names.clear();
+            self.collect_pat_idents(d.id(self.ast), &mut names);
+            safe.clear();
+            if let Some(init) = d.init(self.ast) {
+                self.collect_uncalled_fn_spans(init, &mut safe);
+            }
+            for &var in &names {
+                self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
+            }
+        }
+    }
+
+    /// Collects the spans of the functions that evaluating `expr` creates but does not call:
+    /// `expr` itself when it is a function, and the functions among the property values of an
+    /// object literal or the elements of an array literal.
+    fn collect_uncalled_fn_spans(&self, expr: Expr<B>, out: &mut Vec<Span>) {
+        match self.ast.expr_data(expr) {
+            ExprData::Function(_) | ExprData::ArrowFunctionExpression(_) => {
+                out.push(self.ast.span(expr.node_id()));
+            }
+            ExprData::ParenthesizedExpression(paren) => {
+                self.collect_uncalled_fn_spans(paren.expression(self.ast), out);
+            }
+            ExprData::ObjectExpression(obj) => {
+                for id in obj.properties(self.ast).iter() {
+                    let prop = self.ast.get_node_in_sub_range(id);
+                    if let ObjectPropertyKindData::ObjectProperty(p) =
+                        self.ast.object_property_kind_data(prop)
+                    {
+                        self.collect_uncalled_fn_spans(p.value(self.ast), out);
+                    }
+                }
+            }
+            ExprData::ArrayExpression(arr) => {
+                for id in arr.elements(self.ast).iter() {
+                    if let Some(el) = self.ast.get_node_in_sub_range(id)
+                        && let ArgumentData::Expr(e) = self.ast.argument_data(el)
+                    {
+                        self.collect_uncalled_fn_spans(e, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Declares `var` in the current scope and stores the uninitialized sentinel in it, if a
+    /// reference can use the binding before evaluation reaches `init_end`.
+    fn predeclare_tdz_binding(
+        &mut self,
+        var: HoistedVar<'a>,
+        is_const: bool,
+        init_end: u32,
+        safe: &[Span],
+        every_ref: bool,
+    ) {
+        if !self.collect_tdz_refs(var.node, init_end, safe, every_ref) {
+            return;
+        }
+        self.tdz_bindings.insert(var.node);
+        let storage = self.cur_mut().declare_local_with_const(
+            Cow::Borrowed(var.name),
+            var.captured,
+            is_const,
+        );
+        let save = self.cur().next_reg;
+        let reg = match storage {
+            VarStorage::LocalReg(r) => r,
+            _ => self.cur_mut().alloc_reg(),
+        };
+        self.cur_mut().emit(Instr::LoadEmpty { dst: reg });
+        self.emit_store_storage(storage, reg);
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Records the references to the lexical binding declared at the binding identifier
+    /// `ident` that can use the binding before it is initialized, and returns whether there
+    /// is one.
+    ///
+    /// Evaluation initializes the binding when it reaches `init_end`. A reference before
+    /// `init_end` can run before that, and so can a reference in a function declaration that
+    /// is created before that (see [`runs_before`]). A reference inside a span of `safe` runs
+    /// after the initialization. With `every_ref`, every reference can run before the
+    /// initialization.
+    fn collect_tdz_refs(
+        &mut self,
+        ident: NodeId,
+        init_end: u32,
+        safe: &[Span],
+        every_ref: bool,
+    ) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return false;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        let Some(sym) = semantic.symbol_of(ident) else {
+            return false;
+        };
+        let decl_scope = semantic.scope_of_symbol(sym);
+        let mut found = false;
+        for &ref_id in semantic.uses(sym) {
+            let reference = semantic.reference(ref_id);
+            let start = raw_ast.span(reference.node).start;
+            if safe
+                .iter()
+                .any(|span| span.start <= start && start < span.end)
+            {
+                continue;
+            }
+            if every_ref
+                || start < init_end
+                || runs_before(semantic, raw_ast, reference.scope, decl_scope, init_end)
+            {
+                self.tdz_refs.insert(reference.node);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Returns whether the reference at `node` can use a binding in its temporal dead zone.
+    #[inline]
+    fn needs_tdz_check(&self, node: NodeId) -> bool {
+        !self.tdz_refs.is_empty() && self.tdz_refs.contains(&node)
+    }
+
+    /// Emits a check that throws a `ReferenceError` if `reg`, which holds the value of the
+    /// binding `name`, holds the uninitialized sentinel.
+    fn emit_check_tdz(&mut self, reg: u16, name: &'a str) {
+        let name = self.intern_str(name);
+        self.cur_mut().emit(Instr::CheckTdz { src: reg, name });
+    }
+
+    /// Emits a check that throws a `ReferenceError` if the binding that the reference `node`
+    /// to `name` uses is in its temporal dead zone, when the reference can run there.
+    fn emit_ref_tdz_check(&mut self, node: NodeId, name: &'a str) {
+        if !self.needs_tdz_check(node) {
+            return;
+        }
+        if self.cur().inner_with_count(name) == 0
+            && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
+        {
+            self.emit_check_tdz(r, name);
+            return;
+        }
+        let save = self.cur().next_reg;
+        let tmp = self.cur_mut().alloc_reg();
+        self.emit_load_var(tmp, name);
+        self.emit_check_tdz(tmp, name);
+        self.cur_mut().next_reg = save;
+    }
+
     /// Returns the function declaration that `stmt` contributes to the lexically scoped
     /// declarations of its statement list, looking through labels.
     fn block_function_decl(
@@ -3493,6 +3888,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Performs BlockDeclarationInstantiation for the statement list of a block in the
     /// current scope.
     fn instantiate_block_declarations(&mut self, stmts: SubRange<Stmt<B>>) -> CompileResult {
+        self.predeclare_tdz_stmts(stmts, false);
         let mut pending = 0;
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
@@ -3546,8 +3942,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let SemanticData::Full { semantic, .. } = &self.semantic else {
             return;
         };
-        let is_global = semantic.scope(semantic.scope_of_symbol(companion)).kind
-            == swc_next_ecma_semantic::scope::ScopeKind::Global;
+        let is_global = !self.local_var_env
+            && semantic.scope(semantic.scope_of_symbol(companion)).kind
+                == swc_next_ecma_semantic::scope::ScopeKind::Global;
+        // The `var` bindings of eval code are in its top-level scope.
+        let var_depth = u32::from(self.cur().is_top_level && self.eval_top_scope);
         let name = self.ast.get_utf8(id.name(self.ast));
         let Some(src) = self.cur().lookup_local(name) else {
             return;
@@ -3576,7 +3975,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .cur()
             .locals
             .iter()
-            .find(|b| b.scope_depth == 0 && b.name == name)
+            .find(|b| b.scope_depth == var_depth && b.name == name)
             .map(|b| b.storage)
         {
             self.emit_store_storage(target, val);
@@ -4349,9 +4748,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             DeclData::Class(cls) => {
                 let save = self.cur().next_reg;
+                let locals_len = self.cur().locals.len();
                 let dst = self.cur_mut().alloc_reg();
                 self.compile_class_into(cls, dst, true, None)?;
-                self.cur_mut().next_reg = save;
+                // The declaration can bind the class name to a register after `dst`.
+                // Keep that register allocated so that later code does not reuse it.
+                let binding_end = self.cur().locals[locals_len..]
+                    .iter()
+                    .filter_map(|b| match b.storage {
+                        VarStorage::LocalReg(reg) => Some(reg + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(save);
+                self.cur_mut().next_reg = save.max(binding_end);
                 Ok(())
             }
             _ => Ok(()),
@@ -4362,6 +4772,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// code outside functions, unless a binding such as a catch parameter shadows the name.
     fn script_var_is_global(&self, name: &str) -> bool {
         !self.is_module
+            && !self.local_var_env
             && self.fn_stack.len() == 1
             && self.cur().is_top_level
             && self.cur().lookup_local(name).is_none()
@@ -4421,11 +4832,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if let Some(expr) = init {
                         self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
                     } else if kind == VariableKind::Var {
-                        // `var x;` keeps the value of an existing global.
-                        self.cur_mut().emit(Instr::GetGlobalOrUndef {
-                            dst: tmp,
-                            name: name_id,
-                        });
+                        // `var x;` does nothing: the instantiation of the script created the
+                        // binding, and an existing global keeps its value.
+                        self.cur_mut().next_reg = save;
+                        continue;
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
@@ -4478,7 +4888,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     };
                     match storage {
                         VarStorage::LocalReg(r) => {
-                            if let Some(expr) = init {
+                            if let Some(expr) = init
+                                && self.tdz_bindings.contains(&ident.node_id().into_raw())
+                            {
+                                // `r` holds the uninitialized sentinel, which the initializer
+                                // can read, so compile it into a temporary register.
+                                let save = self.cur().next_reg;
+                                let tmp = self.cur_mut().alloc_reg();
+                                self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
+                                self.cur_mut().emit(Instr::Move { dst: r, src: tmp });
+                                self.cur_mut().next_reg = save;
+                            } else if let Some(expr) = init {
                                 self.compile_named_expr_into(expr, r, binding_fn_name.clone())?;
                             } else if !reuse_var {
                                 self.cur_mut().emit(Instr::LoadUndef { dst: r });
@@ -4641,6 +5061,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     }
                 } else {
+                    self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                     self.emit_store_var(name, val_reg)?;
                 }
                 Ok(())
@@ -4695,6 +5116,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadFalse { dst: done_reg });
                 for id in arr_pat.elements(self.ast).iter() {
                     let elem = self.ast.get_node_in_sub_range(id);
+                    // ECMA-262 IteratorDestructuringAssignmentEvaluation evaluates a member
+                    // target reference before it steps the iterator and evaluates the
+                    // initializer.
+                    let save_elem = self.cur().next_reg;
+                    let member_elem = match elem {
+                        Some(sub_pat) if !declare => self.member_destructuring_element(sub_pat),
+                        _ => None,
+                    };
+                    let member_ref = match member_elem {
+                        Some((mem, init)) => {
+                            Some((self.compile_member_target_reference(mem)?, init))
+                        }
+                        None => None,
+                    };
                     let skip_step = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
                         target: 0,
@@ -4713,7 +5148,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::LoadUndef { dst: item_reg });
                     let bind_pc = self.cur().current_pc();
                     self.cur_mut().patch_jump(after_step, bind_pc);
-                    if let Some(sub_pat) = elem {
+                    if let Some((target, init)) = member_ref {
+                        self.emit_member_element_store(target, init, item_reg)?;
+                        self.cur_mut().next_reg = save_elem;
+                    } else if let Some(sub_pat) = elem {
                         self.bind_pattern_with_kind(
                             sub_pat,
                             item_reg,
@@ -4724,6 +5162,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                 }
                 if let Some(rest) = arr_pat.rest(self.ast) {
+                    let target = rest.argument(self.ast);
+                    // ECMA-262 IteratorDestructuringAssignmentEvaluation evaluates a member
+                    // rest target reference before it collects the remaining values.
+                    let member_target = if declare {
+                        None
+                    } else {
+                        self.member_assignment_target(target)
+                    };
+                    let member_ref = match member_target {
+                        Some(mem) => Some(self.compile_member_target_reference(mem)?),
+                        None => None,
+                    };
                     let rest_reg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::NewArray {
                         dst: rest_reg,
@@ -4752,13 +5202,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let rest_end = self.cur().current_pc();
                     self.cur_mut().patch_jump(exit_rest, rest_end);
                     self.cur_mut().patch_jump(exit_rest2, rest_end);
-                    self.bind_pattern_with_kind(
-                        rest.argument(self.ast),
-                        rest_reg,
-                        is_global_top,
-                        declare,
-                        is_var,
-                    )?;
+                    if let Some(target_ref) = member_ref {
+                        self.emit_member_target_store(target_ref, rest_reg)?;
+                    } else {
+                        self.bind_pattern_with_kind(
+                            target,
+                            rest_reg,
+                            is_global_top,
+                            declare,
+                            is_var,
+                        )?;
+                    }
                 } else {
                     let skip_close = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
@@ -4802,6 +5256,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let prop = self.ast.get_node_in_sub_range(id);
                     let save = self.cur().next_reg;
                     let item_reg = self.cur_mut().alloc_reg();
+                    // ECMA-262 KeyedDestructuringAssignmentEvaluation evaluates a member target
+                    // reference after the property name and before it reads the property.
+                    let member_elem = if declare {
+                        None
+                    } else {
+                        self.member_destructuring_element(prop.value(self.ast))
+                    };
                     let static_key = if prop.computed(self.ast) {
                         None
                     } else {
@@ -4821,6 +5282,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 val: key_reg,
                             });
                         }
+                        let member_ref = match member_elem {
+                            Some((mem, init)) => {
+                                Some((self.compile_member_target_reference(mem)?, init))
+                            }
+                            None => None,
+                        };
                         let ic = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::GetProp {
                             dst: item_reg,
@@ -4828,26 +5295,45 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             key: key_id,
                             ic,
                         });
+                        if let Some((target, init)) = member_ref {
+                            self.emit_member_element_store(target, init, item_reg)?;
+                            self.cur_mut().next_reg = save;
+                            continue;
+                        }
                     } else {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(prop.key(self.ast), key_reg)?;
-                        if let Some(excluded) = excluded_reg {
-                            // Convert the key once, so the rest object excludes the same key
-                            // that the property read used.
+                        // The property name is converted before the member target is
+                        // evaluated. Convert the key once also with a rest element, so the
+                        // rest object excludes the same key that the property read used.
+                        if excluded_reg.is_some() || member_elem.is_some() {
                             self.cur_mut().emit(Instr::ToPropKey {
                                 dst: key_reg,
                                 src: key_reg,
                             });
+                        }
+                        if let Some(excluded) = excluded_reg {
                             self.cur_mut().emit(Instr::ArrayPush {
                                 arr: excluded,
                                 val: key_reg,
                             });
                         }
+                        let member_ref = match member_elem {
+                            Some((mem, init)) => {
+                                Some((self.compile_member_target_reference(mem)?, init))
+                            }
+                            None => None,
+                        };
                         self.cur_mut().emit(Instr::GetElem {
                             dst: item_reg,
                             obj: val_reg,
                             key: key_reg,
                         });
+                        if let Some((target, init)) = member_ref {
+                            self.emit_member_element_store(target, init, item_reg)?;
+                            self.cur_mut().next_reg = save;
+                            continue;
+                        }
                     }
                     self.bind_pattern_with_kind(
                         prop.value(self.ast),
@@ -4872,16 +5358,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.member_assignment_target(target)
                     };
                     if let Some(mem) = member_target {
-                        let obj_reg = self.cur_mut().alloc_reg();
-                        self.compile_expr_into(mem.object(self.ast), obj_reg)?;
-                        let key = self.compile_member_target_key(mem)?;
+                        let target_ref = self.compile_member_target_reference(mem)?;
                         let rest_reg = self.cur_mut().alloc_reg();
                         self.cur_mut().emit(Instr::ObjectRest {
                             dst: rest_reg,
                             src: val_reg,
                             excluded,
                         });
-                        self.emit_member_store(obj_reg, key, rest_reg)?;
+                        self.emit_member_target_store(target_ref, rest_reg)?;
                     } else {
                         let rest_reg = self.cur_mut().alloc_reg();
                         self.cur_mut().emit(Instr::ObjectRest {
@@ -4988,6 +5472,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 ForStatementInitData::VariableDeclaration(vd) => {
                     let is_let = vd.kind(self.ast) == VariableKind::Let;
                     let locals_before = self.cur().locals.len();
+                    if !self.is_fast() {
+                        self.predeclare_tdz_var_decl(vd, None, false);
+                    }
                     self.compile_var_decl(vd)?;
                     if is_let {
                         for b in &self.cur().locals[locals_before..] {
@@ -5067,7 +5554,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let item_reg = self.cur_mut().alloc_reg();
         let done_reg = self.cur_mut().alloc_reg();
 
-        self.compile_expr_into(fof.right(self.ast), src_reg)?;
+        let head_end = self.ast.span(fof.right(self.ast).node_id()).end;
+        self.compile_for_head_expr(fof.left(self.ast), fof.right(self.ast), head_end, src_reg)?;
         self.cur_mut().emit(Instr::GetIterator {
             dst: iter_reg,
             src: src_reg,
@@ -5150,7 +5638,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let try_depth = self.cur().try_exclusions.len();
         self.cur_mut().try_exclusions.push(Vec::new());
-        self.bind_for_left_per_iteration(fof.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fof.left(self.ast), item_reg, head_end)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5282,7 +5770,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.bind_for_left(left, item_reg)?;
         }
 
-        self.compile_expr_into(fin.right(self.ast), obj_reg)?;
+        let head_end = self.ast.span(fin.right(self.ast).node_id()).end;
+        self.compile_for_head_expr(left, fin.right(self.ast), head_end, obj_reg)?;
         self.cur_mut().emit(Instr::ObjectKeys {
             dst: keys_reg,
             obj: obj_reg,
@@ -5312,7 +5801,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             key: idx_reg,
         });
 
-        self.bind_for_left_per_iteration(fin.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fin.left(self.ast), item_reg, head_end)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5340,15 +5829,49 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Compiles the expression `right` of a `for-in` or `for-of` loop into `dst`. When `left`
+    /// is a lexical declaration, `right` runs in a scope where the bindings of `left` exist
+    /// in their temporal dead zone, and the loop head ends at `head_end`.
+    fn compile_for_head_expr(
+        &mut self,
+        left: ForStatementLeft<B>,
+        right: Expr<B>,
+        head_end: u32,
+        dst: u16,
+    ) -> CompileResult {
+        let ForStatementLeftData::VariableDeclaration(vd) = self.ast.for_statement_left_data(left)
+        else {
+            return self.compile_expr_into(right, dst);
+        };
+        if self.is_fast() || vd.kind(self.ast) == VariableKind::Var {
+            return self.compile_expr_into(right, dst);
+        }
+        let save = self.cur().next_reg;
+        self.enter_scope();
+        self.predeclare_tdz_var_decl(vd, Some(head_end), false);
+        self.compile_expr_into(right, dst)?;
+        self.leave_scope();
+        self.cur_mut().next_reg = save;
+        Ok(())
+    }
+
     /// Binds the head of a `for-in` or `for-of` loop for one iteration. A lexical
     /// declaration gets new bindings in each iteration, so that closures created in
-    /// the loop body capture the value of their own iteration.
+    /// the loop body capture the value of their own iteration. The loop head ends at
+    /// `head_end`.
     fn bind_for_left_per_iteration(
         &mut self,
         left: ForStatementLeft<B>,
         val_reg: u16,
+        head_end: u32,
     ) -> CompileResult {
         let saved = std::mem::replace(&mut self.cur_mut().in_loop_head, true);
+        if !self.is_fast()
+            && let ForStatementLeftData::VariableDeclaration(vd) =
+                self.ast.for_statement_left_data(left)
+        {
+            self.predeclare_tdz_var_decl(vd, Some(head_end), false);
+        }
         let res = self.bind_for_left(left, val_reg);
         self.cur_mut().in_loop_head = saved;
         res
@@ -5384,6 +5907,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // The case block is one block scope for every clause.
         self.enter_scope();
+        for id in cases.iter() {
+            let case = self.ast.get_node_in_sub_range(id);
+            self.predeclare_tdz_stmts(case.consequent(self.ast), true);
+        }
         let mut pending = 0;
         for id in cases.iter() {
             let case = self.ast.get_node_in_sub_range(id);
@@ -5784,6 +6311,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.compile_stmt(stmt)?;
             }
         } else {
+            self.predeclare_tdz_stmts(stmts, false);
             // Hoist inner function declarations
             let mut hoisted = Vec::new();
             for id in stmts.iter() {
@@ -5881,6 +6409,97 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Whether the code references an identifier named `name`. Always `true` on the fast path.
+    fn references_name(&self, name: &str) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return true;
+        };
+        semantic
+            .iter_references()
+            .any(|entry| raw_ast.get_utf8(entry.reference.name) == name)
+    }
+
+    /// Whether `stmts` declare a `let`, `const`, or `class` binding at their top level.
+    fn has_top_level_lexical_decl(&self, stmts: SubRange<Stmt<B>>) -> bool {
+        stmts.iter().any(|id| {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+                return false;
+            };
+            match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) => vd.kind(self.ast) != VariableKind::Var,
+                DeclData::Class(_) => true,
+                _ => false,
+            }
+        })
+    }
+
+    /// Collects the top-level declarations of a script or eval code `stmts` whose top-level
+    /// function declarations are named `fn_names`.
+    fn global_declarations(
+        &self,
+        stmts: SubRange<Stmt<B>>,
+        fn_names: &[&'a str],
+    ) -> GlobalDeclarations {
+        let mut decls = GlobalDeclarations {
+            eval: self.is_eval,
+            in_function: self.eval_in_function,
+            ..GlobalDeclarations::default()
+        };
+        // The lexical declarations of eval code are in its own lexical environment, unless the
+        // eval code contains a direct eval call.
+        let lexical_is_global = !self.is_eval || self.eval_has_nested_eval;
+        let mut seen: FxHashSet<&'a str> = FxHashSet::default();
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+                continue;
+            };
+            match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) if vd.kind(self.ast) != VariableKind::Var => {
+                    let is_const = vd.kind(self.ast) != VariableKind::Let;
+                    let mut names = Vec::new();
+                    self.collect_var_decl_idents(vd, &mut names);
+                    for var in names {
+                        if seen.insert(var.name) && lexical_is_global {
+                            decls.lexical.push((var.name.to_owned(), is_const));
+                        }
+                    }
+                }
+                DeclData::Class(cls) => {
+                    if let Some(id) = cls.id(self.ast) {
+                        let name = self.ast.get_utf8(id.name(self.ast));
+                        if seen.insert(name) && lexical_is_global {
+                            decls.lexical.push((name.to_owned(), false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &name in fn_names {
+            if seen.insert(name) {
+                decls.functions.push(name.to_owned());
+            }
+        }
+        let mut hoisted_vars = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+        for var in &hoisted_vars {
+            if !var.annex_b && seen.insert(var.name) {
+                decls.vars.push(var.name.to_owned());
+            }
+        }
+        for var in &hoisted_vars {
+            if var.annex_b && seen.insert(var.name) {
+                decls.annex_b_functions.push(var.name.to_owned());
+            }
+        }
+        decls
+    }
+
     fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<HoistedVar<'a>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
@@ -5902,6 +6521,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     {
                         out.push(HoistedVar {
                             name: self.ast.get_utf8(id.name(self.ast)),
+                            node: id.node_id().into_raw(),
                             captured: self.is_symbol_captured(companion),
                             annex_b: true,
                         });
@@ -5992,6 +6612,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             BindingPatternData::BindingIdentifier(ident) => {
                 out.push(HoistedVar {
                     name: self.ast.get_utf8(ident.name(self.ast)),
+                    node: ident.node_id().into_raw(),
                     captured: self.is_captured(ident.node_id().into_raw()),
                     annex_b: false,
                 });
@@ -6007,6 +6628,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if let Some(el) = self.ast.get_node_in_sub_range(id) {
                         self.collect_pat_idents(el, out);
                     }
+                }
+                if let Some(rest) = ap.rest(self.ast) {
+                    self.collect_pat_idents(rest.argument(self.ast), out);
                 }
             }
             BindingPatternData::ObjectPattern(op) => {
@@ -6218,14 +6842,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalCell(slot),
                         scope_depth: 0,
-                        is_const: false,
+                        kind: BindingKind::Mutable,
                     });
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
                         name: Cow::Borrowed(name),
                         storage: VarStorage::LocalReg(param_reg),
                         scope_depth: 0,
-                        is_const: false,
+                        kind: BindingKind::Mutable,
                     });
                 }
                 Ok(())
@@ -6331,10 +6955,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => false,
             }
         });
-        let entered_class_scope = has_computed_keys || has_private_members;
+        let inner_name = name.filter(|_| !bind_decl);
+        let entered_class_scope = has_computed_keys || has_private_members || inner_name.is_some();
         if entered_class_scope {
             self.enter_scope();
         }
+        let inner_binding = inner_name.map(|name| {
+            if has_super || has_computed_keys {
+                self.predeclare_tdz_class(cls, true, self.ast.span(cls.node_id()).end, false);
+            }
+            self.cur_mut()
+                .declare_local_with_const(Cow::Borrowed(name), true, true)
+        });
 
         let save = self.cur().next_reg;
 
@@ -6392,6 +7024,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let super_reg = self.cur_mut().alloc_reg();
             self.compile_expr_into(super_cls, super_reg)?;
             let super_proto_reg = self.cur_mut().alloc_reg();
+            // `extends null` gives the class prototype a null `[[Prototype]]` without
+            // reading `null.prototype`.
+            self.cur_mut().emit(Instr::LoadNull {
+                dst: super_proto_reg,
+            });
+            let is_null_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: is_null_reg,
+                lhs: super_reg,
+                rhs: super_proto_reg,
+            });
+            let skip_get = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: is_null_reg,
+                target: 0,
+            });
             let ic = self.cur_mut().alloc_ic();
             self.cur_mut().emit(Instr::GetProp {
                 dst: super_proto_reg,
@@ -6399,6 +7046,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 key: proto_key,
                 ic,
             });
+            let after_get = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip_get, after_get);
+            self.cur_mut().next_reg = super_proto_reg + 1;
             Some((super_reg, super_proto_reg))
         } else {
             None
@@ -6593,6 +7243,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst,
             proto_id: ctor_proto_id,
         });
+        if let Some(binding) = inner_binding {
+            self.emit_store_storage(binding, dst);
+        }
         if name.is_none()
             && let Some(FnName::Key { reg, prefix }) = inferred_name
         {
@@ -7077,6 +7730,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::LoadUndef { dst });
                 } else {
                     self.emit_load_var(dst, name);
+                    if self.needs_tdz_check(ident.node_id().into_raw()) {
+                        self.emit_check_tdz(dst, name);
+                    }
                 }
                 Ok(())
             }
@@ -7147,7 +7803,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if self.is_fast() {
                             return Err(CompileFailure::Bail);
                         }
-                        if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg) {
+                        if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg)
+                            && self.is_super_member(mem)
+                        {
+                            // ECMA-262 `delete`: evaluating the super property reference
+                            // evaluates a computed key, but does not convert it.
+                            let save = self.cur().next_reg;
+                            if mem.computed(self.ast) {
+                                let key_reg = self.cur_mut().alloc_reg();
+                                self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                            }
+                            let msg = self.intern_str("Unsupported reference to 'super'");
+                            self.cur_mut().emit(Instr::ThrowReferenceError { msg });
+                            self.cur_mut().next_reg = save;
+                        } else if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg) {
                             let save = self.cur().next_reg;
                             let obj_reg = self.cur_mut().alloc_reg();
                             let key_reg = self.cur_mut().alloc_reg();
@@ -7170,7 +7839,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 key: key_reg,
                             });
                             self.cur_mut().next_reg = save;
+                        } else if let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
+                        {
+                            let name = self.ast.get_utf8(ident.name(self.ast));
+                            if self.cur().inner_with_count(name) > 0 {
+                                self.cur_mut().emit(Instr::LoadTrue { dst });
+                            } else if self.resolve_variable(name).is_some()
+                                || self.imported_bindings.contains_key(name)
+                                || (name == "arguments"
+                                    && !self.cur().is_arrow
+                                    && !self.cur().is_top_level)
+                            {
+                                // A declarative binding cannot be deleted.
+                                self.cur_mut().emit(Instr::LoadFalse { dst });
+                            } else {
+                                let name = self.intern_str(name);
+                                self.cur_mut().emit(Instr::DeleteGlobal { dst, name });
+                            }
                         } else {
+                            self.compile_expr_into(arg, dst)?;
                             self.cur_mut().emit(Instr::LoadTrue { dst });
                         }
                         Ok(())
@@ -7325,8 +8012,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::ArrayExpression(arr) => self.compile_array_literal(arr, dst),
             ExprData::ObjectExpression(obj) => self.compile_object_literal(obj, dst),
             ExprData::Function(func) => {
+                let inner_binding = func.id(self.ast).and_then(|id| {
+                    // Allocating a cell for an unused name would force otherwise
+                    // native functions to fall back to the interpreter.
+                    if let SemanticData::Full { semantic, .. } = &self.semantic
+                        && let Some(symbol) = semantic.symbol_of(id.node_id().into_raw())
+                        && semantic.uses(symbol).is_empty()
+                    {
+                        return None;
+                    }
+                    let name = self.ast.get_utf8(id.name(self.ast));
+                    self.enter_scope();
+                    Some(self.cur_mut().declare_binding(
+                        Cow::Borrowed(name),
+                        true,
+                        BindingKind::FunctionName,
+                    ))
+                });
                 let proto_id = self.compile_function_into(func, None, false, None)?;
                 self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
+                if let Some(binding) = inner_binding {
+                    self.emit_store_storage(binding, dst);
+                    self.leave_scope();
+                }
                 Ok(())
             }
             ExprData::ArrowFunctionExpression(arrow) => {
@@ -7479,6 +8187,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if self.cur().inner_with_count(name) == 0
                 && let Some(VarStorage::LocalReg(r)) = self.cur().lookup_local(name)
             {
+                if self.needs_tdz_check(ident.node_id().into_raw()) {
+                    self.emit_check_tdz(r, name);
+                }
                 return Ok(r);
             }
         }
@@ -7625,6 +8336,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(arg) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                 let no_inner_with = self.cur().inner_with_count(name) == 0;
                 if no_inner_with {
                     if let Some((storage, is_const)) = self.cur().lookup_local_with_const(name) {
@@ -7674,6 +8386,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.emit_store_var(name, cur_val)?;
                 if prefix {
                     self.cur_mut().emit(Instr::Move { dst, src: cur_val });
+                }
+                self.cur_mut().next_reg = save;
+                Ok(())
+            }
+            SimpleAssignmentTargetData::MemberExpression(mem) if self.is_super_member(mem) => {
+                let save = self.cur().next_reg;
+                let (base_reg, key_reg) = self.compile_super_reference(mem, true)?;
+                let val_reg = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::GetSuperRef {
+                    dst: val_reg,
+                    base: base_reg,
+                    key: key_reg,
+                });
+                if !prefix {
+                    self.emit_postfix_old_value(dst, val_reg, result_used);
+                }
+                self.cur_mut().emit(if is_inc {
+                    Instr::Inc { reg: val_reg }
+                } else {
+                    Instr::Dec { reg: val_reg }
+                });
+                self.emit_set_super_ref(base_reg, key_reg, val_reg);
+                if prefix {
+                    self.cur_mut().emit(Instr::Move { dst, src: val_reg });
                 }
                 self.cur_mut().next_reg = save;
                 Ok(())
@@ -7731,6 +8467,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     let key_reg = self.cur_mut().alloc_reg();
                     self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                    // The read and the write convert an object key once.
+                    self.cur_mut().emit(Instr::ToElemKey {
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
                     self.cur_mut().emit(Instr::GetElem {
                         dst: val_reg,
                         obj: obj_reg,
@@ -7781,6 +8522,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             _ => None,
         };
 
+        if let AssignmentTargetData::SimpleAssignmentTarget(simple) =
+            self.ast.assignment_target_data(left)
+            && let SimpleAssignmentTargetData::MemberExpression(mem) =
+                self.ast.simple_assignment_target_data(simple)
+            && self.is_super_member(mem)
+        {
+            return self.compile_super_assignment(op, mem, right, dst);
+        }
+
         if op == AssignmentOperator::Assign {
             self.compile_named_expr_into(right, dst, fn_name)?;
             self.store_assignment_target(left, dst)?;
@@ -7799,6 +8549,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(simple) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                 let save = self.cur().next_reg;
                 // Use the live register of a local only when the right operand cannot write
                 // it. Otherwise `a += (a = 2)` would add to the new value of `a`.
@@ -7877,6 +8628,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     let key_reg = self.cur_mut().alloc_reg();
                     self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                    // The read and the write convert an object key once.
+                    self.cur_mut().emit(Instr::ToElemKey {
+                        obj: obj_reg,
+                        key: key_reg,
+                    });
                     self.cur_mut().emit(Instr::GetElem {
                         dst: cur_reg,
                         obj: obj_reg,
@@ -8040,7 +8796,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.simple_assignment_target_data(target) {
             SimpleAssignmentTargetData::IdentifierReference(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
+                self.emit_ref_tdz_check(ident.node_id().into_raw(), name);
                 self.emit_store_var(name, val_reg)?;
+                Ok(())
+            }
+            SimpleAssignmentTargetData::MemberExpression(mem) if self.is_super_member(mem) => {
+                let save = self.cur().next_reg;
+                let (base_reg, key_reg) = self.compile_super_reference(mem, false)?;
+                self.emit_set_super_ref(base_reg, key_reg, val_reg);
+                self.cur_mut().next_reg = save;
                 Ok(())
             }
             SimpleAssignmentTargetData::MemberExpression(mem) => {
@@ -8057,6 +8821,96 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             _ => Err(CompileFailure::error("Unsupported assignment target")),
         }
+    }
+
+    /// Returns `true` if `mem` is a super property (`super.x` or `super[x]`).
+    fn is_super_member(&self, mem: MemberExpression<B>) -> bool {
+        matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_))
+    }
+
+    /// Evaluates the super property reference `mem` (ECMA-262 `MakeSuperPropertyReference`)
+    /// into two newly allocated registers and returns them as `(base, key)`.
+    ///
+    /// The key stays unconverted, so that `GetSuperRef` and `SetSuperRef` perform
+    /// `ToPropertyKey` after `GetSuperBase`. When `to_key` is `true`, an object key is
+    /// converted to a primitive at once instead, for a reference that is read and then
+    /// written, so that user code in the conversion runs only once. The conversion is
+    /// skipped for a `null` or `undefined` base, so that `GetSuperRef` throws first, as in
+    /// ECMA-262 `GetValue`.
+    fn compile_super_reference(
+        &mut self,
+        mem: MemberExpression<B>,
+        to_key: bool,
+    ) -> CompileResult<(u16, u16)> {
+        let key_reg = self.cur_mut().alloc_reg();
+        let base_reg = self.cur_mut().alloc_reg();
+        if !mem.computed(self.ast)
+            && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
+        {
+            let sid = self.intern_cow(key_name);
+            let cid = self.add_const(ConstValue::Str(sid));
+            self.cur_mut().emit(Instr::LoadConst {
+                dst: key_reg,
+                idx: cid,
+            });
+            self.cur_mut().emit(Instr::GetSuperBase { dst: base_reg });
+        } else {
+            self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+            self.cur_mut().emit(Instr::GetSuperBase { dst: base_reg });
+            if to_key {
+                self.cur_mut().emit(Instr::ToElemKey {
+                    obj: base_reg,
+                    key: key_reg,
+                });
+            }
+        }
+        Ok((base_reg, key_reg))
+    }
+
+    fn emit_set_super_ref(&mut self, base: u16, key: u16, val: u16) {
+        let strict = u16::from(self.cur().strict);
+        self.cur_mut().emit(Instr::SetSuperRef {
+            base,
+            key,
+            val,
+            strict,
+        });
+    }
+
+    /// Compiles the assignment `super.x op right` or `super[x] op right` into `dst`.
+    fn compile_super_assignment(
+        &mut self,
+        op: AssignmentOperator,
+        mem: MemberExpression<B>,
+        right: Expr<B>,
+        dst: u16,
+    ) -> CompileResult {
+        let save = self.cur().next_reg;
+        if op == AssignmentOperator::Assign {
+            let (base_reg, key_reg) = self.compile_super_reference(mem, false)?;
+            self.compile_expr_into(right, dst)?;
+            self.emit_set_super_ref(base_reg, key_reg, dst);
+            self.cur_mut().next_reg = save;
+            return Ok(());
+        }
+        let (base_reg, key_reg) = self.compile_super_reference(mem, true)?;
+        let cur_reg = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::GetSuperRef {
+            dst: cur_reg,
+            base: base_reg,
+            key: key_reg,
+        });
+        if let Some(skip) = self.emit_logical_assign_guard(op, dst, cur_reg) {
+            self.compile_expr_into(right, dst)?;
+            self.emit_set_super_ref(base_reg, key_reg, dst);
+            let after = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, after);
+        } else {
+            self.emit_compound_op(op, dst, cur_reg, right)?;
+            self.emit_set_super_ref(base_reg, key_reg, dst);
+        }
+        self.cur_mut().next_reg = save;
+        Ok(())
     }
 
     /// Evaluates the property part of the member assignment target `mem`. A computed key is
@@ -8110,7 +8964,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Returns the member expression of a destructuring assignment target whose reference
-    /// ECMA-262 evaluates before the value to assign. A `super` member is not returned.
+    /// ECMA-262 evaluates before the value to assign. This includes a `super` member.
     fn member_assignment_target(&self, pat: BindingPattern<B>) -> Option<MemberExpression<B>> {
         let BindingPatternData::SimpleAssignmentTarget(target) = self.ast.binding_pattern_data(pat)
         else {
@@ -8121,10 +8975,82 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         else {
             return None;
         };
-        if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
-            return None;
-        }
         Some(mem)
+    }
+
+    /// Splits the destructuring assignment element `pat` into a member target and its
+    /// initializer. Returns `None` when the target is not a member expression.
+    fn member_destructuring_element(
+        &self,
+        pat: BindingPattern<B>,
+    ) -> Option<(MemberExpression<B>, Option<Expr<B>>)> {
+        if let BindingPatternData::AssignmentPattern(assign) = self.ast.binding_pattern_data(pat) {
+            let mem = self.member_assignment_target(assign.left(self.ast))?;
+            return Some((mem, Some(assign.right(self.ast))));
+        }
+        Some((self.member_assignment_target(pat)?, None))
+    }
+
+    /// Evaluates the reference of the member assignment target `mem` into newly allocated
+    /// registers, so that code that runs before the store cannot change it.
+    fn compile_member_target_reference(
+        &mut self,
+        mem: MemberExpression<B>,
+    ) -> CompileResult<MemberTargetRef<'a>> {
+        if self.is_super_member(mem) {
+            let (base, key) = self.compile_super_reference(mem, false)?;
+            return Ok(MemberTargetRef::Super { base, key });
+        }
+        let obj = self.cur_mut().alloc_reg();
+        self.compile_expr_into(mem.object(self.ast), obj)?;
+        let key = self.compile_member_target_key(mem)?;
+        Ok(MemberTargetRef::Member { obj, key })
+    }
+
+    /// Stores `val_reg` through a member reference that
+    /// [`Self::compile_member_target_reference`] evaluated.
+    fn emit_member_target_store(
+        &mut self,
+        target: MemberTargetRef<'a>,
+        val_reg: u16,
+    ) -> CompileResult {
+        match target {
+            MemberTargetRef::Member { obj, key } => self.emit_member_store(obj, key, val_reg),
+            MemberTargetRef::Super { base, key } => {
+                self.emit_set_super_ref(base, key, val_reg);
+                Ok(())
+            }
+        }
+    }
+
+    /// Stores `val_reg` through an evaluated member reference, after it replaces an
+    /// `undefined` value with the value of the initializer `init`. Overwrites `val_reg`.
+    fn emit_member_element_store(
+        &mut self,
+        target: MemberTargetRef<'a>,
+        init: Option<Expr<B>>,
+        val_reg: u16,
+    ) -> CompileResult {
+        if let Some(init) = init {
+            let save = self.cur().next_reg;
+            let undef_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef_reg });
+            let eq_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: eq_reg,
+                lhs: val_reg,
+                rhs: undef_reg,
+            });
+            let skip = self.cur_mut().emit(Instr::JumpIfFalse {
+                cond: eq_reg,
+                target: 0,
+            });
+            self.cur_mut().next_reg = save;
+            self.compile_expr_into(init, val_reg)?;
+            let after = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, after);
+        }
+        self.emit_member_target_store(target, val_reg)
     }
 
     fn compile_member_get(&mut self, mem: MemberExpression<B>, dst: u16) -> CompileResult {
@@ -8820,6 +9746,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .is_some_and(|b| b.is_field_init);
         let mut ctx = DirectEvalContext {
             in_class_field_initializer,
+            function_var_env: self.fn_stack.len() > 1
+                || self.local_var_env
+                || self.eval_in_function,
             ..DirectEvalContext::default()
         };
         let SemanticData::Full {
@@ -9083,7 +10012,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.compile_named_expr_into(p.value(self.ast), val_reg, fn_name)?;
                     // A method, getter, or setter uses the object as its [[HomeObject]], so that
                     // `super` in its body refers to the prototype of the object. Only a function
-                    // that reads a `super` property observes its [[HomeObject]].
+                    // that uses a `super` property observes its [[HomeObject]].
                     if (p.method(self.ast) || kind != PropertyKind::Init)
                         && self.closure_uses_super_property(val_reg)
                     {
@@ -9141,7 +10070,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
-    /// Returns `true` if the closure that the current function last created in `reg` reads a
+    /// Returns `true` if the closure that the current function last created in `reg` uses a
     /// `super` property, directly or through a nested arrow function.
     fn closure_uses_super_property(&self, reg: u16) -> bool {
         fn uses_super(functions: &[FunctionProto], proto_id: u32) -> bool {
@@ -9149,7 +10078,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .code
                 .iter()
                 .any(|instr| match *instr {
-                    Instr::GetSuperProp { .. } | Instr::GetSuperElem { .. } => true,
+                    Instr::GetSuperProp { .. }
+                    | Instr::GetSuperElem { .. }
+                    | Instr::GetSuperBase { .. } => true,
                     Instr::MakeClosure { proto_id, .. } => {
                         functions[proto_id as usize].is_arrow && uses_super(functions, proto_id)
                     }
@@ -9267,11 +10198,47 @@ impl ScopeFnCache {
     }
 }
 
+/// Returns whether code at a reference in `scope`, which follows `pos` in the source, can run
+/// before evaluation reaches `pos` in the enclosing scope `outer`.
+///
+/// Such code is in a function inside `outer`. The outermost of these functions is created at
+/// its position in the source, after `pos`, unless it is a function declaration. A function
+/// declaration is created when the scope that contains it is entered, which can be before
+/// `pos`.
+fn runs_before(
+    semantic: &Semantic<'_>,
+    ast: &Ast<'_>,
+    mut scope: ScopeId,
+    outer: ScopeId,
+    pos: u32,
+) -> bool {
+    let mut outermost_fn = None;
+    while scope != outer {
+        let data = semantic.scope(scope);
+        let Some(parent) = data.parent else {
+            break;
+        };
+        if data.kind == ScopeKind::Function {
+            outermost_fn = Some((data.node, parent));
+        }
+        scope = parent;
+    }
+    let Some((node, parent)) = outermost_fn else {
+        return false;
+    };
+    ast.node_kind(node) == NodeKind::Function
+        // SAFETY: The node kind of `node` is `Function`.
+        && unsafe { Function::from_node_id_unchecked(node) }.function_type(ast)
+            == FunctionType::FunctionDeclaration
+        && ast.span(semantic.scope(parent).node).start < pos
+}
+
 /// Uses SWC Next's [`Semantic`] scope & reference graph to detect every symbol
 /// referenced across a function boundary so non-captured locals stay in flat
 /// registers, and reports whether the program contains any hoisting `var`
-/// declaration.
-fn analyze_symbols(semantic: &Semantic<'_>, is_module: bool) -> (CapturedSymbols, bool) {
+/// declaration. Unless `local_top_level` is set, the top-level function, class,
+/// `let`, and `const` declarations of a script bind globals and are skipped.
+fn analyze_symbols(semantic: &Semantic<'_>, local_top_level: bool) -> (CapturedSymbols, bool) {
     let mut captured = CapturedSymbols::new();
     let mut has_any_var = false;
     let mut scope_cache = ScopeFnCache::new();
@@ -9287,7 +10254,7 @@ fn analyze_symbols(semantic: &Semantic<'_>, is_module: bool) -> (CapturedSymbols
             continue;
         }
         let decl_scope = semantic.scope_of_symbol(sym_id);
-        if !is_module
+        if !local_top_level
             && decl_scope == ScopeId::ROOT
             && ((flags.contains(SymbolFlags::FUNCTION)
                 && !flags.contains(SymbolFlags::FUNCTION_SCOPED_VAR))
@@ -9387,6 +10354,55 @@ mod tests {
         let module =
             compile_module_source("export function f() { return this; }", "this.mjs").unwrap();
         assert_eq!(coerced(&module), 0);
+    }
+
+    #[test]
+    fn temporal_dead_zone_checks() {
+        fn checks(src: &str) -> usize {
+            let module = compile_module_source(src, "tdz.mjs").unwrap();
+            module
+                .functions
+                .iter()
+                .flat_map(|f| &f.code)
+                .filter(|i| matches!(i, Instr::CheckTdz { .. }))
+                .count()
+        }
+
+        assert_eq!(checks("let x = 1; x;"), 0);
+
+        assert_eq!(checks("function f() { const a = 1; return () => a; }"), 0);
+
+        assert_eq!(checks("for (let i = 0; i < 3; i++) { i; }"), 0);
+
+        assert_eq!(checks("for (const x of []) { const f = () => x; }"), 0);
+
+        assert_eq!(
+            checks("class C { m() { return new C(); } static n = C; }"),
+            0
+        );
+
+        assert_eq!(checks("const f = n => (n ? f(n - 1) : 0);"), 0);
+
+        assert_eq!(checks("const o = { m() { return o; }, a: [() => o] };"), 0);
+
+        assert_eq!(checks("let x = 1; { function f() { return x; } }"), 0);
+
+        assert_eq!(checks("function f() { let x = x; }"), 1);
+
+        assert_eq!(checks("const x = (() => x)();"), 1);
+
+        assert_eq!(
+            checks("function f() { return g(); function g() { return x; } let x; }"),
+            1
+        );
+
+        assert_eq!(checks("{ x = 1; let x; }"), 1);
+
+        assert_eq!(checks("class C extends C {}"), 1);
+
+        assert_eq!(checks("switch (0) { case 0: let y; y; }"), 1);
+
+        assert_eq!(checks("for (let x of x);"), 1);
     }
 
     #[test]
@@ -9609,7 +10625,7 @@ mod tests {
                 // SAFETY: Only handles from this AST are read, and it is not mutated.
                 let raw_ast = unsafe { parsed.ast.ast() };
                 parsed.ast.with(|ast| {
-                    let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false);
+                    let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false, false);
                     ctx.compile_program(ast.root_program())
                         .map_err(CompileFailure::into_error)?;
                     Ok(ctx.finish())

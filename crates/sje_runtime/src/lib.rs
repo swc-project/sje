@@ -7,6 +7,7 @@ pub mod builtins;
 pub mod builtins_ext;
 pub mod error;
 pub mod exotic;
+pub mod global_env;
 pub mod heap;
 pub mod json;
 mod limits;
@@ -14,6 +15,7 @@ pub mod ops;
 pub mod promise_iter;
 pub mod proxy_reflect;
 pub mod regexp;
+mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
@@ -29,6 +31,7 @@ pub use exotic::{
     GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
     ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
 };
+pub use global_env::{GlobalDeclarationNames, GlobalLexical};
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
     JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots, NativeFn,
@@ -295,9 +298,11 @@ mod tests {
             prototype_writable: true,
             bound_this: None,
             is_arrow: false,
+            is_constructor: true,
             extra_props: None,
             home_object: None,
-            super_ctor: None,
+            proto_override: None,
+            is_derived: false,
             field_init: None,
             module_exports: None,
         });
@@ -762,7 +767,7 @@ mod tests {
 
         assert!(call_string_split(&mut heap, JsValue::NULL, &[comma]).is_err());
 
-        // Custom String.prototype[Symbol.split] must still be honored for string separators.
+        // String.prototype[Symbol.split] is not looked up for string separators.
         fn custom_splitter(
             heap: &mut Heap,
             _: &mut dyn JsInvoker,
@@ -782,7 +787,7 @@ mod tests {
             JsValue::from_native_fn_id(custom_fn),
         );
         let custom_res = call_string_split(&mut heap, short, &[comma]).unwrap();
-        assert_eq!(strs_of(&heap, &custom_res), vec!["custom"]);
+        assert_eq!(strs_of(&heap, &custom_res), vec!["a", "b", "", "c", ""]);
         heap.delete_object_symbol_prop(heap.protos.string_proto, sym_split);
 
         let all_delims_id = heap.alloc_string(",".repeat(300));
@@ -1087,8 +1092,7 @@ mod tests {
         assert_eq!(heap.get_str(obj_res), "item99");
 
         heap.globals_version = u64::MAX;
-        let gk = heap.intern("wrap_test");
-        heap.set_global_by_id(gk, JsValue::from_i32(1));
+        heap.set_global("wrap_test", JsValue::from_i32(1));
         assert_eq!(heap.globals_version, 1);
     }
 
@@ -1528,6 +1532,17 @@ mod tests {
     }
 
     #[test]
+    fn regexp_original_builtins_survive_gc() {
+        let mut heap = Heap::new();
+        let k_ctor = heap.well_known.constructor;
+        heap.set_object_prop(heap.protos.regexp_proto, k_ctor, JsValue::UNDEFINED);
+        heap.set_global("RegExp", JsValue::UNDEFINED);
+        heap.collect_garbage(&[]);
+        assert!(!heap.regexp_species_is_pristine());
+        assert!(heap.regexp_pristine_constructor().is_some());
+    }
+
+    #[test]
     fn regexp_cached_non_ascii_execution_and_gc() {
         fn match_index(heap: &mut Heap, val: JsValue) -> usize {
             let aid = val.as_arr_id().unwrap();
@@ -1620,12 +1635,13 @@ mod tests {
             regexp::regexp_sym_match_all(&mut heap, &mut NoopInvoker, re_match_all, &[input_val])
                 .unwrap();
         let iter_oid = iter_val.as_obj_id().unwrap();
-        let match_all_len = match heap.get_object(iter_oid).exotic() {
-            Some(ExoticObject::ArrayIterator { target, .. }) => {
-                heap.get_array(target.as_arr_id().unwrap()).elements.len()
-            }
-            _ => panic!("expected ArrayIterator from Symbol.matchAll"),
-        };
+        let mut match_all_len = 0;
+        while !regexp_protocol::step_iterator(&mut heap, &mut NoopInvoker, iter_oid)
+            .unwrap()
+            .1
+        {
+            match_all_len += 1;
+        }
         assert_eq!(match_all_len, 1000);
 
         let re_split = JsValue::from_obj_id(heap.alloc_regexp("b", "u").unwrap());
