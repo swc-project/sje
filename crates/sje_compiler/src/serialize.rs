@@ -9,12 +9,13 @@ use std::{
 };
 
 use crate::ir::{
-    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep, ReturnHandler,
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep,
+    ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
     UpvalueDesc,
 };
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -39,6 +40,11 @@ const UPVALUE_BYTES: usize = 3;
 const HANDLER_BYTES: usize = 14;
 const TEMPLATE_SITE_MIN_BYTES: usize = 8;
 const MODULE_DEP_BYTES: usize = 5;
+const MODULE_RECORD_COUNT_BYTES: usize = 4 * 4;
+const MODULE_IMPORT_BYTES: usize = 8;
+const MODULE_LOCAL_EXPORT_BYTES: usize = 8;
+const MODULE_INDIRECT_EXPORT_BYTES: usize = 12;
+const MODULE_STAR_EXPORT_BYTES: usize = 4;
 
 /// Serializes a compiled module into the `.sjec` binary format.
 pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
@@ -81,7 +87,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
             encode_function(&mut w, func);
         }
 
-        // Tagged template sites & static ES module dependencies
+        // Tagged template sites, static ES module dependencies, and the module record
         if (module.template_sites.len() | module.module_deps.len()) == 0 {
             w.write_packed_u64(0, 8);
         } else {
@@ -104,6 +110,9 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
                     MODULE_DEP_BYTES,
                 );
             }
+        }
+        if !module.module_record.is_empty() {
+            encode_module_record(&mut w, &module.module_record);
         }
 
         w.written()
@@ -155,7 +164,45 @@ fn max_encoded_len(module: &CompiledModule) -> usize {
     }
 
     len = add(len, mul(module.module_deps.len(), MODULE_DEP_BYTES));
+    let record = &module.module_record;
+    len = add(len, MODULE_RECORD_COUNT_BYTES);
+    len = add(len, mul(record.imports.len(), MODULE_IMPORT_BYTES));
+    len = add(
+        len,
+        mul(record.local_exports.len(), MODULE_LOCAL_EXPORT_BYTES),
+    );
+    len = add(
+        len,
+        mul(record.indirect_exports.len(), MODULE_INDIRECT_EXPORT_BYTES),
+    );
+    len = add(
+        len,
+        mul(record.star_exports.len(), MODULE_STAR_EXPORT_BYTES),
+    );
     len
+}
+
+fn encode_module_record(w: &mut BufWriter<'_>, record: &ModuleRecord) {
+    w.write_u32(record.imports.len() as u32);
+    for entry in &record.imports {
+        w.write_u32(entry.request);
+        w.write_u32(entry.import_name);
+    }
+    w.write_u32(record.local_exports.len() as u32);
+    for entry in &record.local_exports {
+        w.write_u32(entry.export_name);
+        w.write_u32(entry.local_name);
+    }
+    w.write_u32(record.indirect_exports.len() as u32);
+    for entry in &record.indirect_exports {
+        w.write_u32(entry.export_name);
+        w.write_u32(entry.request);
+        w.write_u32(entry.import_name);
+    }
+    w.write_u32(record.star_exports.len() as u32);
+    for &request in &record.star_exports {
+        w.write_u32(request);
+    }
 }
 
 /// Deserializes a `.sjec` binary artifact back into a `CompiledModule`.
@@ -260,12 +307,20 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let (template_sites, module_deps) = if let Some(counts) = cur.rest.first_chunk::<8>()
         && u64::from_ne_bytes(*counts) == 0
     {
+        cur.read_bytes(8)?;
         (Vec::new(), Vec::new())
     } else {
         decode_template_sites_and_deps(&mut cur)?
     };
+    // A module record follows only when the module has one.
+    let module_record = if cur.rest.is_empty() {
+        ModuleRecord::default()
+    } else {
+        decode_module_record(&mut cur)?
+    };
 
     Ok(CompiledModule {
+        module_record,
         strings,
         constants,
         functions,
@@ -487,6 +542,32 @@ fn decode_template_sites_and_deps(cur: &mut Reader<'_>) -> Result<TemplateSitesA
     })?;
 
     Ok((template_sites, module_deps))
+}
+
+#[inline(never)]
+fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr> {
+    let word = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let imports = decode_table::<MODULE_IMPORT_BYTES, _>(cur, |b| ModuleImportEntry {
+        request: word(b, 0),
+        import_name: word(b, 4),
+    })?;
+    let local_exports = decode_table::<MODULE_LOCAL_EXPORT_BYTES, _>(cur, |b| ModuleLocalExport {
+        export_name: word(b, 0),
+        local_name: word(b, 4),
+    })?;
+    let indirect_exports =
+        decode_table::<MODULE_INDIRECT_EXPORT_BYTES, _>(cur, |b| ModuleIndirectExport {
+            export_name: word(b, 0),
+            request: word(b, 4),
+            import_name: word(b, 8),
+        })?;
+    let star_exports = decode_table::<MODULE_STAR_EXPORT_BYTES, _>(cur, |b| word(b, 0))?;
+    Ok(ModuleRecord {
+        imports,
+        local_exports,
+        indirect_exports,
+        star_exports,
+    })
 }
 
 fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
@@ -3085,6 +3166,7 @@ mod tests {
         assert_eq!(decoded.constants, module.constants);
         assert_eq!(decoded.template_sites, module.template_sites);
         assert_eq!(decoded.module_deps, module.module_deps);
+        assert_eq!(decoded.module_record, module.module_record);
         assert_eq!(decoded.functions.len(), module.functions.len());
         for (dec, orig) in decoded.functions.iter().zip(&module.functions) {
             assert_eq!(dec.name_str, orig.name_str);
@@ -3655,6 +3737,7 @@ mod tests {
             ic: 0x9abc_def0,
         });
         let module = CompiledModule {
+            module_record: Default::default(),
             strings: vec!["".to_owned(), "fn".to_owned(), "utf8-日本語".to_owned()],
             constants: vec![
                 ConstValue::Int(-123),
@@ -3690,6 +3773,7 @@ mod tests {
             ic: 6,
         };
         let tail_module = CompiledModule {
+            module_record: Default::default(),
             strings: vec![],
             constants: vec![],
             functions: vec![minimal_function(vec![tail_call_method])],
@@ -4572,6 +4656,7 @@ mod tests {
 
     fn module_with_function(func: FunctionProto) -> CompiledModule {
         CompiledModule {
+            module_record: Default::default(),
             strings: vec![],
             constants: vec![],
             functions: vec![func],
@@ -4627,6 +4712,7 @@ mod tests {
         }
 
         let empty_module = CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: Vec::new(),
@@ -4636,6 +4722,7 @@ mod tests {
         assert_module_roundtrip(&empty_module);
 
         let ascii_and_utf8_module = CompiledModule {
+            module_record: Default::default(),
             strings: vec![
                 String::new(),
                 "a".to_owned(),
@@ -4656,6 +4743,7 @@ mod tests {
         let mut only_captured = empty_tables_function(vec![Instr::Return { val: 0 }]);
         only_captured.captured_params = vec![(0, 1)];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_captured],
@@ -4669,6 +4757,7 @@ mod tests {
             index: 3,
         }];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_upvalues],
@@ -4684,6 +4773,7 @@ mod tests {
             catch_reg: 2,
         }];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_handlers],
@@ -4699,6 +4789,7 @@ mod tests {
             ret_reg: 2,
         }];
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
             functions: vec![only_return_handlers],
@@ -4707,6 +4798,7 @@ mod tests {
         });
 
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: vec!["a".to_owned()],
             constants: Vec::new(),
             functions: vec![short_func.clone()],
@@ -4715,6 +4807,7 @@ mod tests {
         });
 
         assert_module_roundtrip(&CompiledModule {
+            module_record: Default::default(),
             strings: vec!["./dep.js".to_owned()],
             constants: Vec::new(),
             functions: vec![short_func],
@@ -5101,12 +5194,39 @@ mod tests {
         with_templates_only.template_sites = vec![(vec![1, 2], vec![3, 4])];
         assert_module_roundtrip(&with_templates_only);
 
-        let mut with_deps_only = module_with_function(minimal_function(payload_code));
+        let mut with_deps_only = module_with_function(minimal_function(payload_code.clone()));
         with_deps_only.module_deps = vec![ModuleDep {
             spec: 0x1234_5678,
             is_json: true,
         }];
         assert_module_roundtrip(&with_deps_only);
+
+        let mut with_local_exports_only =
+            module_with_function(minimal_function(payload_code.clone()));
+        with_local_exports_only.module_record.local_exports = vec![ModuleLocalExport {
+            export_name: 1,
+            local_name: 2,
+        }];
+        assert_module_roundtrip(&with_local_exports_only);
+
+        let mut with_record = with_deps_only.clone();
+        with_record.module_record = ModuleRecord {
+            imports: vec![ModuleImportEntry {
+                request: 0x1234_5678,
+                import_name: crate::ir::MODULE_NAME_ALL,
+            }],
+            local_exports: vec![ModuleLocalExport {
+                export_name: 3,
+                local_name: 4,
+            }],
+            indirect_exports: vec![ModuleIndirectExport {
+                export_name: 5,
+                request: 0x1234_5678,
+                import_name: 6,
+            }],
+            star_exports: vec![0x1234_5678],
+        };
+        assert_module_roundtrip(&with_record);
     }
 
     #[test]
@@ -5117,8 +5237,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x03\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(3)), true));
+        let res = decode_rejection(b"SJEC\x04\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(4)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
@@ -5395,6 +5515,7 @@ mod tests {
 
     fn module_with_strings(strings: Vec<String>) -> CompiledModule {
         CompiledModule {
+            module_record: Default::default(),
             strings,
             constants: vec![ConstValue::Int(42), ConstValue::Str(0)],
             functions: vec![empty_tables_function(vec![Instr::Return { val: 0 }])],
@@ -5723,6 +5844,7 @@ mod tests {
 
         // Every prefix truncation of a rich multi-function module returns EOF cleanly
         let rich = CompiledModule {
+            module_record: Default::default(),
             strings: vec![
                 "a".to_owned(),
                 "short_ident".to_owned(),
