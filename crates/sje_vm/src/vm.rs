@@ -25,11 +25,11 @@ use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND,
     OP_BIT_NOT, OP_BIT_OR, OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD,
     OP_CALL_PUSH_1, OP_CALL_SELF, OP_CHECK_TDZ, OP_COERCE_THIS, OP_CONSTRUCT, OP_DEC,
-    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD,
-    OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
-    OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
-    OP_GT_JUMP_FALSE_FWD, OP_INC, OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK,
-    OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD,
+    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_FOR_IN_HAS, OP_GE, OP_GE_JUMP_FALSE_BACK,
+    OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL,
+    OP_GET_PROP, OP_GET_UPVAL, OP_GT, OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD,
+    OP_GT_JUMP_FALSE_BACK, OP_GT_JUMP_FALSE_FWD, OP_INC, OP_INC_LE_BACK, OP_INC_LT_BACK,
+    OP_INC_LT_INT_IMM_BACK, OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD,
     OP_JUMP_IF_NOT_NULLISH_BACK, OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK,
     OP_JUMP_IF_NULLISH_FWD, OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE,
     OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD, OP_LOAD_CONST, OP_LOAD_EMPTY, OP_LOAD_FALSE,
@@ -2712,6 +2712,19 @@ impl Vm {
                                 break InnerExit::Orig((pc - 1) as u32);
                             }
                         }
+                        OP_FOR_IN_HAS => {
+                            let state = regs[instr.a() as usize];
+                            let idx = regs[instr.d() as usize];
+                            let target = regs[instr.b() as usize];
+                            if !heap.for_in_key_is_current(state, target, idx) {
+                                let key = regs[instr.c() as usize];
+                                match heap.for_in_has(state, target, key, idx) {
+                                    Some(next) => regs[instr.a() as usize] = next,
+                                    // A `Proxy` check can run JavaScript code.
+                                    None => break InnerExit::Orig((pc - 1) as u32),
+                                }
+                            }
+                        }
                         OP_MOVE => {
                             regs[instr.a() as usize] = regs[instr.b() as usize];
                         }
@@ -5065,25 +5078,26 @@ impl Vm {
             }
             Instr::ObjectKeys { dst, obj } => {
                 let target = self.regs[base + obj as usize];
-                let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-                    if heap.is_module_namespace(oid) {
-                        heap.check_module_exports_initialized(oid)?;
-                    }
-                    heap.object_own_keys_mut(oid)
-                        .into_iter()
-                        .map(JsValue::from_str_id)
-                        .collect()
-                } else if let Some(aid) = target.as_arr_id() {
-                    heap.array_enumerable_index_keys(aid)
-                } else {
-                    heap.extra_props_enumerable_keys(target)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(JsValue::from_str_id)
-                        .collect()
+                heap.for_in_keys(self, target).map(|(aid, _)| {
+                    self.regs[base + dst as usize] = JsValue::from_arr_id(aid);
+                    None
+                })
+            }
+            Instr::ForInHas {
+                state,
+                obj,
+                key,
+                idx,
+            } => {
+                let target = self.regs[base + obj as usize];
+                let k = self.regs[base + key as usize];
+                let i = self.regs[base + idx as usize];
+                let s = self.regs[base + state as usize];
+                let next = match heap.for_in_has(s, target, k, i) {
+                    Some(next) => next,
+                    None => heap.for_in_has_proxy(self, target, k)?,
                 };
-                let aid = heap.alloc_array(keys);
-                self.regs[base + dst as usize] = JsValue::from_arr_id(aid);
+                self.regs[base + state as usize] = next;
                 Ok(None)
             }
             Instr::SetProto { obj, proto } => {
