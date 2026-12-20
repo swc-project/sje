@@ -1,4 +1,4 @@
-//! Native stack and GC-poll budgets of helper-dispatched native calls.
+//! Native stack and GC-poll budgets of native calls.
 
 use cranelift_module::FuncId as ClFuncId;
 use sje_aot_rt::{MAX_DIRECT_ARITY, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES};
@@ -69,14 +69,15 @@ fn count_unpolled_alloc_ops(proto: &FunctionProto) -> u32 {
 }
 
 /// Computes the conservative maximum native stack bytes required by each
-/// compiled function for helper native dispatch, returning `None` when a
-/// function is not compiled, contains or directly calls a loop, can reach a
+/// compiled function for native dispatch, returning `None` when a
+/// function is not compiled, can reach a loop through helper dispatch, can reach a
 /// direct native recursion cycle, exceeds `MAX_NATIVE_STACK_BYTES`, or can
 /// execute more than `MAX_HELPER_UNPOLLED_ALLOC_OPS` allocation-capable
 /// instructions without polling GC.
-fn compute_helper_dispatch_budget(
+fn compute_dispatch_budget(
     module: &CompiledModule,
     fn_ids: &[Option<ClFuncId>],
+    allow_loops: bool,
 ) -> Vec<Option<u32>> {
     let n = module.functions.len();
     let own_bytes: Vec<u32> = module
@@ -93,7 +94,7 @@ fn compute_helper_dispatch_budget(
         fn_ids[idx].is_some()
             && own_bytes[idx] <= MAX_NATIVE_STACK_BYTES
             && own_allocs[idx] <= MAX_HELPER_UNPOLLED_ALLOC_OPS
-            && !has_backward_jump(&module.functions[idx])
+            && (allow_loops || !has_backward_jump(&module.functions[idx]))
     };
     let mut state = vec![HelperDispatchState::Unvisited; n];
     let mut stack: Vec<(usize, usize, u32, u32, bool)> = Vec::new();
@@ -212,6 +213,19 @@ fn compute_helper_dispatch_budget(
         .collect()
 }
 
+/// Direct calls spill roots at the call site, so compiled loops can poll
+/// GC on back edges. Recursive and oversized call trees still need the VM.
+pub(crate) fn plan_direct_calls(
+    module: &CompiledModule,
+    fn_ids: &[Option<ClFuncId>],
+) -> Vec<Option<ClFuncId>> {
+    compute_dispatch_budget(module, fn_ids, true)
+        .into_iter()
+        .zip(fn_ids)
+        .map(|(budget, id)| budget.and(*id))
+        .collect()
+}
+
 /// Entry of the native function table of a module, before the code has an
 /// address.
 #[derive(Clone, Copy)]
@@ -232,7 +246,7 @@ pub(crate) fn plan_native_fns(
     module: &CompiledModule,
     fn_ids: &[Option<ClFuncId>],
 ) -> Vec<NativeFnPlan> {
-    let stack_bytes = compute_helper_dispatch_budget(module, fn_ids);
+    let stack_bytes = compute_dispatch_budget(module, fn_ids, false);
     fn_ids
         .iter()
         .zip(&stack_bytes)

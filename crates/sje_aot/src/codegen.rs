@@ -3292,7 +3292,11 @@ fn compile_to_cranelift_inner(
     let mut any_eligible = false;
 
     for (proto_id, proto) in compiled.functions.iter().enumerate() {
-        if !is_native_eligible(compiled, proto) || (proto_id == 0 && !proto.upvalues.is_empty()) {
+        if !is_native_eligible(compiled, proto)
+            || (proto_id == 0
+                && (!proto.upvalues.is_empty()
+                    || estimate_native_frame_bytes(proto) > sje_aot_rt::MAX_NATIVE_STACK_BYTES))
+        {
             continue;
         }
         any_eligible = true;
@@ -3350,6 +3354,7 @@ fn compile_to_cranelift_inner(
         return Ok(fn_ids);
     }
 
+    let direct_ids = crate::dispatch_budget::plan_direct_calls(compiled, &fn_ids);
     let mut guard = CompilerScratchGuard::take();
 
     // Pass 2a: Define unboxed `i32` twin functions.
@@ -3572,7 +3577,7 @@ fn compile_to_cranelift_inner(
                     compiled,
                     proto_id as u32,
                     proto,
-                    &fn_ids,
+                    &direct_ids,
                     i32_fn_ids[proto_id],
                     cold_fallback,
                     called_in_loop_or_escaped[proto_id],

@@ -1262,6 +1262,24 @@ mod tests {
 
     #[test]
     fn native_dispatch_parity() {
+        let (err, unlinked) = run_native_aot_err(
+            "function rec(n) { if (n <= 0) return {}; return rec(n - 1); } rec(1000000);",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both_all_native(
+            "function rec(n) { if (n <= 0) return {}; return rec(n - 1); } typeof rec(100);",
+        );
+        assert_eq!(vm, "object");
+        assert_eq!(aot, vm);
+
         let (vm, aot) = run_both_all_native(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nlet p = new Point(1, 2); const step = new Point(3, 4); for (let i = 0; i < 5; i++) p = p.add(step); [p.x, p.y, p instanceof Point].join(',');",
         );
