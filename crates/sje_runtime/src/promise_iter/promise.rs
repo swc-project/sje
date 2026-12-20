@@ -518,6 +518,8 @@ fn finally_step(
         let thunk_state = heap.alloc_object();
         state_set(heap, thunk_state, "__value__", value);
         let thunk = alloc_closure(heap, thunk, thunk_state, 0);
+        // A `then` getter on `p` runs JavaScript before `thunk` reaches `then`.
+        heap.push_gc_root(thunk);
         invoke_then(heap, invoker, p, &[thunk])
     })();
     heap.truncate_gc_roots(mark);

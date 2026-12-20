@@ -2343,6 +2343,13 @@ mod tests {
         assert_eq!(out, "then");
         assert!(gcs > 0);
 
+        let (out, gcs) = run_js_gc(
+            "function C(ex) { const q = new Promise(ex); Object.defineProperty(q, 'then', { get() { for (let i = 0; i < 64; i++) { const junk = { i }; } return Promise.prototype.then; } }); return q; }\nconst p = Promise.resolve(1); p.constructor = { [Symbol.species]: C }; p.finally(() => {}).then(v => console.log(v));",
+            8,
+        );
+        assert_eq!(out, "1");
+        assert!(gcs > 0);
+
         let out = run_js(
             "async function* g() { await 0; yield 1; yield 2; }\nconst i = g(); Promise.all([i.next(), i.next()]).then(r => console.log(r[0].value + ',' + r[1].value));",
         );
