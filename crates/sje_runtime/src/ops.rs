@@ -1651,6 +1651,10 @@ impl Heap {
                 {
                     return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
+                if let Some(proto) = self.collection_proto_override(self.get_array(aid).extra_props)
+                {
+                    return self.get_inherited_prop(invoker, proto, pkey, receiver);
+                }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.array_proto,
@@ -1666,7 +1670,7 @@ impl Heap {
                     return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 if let Some(proto) = self.get_closure(fid).proto_override {
-                    return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
+                    return self.get_inherited_prop(invoker, proto, pkey, receiver);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
@@ -1682,6 +1686,9 @@ impl Heap {
                 {
                     return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
+                if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
+                    return self.get_inherited_prop(invoker, proto, pkey, receiver);
+                }
                 return self.get_object_prop_invoker(
                     invoker,
                     self.protos.map_proto,
@@ -1695,6 +1702,9 @@ impl Heap {
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
                     return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
+                }
+                if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
+                    return self.get_inherited_prop(invoker, proto, pkey, receiver);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
@@ -1725,7 +1735,7 @@ impl Heap {
                     return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
                 }
                 if let Some(proto) = self.native_fn(nid).proto_override {
-                    return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
+                    return self.get_inherited_prop(invoker, proto, pkey, receiver);
                 }
                 return self.get_object_prop_invoker(
                     invoker,
@@ -1781,6 +1791,9 @@ impl Heap {
                 {
                     return Ok(v);
                 }
+            }
+            if let Some(proto) = self.collection_proto_override(self.get_array(aid).extra_props) {
+                return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1883,7 +1896,7 @@ impl Heap {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
             if let Some(proto) = self.get_closure(fid).proto_override {
-                return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
+                return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
             if let Some(value) = self.proto_own_data_prop(self.protos.function_proto, key) {
                 return Ok(value);
@@ -1907,7 +1920,7 @@ impl Heap {
                 return Ok(self.builtin_fn_prop_value(target, key));
             }
             if let Some(proto) = self.native_fn(nid).proto_override {
-                return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
+                return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
             if let Some(value) = self.proto_own_data_prop(self.protos.function_proto, key) {
                 return Ok(value);
@@ -1926,6 +1939,9 @@ impl Heap {
                 && self.has_own_object_prop(extra, key)
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
+            }
+            if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
+                return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
             if key == self.well_known.size {
                 return Ok(from_usize_len(self.get_map(mid).len));
@@ -1947,6 +1963,9 @@ impl Heap {
                 && self.has_own_object_prop(extra, key)
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
+            }
+            if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
+                return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
             if key == self.well_known.size {
                 return Ok(from_usize_len(self.get_set(sid).len));
@@ -2454,9 +2473,8 @@ impl Heap {
         self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, target)
     }
 
-    /// Reads `pkey` from `proto`, the `[[Prototype]]` override of a closure or native
-    /// function that has no own `pkey`, with the function as the getter `receiver`.
-    fn get_inherited_function_prop(
+    /// Reads `pkey` from `proto`, the prototype override of a function or collection.
+    fn get_inherited_prop(
         &mut self,
         invoker: &mut dyn JsInvoker,
         proto: JsValue,
@@ -2742,6 +2760,10 @@ impl Heap {
                 {
                     return Ok(true);
                 }
+                if let Some(proto) = self.collection_proto_override(self.get_array(aid).extra_props)
+                {
+                    return self.has_inherited_prop(invoker, proto, key);
+                }
                 return Ok(self.has_object_symbol_prop(self.protos.array_proto, sym));
             }
             if let Some(fid) = target.as_func_id() {
@@ -2751,7 +2773,7 @@ impl Heap {
                     return Ok(true);
                 }
                 if let Some(proto) = self.get_closure(fid).proto_override {
-                    return self.has_inherited_function_prop(invoker, proto, key);
+                    return self.has_inherited_prop(invoker, proto, key);
                 }
                 return Ok(self.has_object_symbol_prop(self.protos.function_proto, sym));
             }
@@ -2761,6 +2783,9 @@ impl Heap {
                 {
                     return Ok(true);
                 }
+                if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
+                    return self.has_inherited_prop(invoker, proto, key);
+                }
                 return Ok(self.has_object_symbol_prop(self.protos.map_proto, sym));
             }
             if let Some(sid) = target.as_set_id() {
@@ -2768,6 +2793,9 @@ impl Heap {
                     && self.has_own_object_symbol_prop(extra, sym)
                 {
                     return Ok(true);
+                }
+                if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
+                    return self.has_inherited_prop(invoker, proto, key);
                 }
                 return Ok(self.has_object_symbol_prop(self.protos.set_proto, sym));
             }
@@ -2786,7 +2814,7 @@ impl Heap {
                     return Ok(true);
                 }
                 if let Some(proto) = self.native_fn(nid).proto_override {
-                    return self.has_inherited_function_prop(invoker, proto, key);
+                    return self.has_inherited_prop(invoker, proto, key);
                 }
                 return Ok(self.has_object_symbol_prop(self.protos.function_proto, sym));
             }
@@ -2805,6 +2833,9 @@ impl Heap {
                 && self.has_own_object_prop(extra, key_id)
             {
                 return Ok(true);
+            }
+            if let Some(proto) = self.collection_proto_override(self.get_array(aid).extra_props) {
+                return self.has_inherited_prop(invoker, proto, key);
             }
             return Ok(self.has_object_prop(self.protos.array_proto, key_id));
         }
@@ -2841,26 +2872,35 @@ impl Heap {
                     return Ok(true);
                 }
             }
+            if let Some(proto) = self.collection_proto_override(self.get_array(aid).extra_props) {
+                return self.has_inherited_prop(invoker, proto, key);
+            }
             return Ok(self.has_object_prop(self.protos.array_proto, key_id));
         }
         if let Some(mid) = target.as_map_id() {
-            if key_id == self.well_known.size || self.map_methods.contains_key(&key_id) {
-                return Ok(true);
-            }
             if let Some(extra) = self.get_map(mid).extra_props
                 && self.has_own_object_prop(extra, key_id)
             {
                 return Ok(true);
             }
+            if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
+                return self.has_inherited_prop(invoker, proto, key);
+            }
+            if key_id == self.well_known.size || self.map_methods.contains_key(&key_id) {
+                return Ok(true);
+            }
             return Ok(self.has_object_prop(self.protos.map_proto, key_id));
         }
         if let Some(sid) = target.as_set_id() {
-            if key_id == self.well_known.size || self.set_methods.contains_key(&key_id) {
-                return Ok(true);
-            }
             if let Some(extra) = self.get_set(sid).extra_props
                 && self.has_own_object_prop(extra, key_id)
             {
+                return Ok(true);
+            }
+            if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
+                return self.has_inherited_prop(invoker, proto, key);
+            }
+            if key_id == self.well_known.size || self.set_methods.contains_key(&key_id) {
                 return Ok(true);
             }
             return Ok(self.has_object_prop(self.protos.set_proto, key_id));
@@ -2892,11 +2932,7 @@ impl Heap {
                 return Ok(true);
             }
             if let Some(proto) = self.get_closure(fid).proto_override {
-                return self.has_inherited_function_prop(
-                    invoker,
-                    proto,
-                    JsValue::from_str_id(key_id),
-                );
+                return self.has_inherited_prop(invoker, proto, JsValue::from_str_id(key_id));
             }
             return Ok(self.has_object_prop(self.protos.function_proto, key_id));
         }
@@ -2910,11 +2946,7 @@ impl Heap {
                 return Ok(true);
             }
             if let Some(proto) = self.native_fn(nid).proto_override {
-                return self.has_inherited_function_prop(
-                    invoker,
-                    proto,
-                    JsValue::from_str_id(key_id),
-                );
+                return self.has_inherited_prop(invoker, proto, JsValue::from_str_id(key_id));
             }
             return Ok(self.has_object_prop(self.protos.function_proto, key_id));
         }
@@ -2946,9 +2978,8 @@ impl Heap {
         }
     }
 
-    /// Evaluates `key in proto` for `proto`, the `[[Prototype]]` override of a closure
-    /// or native function that has no own `key`.
-    fn has_inherited_function_prop(
+    /// Evaluates `key in proto` for `proto`, the prototype override of a function or collection.
+    fn has_inherited_prop(
         &mut self,
         invoker: &mut dyn JsInvoker,
         proto: JsValue,

@@ -2074,6 +2074,9 @@ mod tests {
         );
         assert_eq!(out, "0,x");
 
+        let out = keys("for (const k in Object.setPrototypeOf([1], {x: 1})) ks.push(k);");
+        assert_eq!(out, "0,x");
+
         let out = keys("for (const k in 'ab') ks.push(k);");
         assert_eq!(out, "0,1");
 
@@ -10467,6 +10470,44 @@ mod tests {
             "const o = { length: 2, get 0() { for (let j = 0; j < 64; j++) String(j); return 'x'.repeat(2); }, 1: 'y' }; Array.prototype.map.call(o, (v) => v + '!').join();",
         );
         assert_eq!(out, "xx!,y!");
+    }
+
+    #[test]
+    fn collection_prototypes() {
+        let out = run_js(
+            "class K extends Array { first(){return this[0]} } const k = new K(1,2); [k instanceof K, k.first(), k.map(x=>x) instanceof K].join()",
+        );
+        assert_eq!(out, "true,1,true");
+
+        let out = run_js("class S extends Set { get n(){return this.size} } new S([1]).n");
+        assert_eq!(out, "1");
+
+        let out = run_js("class M extends Map { get(){return 42} } new M().get()");
+        assert_eq!(out, "42");
+
+        let out = run_js("class F extends Function {} new F() instanceof F");
+        assert_eq!(out, "true");
+
+        let out = run_js("class A extends Array { *[Symbol.iterator](){yield 7} } [...new A()][0]");
+        assert_eq!(out, "7");
+
+        let out = run_js("class M extends Map { *[Symbol.iterator](){yield 8} } [...new M()][0]");
+        assert_eq!(out, "8");
+
+        let out = run_js("class S extends Set { *[Symbol.iterator](){yield 9} } [...new S()][0]");
+        assert_eq!(out, "9");
+
+        let out = run_js_err("[...Object.setPrototypeOf([], null)]");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("class K extends Array {} Reflect.construct(Array, [], K) instanceof K");
+        assert_eq!(out, "true");
+
+        let out = run_js("const a = []; a.__proto__ = {foo: 1}; a.foo");
+        assert_eq!(out, "1");
+
+        let out = run_js("const a = []; Object.setPrototypeOf(a, null); 'map' in a");
+        assert_eq!(out, "false");
     }
 
     #[test]
