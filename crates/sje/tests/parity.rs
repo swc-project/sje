@@ -275,6 +275,12 @@ fn executable() {
     );
 
     check(
+        "sloppy_this_primitive",
+        "const h = { churn() { const a = []; for (let i = 0; i < 64; i++) a.push({ i }); return a.length; } };\nfunction m() { h.churn(); return this.toFixed(1) + (this instanceof Number); }\nNumber.prototype.m = m;\nlet s = '';\nfor (let i = 0; i < 3; i++) s += i.m() + ' ';\nconsole.log(s + (function () { return this.length; }).call('ab'));",
+        "0.0true 1.0true 2.0true 2\n",
+    );
+
+    check(
         "closures",
         "const add = (a) => (b) => a + b;\nconsole.log([1, 2, 3].map(add(10)).join(','));",
         "11,12,13\n",

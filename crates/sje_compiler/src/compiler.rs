@@ -15,7 +15,8 @@ use crate::{
     ir::{
         CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
         FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
-        METHOD_KIND_METHOD, METHOD_KIND_SET, ModuleDep, ReturnHandler, UpvalueDesc,
+        METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep, ModuleImportEntry,
+        ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -1102,6 +1103,9 @@ struct FunctionBuilder<'a, B> {
     strict: bool,
     /// Whether this function, or an arrow function nested in it, reads `this`.
     uses_this: bool,
+    /// Whether the bindings of a `for-in` or `for-of` head are being declared. These
+    /// bindings are created again in each iteration.
+    in_loop_head: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1160,6 +1164,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_field_init: false,
             strict: false,
             uses_this: false,
+            in_loop_head: false,
         }
     }
 
@@ -1287,6 +1292,18 @@ impl<'a, B> FunctionBuilder<'a, B> {
         }
     }
 
+    /// Allocates the cell slot of a new captured binding. Inside a loop, the binding's
+    /// scope runs once per iteration, so the slot gets a fresh cell each time the
+    /// declaration is reached; closures from earlier iterations keep their own cells.
+    fn alloc_binding_cell(&mut self) -> VarStorage {
+        let slot = self.num_local_cells;
+        self.num_local_cells += 1;
+        if self.in_loop_head || self.loops.iter().any(|l| !l.is_switch) {
+            self.emit(Instr::ReboxLocalCell { slot });
+        }
+        VarStorage::LocalCell(slot)
+    }
+
     fn declare_local(&mut self, name: Cow<'a, str>, captured: bool) -> VarStorage {
         self.declare_local_with_const(name, captured, false)
     }
@@ -1306,9 +1323,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             }
         }
         let storage = if captured {
-            let slot = self.num_local_cells;
-            self.num_local_cells += 1;
-            VarStorage::LocalCell(slot)
+            self.alloc_binding_cell()
         } else {
             let reg = self.alloc_reg();
             VarStorage::LocalReg(reg)
@@ -1344,9 +1359,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             }
         }
         let storage = if captured {
-            let slot = self.num_local_cells;
-            self.num_local_cells += 1;
-            VarStorage::LocalCell(slot)
+            self.alloc_binding_cell()
         } else {
             let reg = self.alloc_reg();
             VarStorage::LocalReg(reg)
@@ -1764,6 +1777,8 @@ struct ModuleCompiler<'a, 's, B> {
     next_synth_id: u32,
     /// Static ES module dependencies recorded in source order during compilation.
     module_deps: Vec<ModuleDep>,
+    /// Static import and export entries of a module.
+    module_record: ModuleRecord,
     /// Number of classes being compiled. All parts of a class are strict mode code.
     class_depth: u32,
     /// Name nodes of function declarations already instantiated at the start of their
@@ -1797,6 +1812,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             next_ns_id: 0,
             next_synth_id: 0,
             module_deps: Vec::new(),
+            module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
         }
@@ -1841,6 +1857,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             next_ns_id: 0,
             next_synth_id: 0,
             module_deps: Vec::new(),
+            module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
         }
@@ -2154,6 +2171,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn finish(self) -> CompiledModule {
         debug_assert!(self.functions.iter().all(|f| !f.code.is_empty()));
         CompiledModule {
+            module_record: self.module_record,
             strings: self.strings,
             constants: self.constants,
             functions: self.functions,
@@ -2181,6 +2199,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Pre-scan module exports so live updates know which local names are exported.
         if self.is_module {
             self.prescan_module_exports(body_stmts);
+            self.collect_module_record(body_stmts);
         }
 
         // Pass 1: Pre-reserve proto_ids for top-level (and exported) function declarations.
@@ -2863,6 +2882,178 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             .push(exported);
                     }
                 }
+            }
+        }
+    }
+
+    /// Records the import and export entries of the module (ECMA-262 ParseModule steps 4-10),
+    /// so that the runtime can resolve them when it links the module graph.
+    fn collect_module_record(&mut self, stmts: SubRange<Stmt<B>>) {
+        // Imported local name -> (module request, import name).
+        let mut imports: FxHashMap<&'a str, (u32, u32)> = FxHashMap::default();
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            let StmtData::ImportDeclaration(imp) = self.ast.stmt_data(stmt) else {
+                continue;
+            };
+            let spec = self
+                .ast
+                .get_wtf8(imp.source(self.ast).value(self.ast))
+                .to_string_lossy();
+            let request = self.intern_cow(spec);
+            // A source phase import binds the module source, not an export.
+            let is_source_phase = imp.phase(self.ast) == Some(ImportPhase::Source);
+            for id in imp.specifiers(self.ast).iter() {
+                let sp = self.ast.get_node_in_sub_range(id);
+                let (local, import_name) = match self.ast.import_declaration_specifier_data(sp) {
+                    ImportDeclarationSpecifierData::ImportSpecifier(is) => {
+                        let imported = self.module_export_name_str(is.imported(self.ast));
+                        let local = self.ast.get_utf8(is.local(self.ast).name(self.ast));
+                        (local, self.intern_cow(imported))
+                    }
+                    ImportDeclarationSpecifierData::ImportDefaultSpecifier(ids) => {
+                        let local = self.ast.get_utf8(ids.local(self.ast).name(self.ast));
+                        (local, self.intern_str("default"))
+                    }
+                    ImportDeclarationSpecifierData::ImportNamespaceSpecifier(ins) => {
+                        let local = self.ast.get_utf8(ins.local(self.ast).name(self.ast));
+                        (local, MODULE_NAME_ALL)
+                    }
+                };
+                if is_source_phase {
+                    continue;
+                }
+                self.module_record.imports.push(ModuleImportEntry {
+                    request,
+                    import_name,
+                });
+                imports.insert(local, (request, import_name));
+            }
+        }
+
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            match self.ast.stmt_data(stmt) {
+                StmtData::ExportNamedDeclaration(exp) => {
+                    if let Some(decl) = exp.declaration(self.ast) {
+                        let mut names = Vec::new();
+                        match self.ast.decl_data(decl) {
+                            DeclData::VariableDeclaration(vd) => {
+                                for id in vd.declarators(self.ast).iter() {
+                                    let d = self.ast.get_node_in_sub_range(id);
+                                    let mut idents = Vec::new();
+                                    self.collect_pat_idents(d.id(self.ast), &mut idents);
+                                    names.extend(idents.into_iter().map(|v| v.name));
+                                }
+                            }
+                            DeclData::Function(f) => {
+                                names.extend(
+                                    f.id(self.ast)
+                                        .map(|id| self.ast.get_utf8(id.name(self.ast))),
+                                );
+                            }
+                            DeclData::Class(c) => {
+                                names.extend(
+                                    c.id(self.ast)
+                                        .map(|id| self.ast.get_utf8(id.name(self.ast))),
+                                );
+                            }
+                            _ => {}
+                        }
+                        for name in names {
+                            let name = self.intern_str(name);
+                            self.module_record.local_exports.push(ModuleLocalExport {
+                                export_name: name,
+                                local_name: name,
+                            });
+                        }
+                    } else if let Some(src_lit) = exp.source(self.ast) {
+                        let spec = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
+                        let request = self.intern_cow(spec);
+                        for id in exp.specifiers(self.ast).iter() {
+                            let sp = self.ast.get_node_in_sub_range(id);
+                            let import_name = self.module_export_name_str(sp.local(self.ast));
+                            let export_name = self.module_export_name_str(sp.exported(self.ast));
+                            let import_name = self.intern_cow(import_name);
+                            let export_name = self.intern_cow(export_name);
+                            self.module_record
+                                .indirect_exports
+                                .push(ModuleIndirectExport {
+                                    export_name,
+                                    request,
+                                    import_name,
+                                });
+                        }
+                    } else {
+                        for id in exp.specifiers(self.ast).iter() {
+                            let sp = self.ast.get_node_in_sub_range(id);
+                            let local = self.module_export_name_str(sp.local(self.ast));
+                            let export_name = self.module_export_name_str(sp.exported(self.ast));
+                            let export_name = self.intern_cow(export_name);
+                            match imports.get(local.as_ref()) {
+                                // A re-export of an imported binding or namespace object
+                                // forwards the binding of the imported module.
+                                Some(&(request, import_name)) => {
+                                    self.module_record.indirect_exports.push(
+                                        ModuleIndirectExport {
+                                            export_name,
+                                            request,
+                                            import_name,
+                                        },
+                                    );
+                                }
+                                _ => {
+                                    let local_name = self.intern_cow(local);
+                                    self.module_record.local_exports.push(ModuleLocalExport {
+                                        export_name,
+                                        local_name,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                StmtData::ExportDefaultDeclaration(exp) => {
+                    let local = match self
+                        .ast
+                        .export_default_declaration_kind_data(exp.declaration(self.ast))
+                    {
+                        ExportDefaultDeclarationKindData::Function(f) => f
+                            .id(self.ast)
+                            .map(|id| self.ast.get_utf8(id.name(self.ast))),
+                        ExportDefaultDeclarationKindData::Class(c) => c
+                            .id(self.ast)
+                            .map(|id| self.ast.get_utf8(id.name(self.ast))),
+                        _ => None,
+                    };
+                    let export_name = self.intern_str("default");
+                    let local_name = self.intern_str(local.unwrap_or("*default*"));
+                    self.module_record.local_exports.push(ModuleLocalExport {
+                        export_name,
+                        local_name,
+                    });
+                }
+                StmtData::ExportAllDeclaration(exp) => {
+                    let spec = self
+                        .ast
+                        .get_wtf8(exp.source(self.ast).value(self.ast))
+                        .to_string_lossy();
+                    let request = self.intern_cow(spec);
+                    if let Some(exported) = exp.exported(self.ast) {
+                        let export_name = self.module_export_name_str(exported);
+                        let export_name = self.intern_cow(export_name);
+                        self.module_record
+                            .indirect_exports
+                            .push(ModuleIndirectExport {
+                                export_name,
+                                request,
+                                import_name: MODULE_NAME_ALL,
+                            });
+                    } else {
+                        self.module_record.star_exports.push(request);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -4961,7 +5152,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let try_depth = self.cur().try_exclusions.len();
         self.cur_mut().try_exclusions.push(Vec::new());
-        self.bind_for_left(fof.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fof.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5123,7 +5314,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             key: idx_reg,
         });
 
-        self.bind_for_left(fin.left(self.ast), item_reg)?;
+        self.bind_for_left_per_iteration(fin.left(self.ast), item_reg)?;
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -5149,6 +5340,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.leave_scope();
         Ok(())
+    }
+
+    /// Binds the head of a `for-in` or `for-of` loop for one iteration. A lexical
+    /// declaration gets new bindings in each iteration, so that closures created in
+    /// the loop body capture the value of their own iteration.
+    fn bind_for_left_per_iteration(
+        &mut self,
+        left: ForStatementLeft<B>,
+        val_reg: u16,
+    ) -> CompileResult {
+        let saved = std::mem::replace(&mut self.cur_mut().in_loop_head, true);
+        let res = self.bind_for_left(left, val_reg);
+        self.cur_mut().in_loop_head = saved;
+        res
     }
 
     fn bind_for_left(&mut self, left: ForStatementLeft<B>, val_reg: u16) -> CompileResult {

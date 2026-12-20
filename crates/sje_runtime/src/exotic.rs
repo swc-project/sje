@@ -356,6 +356,11 @@ pub enum ExoticObject {
     ModuleNamespace(Box<ModuleNamespaceState>),
     /// A `Temporal` object (`Temporal.Duration`, `Temporal.PlainDate`, and so on).
     Temporal(Box<crate::temporal::Temporal>),
+    /// A `Boolean`, `Number`, `String`, `Symbol`, or `BigInt` wrapper object. The value is
+    /// the primitive in its `[[BooleanData]]`, `[[NumberData]]`, `[[StringData]]`,
+    /// `[[SymbolData]]`, or `[[BigIntData]]` internal slot. A `String` wrapper is also a
+    /// String exotic object (ECMA-262 10.4.3) with read-only own index properties.
+    PrimitiveWrapper(JsValue),
 }
 
 /// Forwarding state for an ES Module Namespace exotic object.

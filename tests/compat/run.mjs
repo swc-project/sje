@@ -16,10 +16,7 @@ const cases = {
   'effect-fn': { result: [8, 'invalid amount'], known: schedulerRunner },
   'effect-gen': { result: { id: 42, steps: ['reserve', 'charge'] }, known: schedulerRunner },
   'effect-schema': { result: [{ id: 'abc', count: 2 }, false], known: schedulerRunner },
-  immer: {
-    result: [[{ done: false }], [{ done: true }, { done: false }], true, true],
-    known: "TypeError: Cannot read properties of undefined (reading 'toString')",
-  },
+  immer: { result: [[{ done: false }], [{ done: true }, { done: false }], true, true] },
   lodash: {
     result: { a: [{ team: 'a', n: 3 }, { team: 'a', n: 2 }], b: [{ team: 'b', n: 1 }] },
   },
