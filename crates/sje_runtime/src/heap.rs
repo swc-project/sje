@@ -1337,6 +1337,11 @@ pub struct JsMap {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    /// Number of slots that `clear()` removed from the front of `entries`.
+    ///
+    /// The spec keeps cleared slots as empty entries, so a slot's index in the
+    /// spec's `[[MapData]]` list is `cleared_slots + <index in entries>`.
+    pub cleared_slots: usize,
     pub extra_props: Option<ObjId>,
 }
 
@@ -1459,6 +1464,8 @@ pub struct BuiltinPrototypes {
     pub weak_set_proto: ObjId,
     pub weak_ref_proto: ObjId,
     pub finalization_registry_proto: ObjId,
+    pub disposable_stack_proto: ObjId,
+    pub async_disposable_stack_proto: ObjId,
     pub array_buffer_proto: ObjId,
     pub shared_array_buffer_proto: ObjId,
     pub data_view_proto: ObjId,
@@ -1653,6 +1660,9 @@ pub struct Heap {
     pub protos: BuiltinPrototypes,
     /// The abstract `Iterator` constructor, which only subclasses can construct.
     pub iterator_ctor: Option<ObjId>,
+    /// The intrinsic `%Function.prototype%[@@hasInstance]`, which `instanceof`
+    /// evaluates without a native call.
+    pub function_has_instance: Option<NativeFnId>,
     /// The intrinsic `%Promise%` constructor.
     pub promise_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Promise%[@@species]` accessor.
@@ -1695,6 +1705,18 @@ pub struct Heap {
     /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
     /// GC runs (preventing recycled `ObjId` false hits).
     pub proto_set_version: u64,
+    /// Prototypes without enumerable string keys that `for-in` statements found
+    /// recently, each with its shape ID and the [`Heap::proto_set_version`] at that
+    /// time. A changed shape, version, or dictionary mode makes an entry stale.
+    pub(crate) for_in_empty_protos: [(ObjId, u32, u64); 4],
+    pub(crate) for_in_empty_protos_next: usize,
+    /// Shapes without array index keys that `for-in` statements found recently. A
+    /// shape never changes, so an entry stays valid.
+    pub(crate) for_in_no_index_shapes: [u32; 4],
+    pub(crate) for_in_no_index_shapes_next: usize,
+    /// The first `state` of the `for-in` loop whose keys [`Heap::for_in_keys`] collected
+    /// last. The `ForInHas` instruction reads it at the first key of the loop.
+    pub for_in_initial_state: JsValue,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -1853,6 +1875,8 @@ impl Heap {
         let weak_set_proto = alloc_proto(Some(object_proto));
         let weak_ref_proto = alloc_proto(Some(object_proto));
         let finalization_registry_proto = alloc_proto(Some(object_proto));
+        let disposable_stack_proto = alloc_proto(Some(object_proto));
+        let async_disposable_stack_proto = alloc_proto(Some(object_proto));
         let array_buffer_proto = alloc_proto(Some(object_proto));
         let shared_array_buffer_proto = alloc_proto(Some(object_proto));
         let data_view_proto = alloc_proto(Some(object_proto));
@@ -1962,6 +1986,8 @@ impl Heap {
                 weak_set_proto,
                 weak_ref_proto,
                 finalization_registry_proto,
+                disposable_stack_proto,
+                async_disposable_stack_proto,
                 array_buffer_proto,
                 shared_array_buffer_proto,
                 data_view_proto,
@@ -1973,6 +1999,7 @@ impl Heap {
             },
             object_ctor: None,
             iterator_ctor: None,
+            function_has_instance: None,
             promise_ctor: None,
             promise_species_getter: None,
             promise_then_fn: None,
@@ -1988,6 +2015,12 @@ impl Heap {
             eval_bindings: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
+            for_in_empty_protos: [(ObjId(0), 0, 0); 4],
+            for_in_empty_protos_next: 0,
+            // The empty root shape has no keys, so it is a valid initial entry.
+            for_in_no_index_shapes: [ShapeTable::EMPTY_SHAPE_ID; 4],
+            for_in_no_index_shapes_next: 0,
+            for_in_initial_state: JsValue::TRUE,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -5497,7 +5530,8 @@ impl Heap {
     #[inline(never)]
     fn init_closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         let proto = self.alloc_object();
-        self.set_object_prop(
+        // ECMA-262 10.2.5 MakeConstructor: `constructor` is not enumerable.
+        self.define_non_enumerable_prop(
             proto,
             self.well_known.constructor,
             JsValue::from_func_id(func_id),
@@ -5626,6 +5660,10 @@ impl Heap {
         worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));
         worklist.push(JsValue::from_obj_id(
             self.protos.finalization_registry_proto,
+        ));
+        worklist.push(JsValue::from_obj_id(self.protos.disposable_stack_proto));
+        worklist.push(JsValue::from_obj_id(
+            self.protos.async_disposable_stack_proto,
         ));
         worklist.push(JsValue::from_obj_id(self.protos.array_buffer_proto));
         worklist.push(JsValue::from_obj_id(self.protos.shared_array_buffer_proto));
@@ -5839,6 +5877,13 @@ impl Heap {
                                         worklist.push(fr.cleanup_callback);
                                         for c in &fr.cells {
                                             worklist.push(c.held_value);
+                                        }
+                                    }
+                                    ExoticObject::DisposableStack(ds) => {
+                                        for r in &ds.resources {
+                                            worklist.push(r.value);
+                                            worklist.push(r.method);
+                                            worklist.extend(r.arg);
                                         }
                                     }
                                     ExoticObject::ArrayBuffer(_) => {}

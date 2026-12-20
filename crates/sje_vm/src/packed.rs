@@ -125,6 +125,9 @@ pub(crate) const OP_CHECK_TDZ: u8 = 191;
 /// `ToElemKey`: falls back to the original instruction only when the key is an
 /// object and the base is not `null` or `undefined`.
 pub(crate) const OP_TO_ELEM_KEY: u8 = 200;
+/// `ForInHas` with the state, object, and key registers in `a`, `b`, and `c`, and the
+/// index register in `d`.
+pub(crate) const OP_FOR_IN_HAS: u8 = 230;
 
 /// Escape opcode for cold or wide instructions; dispatched via the default arm.
 pub(crate) const OP_ORIG: u8 = 255;
@@ -1033,6 +1036,21 @@ fn lower_single(
             _ => orig(),
         },
         Instr::GetElem { dst, obj, key } => lower_rrr(OP_GET_ELEM, dst, obj, key, num_regs, pc),
+        Instr::ForInHas {
+            state,
+            obj,
+            key,
+            idx,
+        } => match (
+            fit_reg(state, num_regs),
+            fit_reg(obj, num_regs),
+            fit_reg(key, num_regs),
+        ) {
+            (Some(a), Some(b), Some(c)) if (idx as usize) < num_regs => {
+                PackedInstr::new(OP_FOR_IN_HAS, a, b, c, u32::from(idx))
+            }
+            _ => orig(),
+        },
         Instr::SetElem { obj, key, val } => lower_rrr(OP_SET_ELEM, obj, key, val, num_regs, pc),
         Instr::CallKnown {
             dst,
@@ -1382,7 +1400,6 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetTemplateObject { .. }
         | Instr::GetSuperProp { .. }
         | Instr::AllocPrivateBrand { .. }
-        | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
         | Instr::ThrowReferenceError { .. }
@@ -1419,8 +1436,8 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ObjectKeys { obj: src, .. }
         | Instr::FreezeObject { obj: src }
         | Instr::GetSuperElem { key: src, .. }
-        | Instr::PushWith { obj: src }
-        | Instr::SetWithVar { src, .. }
+        | Instr::EnterWith { obj: src }
+        | Instr::GetWithBinding { obj: src, .. }
         | Instr::Dispose { reg: src, .. }
         | Instr::Return { val: src }
         | Instr::Throw { val: src }
@@ -1474,6 +1491,9 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
         }
+        | Instr::SetWithBinding {
+            obj: lhs, src: rhs, ..
+        }
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
         }
@@ -1520,6 +1540,13 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             ..
         } => reg == lhs || reg == rhs,
 
+        Instr::ForInHas {
+            state,
+            obj,
+            key,
+            idx,
+        } => reg == state || reg == obj || reg == key || reg == idx,
+
         Instr::SetElem { obj, key, val }
         | Instr::SetSuperRef {
             base: obj,
@@ -1565,9 +1592,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         Instr::DynamicImport { spec, opts, .. } | Instr::DynamicImportSource { spec, opts, .. } => {
             reg == spec || (opts != u16::MAX && reg == opts)
         }
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => has_lexical && reg == dst,
+        Instr::ResolveWith { objs, count, .. } => reg_in_range(reg, objs, count),
         Instr::NewArray { start, count, .. } => reg_in_range(reg, start, count),
         Instr::CallKnown {
             args_start, argc, ..
@@ -1673,6 +1698,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ToPropKey { dst, .. }
         | Instr::DeleteElem { dst, .. }
         | Instr::ObjectKeys { dst, .. }
+        | Instr::ForInHas { state: dst, .. }
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
         | Instr::GetSuperProp { dst, .. }
@@ -1701,13 +1727,10 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::DynamicImport { dst, .. }
         | Instr::DynamicImportSource { dst, .. }
         | Instr::LoadImportMeta { dst } => reg == dst,
-        Instr::SetWithVar { handled, .. } => reg == handled,
+        Instr::GetWithBinding { dst, .. } | Instr::ResolveWith { dst, .. } => reg == dst,
         Instr::IterStep {
             dst_val, dst_done, ..
         } => reg == dst_val || reg == dst_done,
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => !has_lexical && reg == dst,
         _ => false,
     }
 }
@@ -1877,7 +1900,6 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetTemplateObject { .. }
         | Instr::GetSuperProp { .. }
         | Instr::AllocPrivateBrand { .. }
-        | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
         | Instr::ThrowReferenceError { .. }
@@ -1914,8 +1936,8 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ObjectKeys { obj: src, .. }
         | Instr::FreezeObject { obj: src }
         | Instr::GetSuperElem { key: src, .. }
-        | Instr::PushWith { obj: src }
-        | Instr::SetWithVar { src, .. }
+        | Instr::EnterWith { obj: src }
+        | Instr::GetWithBinding { obj: src, .. }
         | Instr::Dispose { reg: src, .. }
         | Instr::Return { val: src }
         | Instr::Throw { val: src }
@@ -1969,6 +1991,9 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
         }
+        | Instr::SetWithBinding {
+            obj: lhs, src: rhs, ..
+        }
         | Instr::DeleteElem {
             obj: lhs, key: rhs, ..
         }
@@ -2014,6 +2039,18 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             key: rhs,
             ..
         } => Some(reg_bit(lhs, num_regs)? | reg_bit(rhs, num_regs)?),
+
+        Instr::ForInHas {
+            state,
+            obj,
+            key,
+            idx,
+        } => Some(
+            reg_bit(state, num_regs)?
+                | reg_bit(obj, num_regs)?
+                | reg_bit(key, num_regs)?
+                | reg_bit(idx, num_regs)?,
+        ),
 
         Instr::SetElem { obj, key, val }
         | Instr::SetSuperRef {
@@ -2064,15 +2101,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             }
             Some(m)
         }
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => {
-            if has_lexical {
-                reg_bit(dst, num_regs)
-            } else {
-                Some(0)
-            }
-        }
+        Instr::ResolveWith { objs, count, .. } => range_bits(objs, count, num_regs),
         Instr::NewArray { start, count, .. } => range_bits(start, count, num_regs),
         Instr::CallKnown {
             args_start, argc, ..
@@ -2183,6 +2212,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ToPropKey { dst, .. }
         | Instr::DeleteElem { dst, .. }
         | Instr::ObjectKeys { dst, .. }
+        | Instr::ForInHas { state: dst, .. }
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
         | Instr::GetSuperProp { dst, .. }
@@ -2213,19 +2243,12 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::LoadImportMeta { dst } => reg_bit(dst, num_regs),
 
         Instr::Inc { reg } | Instr::Dec { reg } => reg_bit(reg, num_regs),
-        Instr::SetWithVar { handled, .. } => reg_bit(handled, num_regs),
+        Instr::GetWithBinding { dst, .. } | Instr::ResolveWith { dst, .. } => {
+            reg_bit(dst, num_regs)
+        }
         Instr::IterStep {
             dst_val, dst_done, ..
         } => Some(reg_bit(dst_val, num_regs)? | reg_bit(dst_done, num_regs)?),
-        Instr::GetWithVar {
-            dst, has_lexical, ..
-        } => {
-            if has_lexical {
-                Some(0)
-            } else {
-                reg_bit(dst, num_regs)
-            }
-        }
 
         Instr::SetGlobal { .. }
         | Instr::SetUpval { .. }
@@ -2258,8 +2281,8 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::DefineMethod { .. }
         | Instr::DefinePrivate { .. }
         | Instr::SetPrivate { .. }
-        | Instr::PushWith { .. }
-        | Instr::PopWith
+        | Instr::EnterWith { .. }
+        | Instr::SetWithBinding { .. }
         | Instr::CoerceThis
         | Instr::Dispose { .. }
         | Instr::DeclareGlobals { .. }

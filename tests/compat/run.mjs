@@ -21,10 +21,7 @@ const cases = {
     result: { a: [{ team: 'a', n: 3 }, { team: 'a', n: 2 }], b: [{ team: 'b', n: 1 }] },
   },
   'lodash-compact': { result: [['red', 'blue'], 7] },
-  prettier: {
-    result: 'const f = (x) => ({ n: x + 1 })\n',
-    unsupported: 'Unsupported expression syntax in SJE v1',
-  },
+  prettier: { result: 'const f = (x) => ({ n: x + 1 })\n' },
   rxjs: { result: [[4], true] },
   zod: {
     result: [{ id: 'a', count: 3 }, [[['id'], 'invalid_type'], [['count'], 'too_small']]],

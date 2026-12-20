@@ -444,6 +444,18 @@ pub enum Instr {
         dst: u16,
         obj: u16,
     } = 63,
+    /// Sets `state` to a falsy value when the `for-in` statement over `obj` must skip
+    /// `key`, the key at index `idx` of the array from [`Instr::ObjectKeys`], because
+    /// its property was deleted before the loop reached it, and to a truthy value
+    /// otherwise. The loop keeps no other value in `state`. At the first key (`idx` is
+    /// `0`), the instruction ignores `state` and takes the state that the loop's
+    /// `ObjectKeys` chose.
+    ForInHas {
+        state: u16,
+        obj: u16,
+        key: u16,
+        idx: u16,
+    } = 230,
     /// Sets the `[[Prototype]]` of the ordinary object `obj` to `proto` when `proto` is an
     /// object or `null`. Does nothing for other values.
     SetProto {
@@ -537,21 +549,33 @@ pub enum Instr {
         brand: u16,
         slot_id: u32,
     } = 90,
-    PushWith {
+    /// Replaces the value in `obj` with `ToObject(value)`, the binding object of the object
+    /// environment that a `with` statement creates (ECMA-262 14.11.2 step 2).
+    EnterWith {
         obj: u16,
     } = 91,
-    PopWith = 92,
-    GetWithVar {
+    /// Writes `GetBindingValue(name, S)` of the object environment with the binding object in
+    /// `obj` to `dst` (ECMA-262 9.1.1.2.6), where `S` is the strictness of the function.
+    GetWithBinding {
         dst: u16,
+        obj: u16,
         name: u32,
-        limit: u16,
-        has_lexical: bool,
-    } = 93,
-    SetWithVar {
-        handled: u16,
+    } = 92,
+    /// Performs `SetMutableBinding(name, src, S)` of the object environment with the binding
+    /// object in `obj` (ECMA-262 9.1.1.2.5), where `S` is the strictness of the function.
+    SetWithBinding {
+        obj: u16,
         name: u32,
         src: u16,
-        limit: u16,
+    } = 93,
+    /// Writes to `dst` the first of the `count` binding objects in the registers from `objs`
+    /// whose object environment has a binding for `name` (ECMA-262 9.1.1.2.1 `HasBinding`
+    /// with `withEnvironment` true), or `undefined` if none has one.
+    ResolveWith {
+        dst: u16,
+        name: u32,
+        objs: u16,
+        count: u16,
     } = 94,
     Dispose {
         reg: u16,
