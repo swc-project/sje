@@ -9,13 +9,13 @@ const sje = process.argv[2]
 if (!sje) throw new Error('Usage: node tests/compat/run.mjs <path-to-sje>')
 
 // Keep the Node result explicit so a broken fixture cannot pass on both engines.
-const schedulerRunner = 'ReferenceError: _SchedulerRunner is not defined'
+const missingURL = 'ReferenceError: URL is not defined'
 const cases = {
   'date-fns': { result: ['2024-02-29', 2] },
   'effect-either': { result: [6, 'invalid'] },
-  'effect-fn': { result: [8, 'invalid amount'], known: schedulerRunner },
-  'effect-gen': { result: { id: 42, steps: ['reserve', 'charge'] }, known: schedulerRunner },
-  'effect-schema': { result: [{ id: 'abc', count: 2 }, false], known: schedulerRunner },
+  'effect-fn': { result: [8, 'invalid amount'], known: missingURL },
+  'effect-gen': { result: { id: 42, steps: ['reserve', 'charge'] }, known: missingURL },
+  'effect-schema': { result: [{ id: 'abc', count: 2 }, false], known: missingURL },
   immer: { result: [[{ done: false }], [{ done: true }, { done: false }], true, true] },
   lodash: {
     result: { a: [{ team: 'a', n: 3 }, { team: 'a', n: 2 }], b: [{ team: 'b', n: 1 }] },
