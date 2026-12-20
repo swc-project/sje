@@ -1056,6 +1056,13 @@ struct UsingResource {
     start_pc: u32,
 }
 
+/// Local bindings and `with` scopes that are hidden while a `finally` block is compiled for
+/// a jump out of them. Each local binding keeps its index in `locals`.
+struct HiddenScopes<'a> {
+    locals: Vec<(usize, LocalBinding<'a>)>,
+    withs: Vec<WithScope>,
+}
+
 /// The object environment of a `with` statement (ECMA-262 14.11.2).
 struct WithScope {
     /// Scope depth of the hidden local binding that holds the binding object. A binding
@@ -4297,7 +4304,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             popped.finallies.push(entry);
             let fin_start = self.cur().current_pc();
-            self.compile_block_body(entry.stmts)?;
+            // The `finally` block is lexically outside the scopes that the jump leaves, so
+            // its names must not resolve to their bindings or `with` objects.
+            let hidden = self.hide_scopes_inside(entry.scope_depth);
+            let res = self.compile_block_body(entry.stmts);
+            self.restore_hidden_scopes(hidden);
+            res?;
             let fin_end = self.cur().current_pc();
             let cur = self.cur_mut();
             for ex in &mut cur.try_exclusions[entry.try_depth..] {
@@ -4305,6 +4317,44 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
         Ok(())
+    }
+
+    /// Hides the local bindings and the `with` scopes of the current function that are
+    /// deeper than `depth`, so that code compiled next resolves names as code at `depth`.
+    /// [`Self::restore_hidden_scopes`] makes them visible again.
+    fn hide_scopes_inside(&mut self, depth: u32) -> HiddenScopes<'a> {
+        let cur = self.cur_mut();
+        let mut locals = Vec::new();
+        if cur.locals.iter().any(|b| b.scope_depth > depth) {
+            let mut idx = 0;
+            cur.locals.retain(|b| {
+                let hide = b.scope_depth > depth;
+                if hide {
+                    locals.push((idx, b.clone()));
+                }
+                idx += 1;
+                !hide
+            });
+        }
+        let keep = cur
+            .with_scopes
+            .iter()
+            .position(|w| w.depth > depth)
+            .unwrap_or(cur.with_scopes.len());
+        let withs = cur.with_scopes.split_off(keep);
+        self.active_withs -= withs.len() as u32;
+        HiddenScopes { locals, withs }
+    }
+
+    /// Makes the bindings and `with` scopes that [`Self::hide_scopes_inside`] hid visible
+    /// again.
+    fn restore_hidden_scopes(&mut self, hidden: HiddenScopes<'a>) {
+        self.active_withs += hidden.withs.len() as u32;
+        let cur = self.cur_mut();
+        cur.with_scopes.extend(hidden.withs);
+        for (idx, binding) in hidden.locals {
+            cur.locals.insert(idx, binding);
+        }
     }
 
     fn emit_generator_return_exit(&mut self, ret_reg: u16) {

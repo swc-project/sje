@@ -1677,6 +1677,11 @@ mod tests {
             "const log = []; function f() { try { try { return 1; } catch (e) { log.push('inner-catch'); } } finally { log.push('outer-fin'); throw 'err'; } }\ntry { f(); } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
         );
         assert_eq!(out, "outer-fin,caught:err");
+
+        let out = run_js(
+            "function f() { let x = 1; try { let x = 2; return x; } finally { log = x; } }\nvar log; f(); log;",
+        );
+        assert_eq!(out, "1");
     }
 
     #[test]
@@ -2363,6 +2368,21 @@ mod tests {
         let out =
             run_js("var g; with ({ v: 7 }) { g = function* () { yield v; }; }\ng().next().value;");
         assert_eq!(out, "7");
+
+        let out = run_js(
+            "var x = 1, f; function g() { try { with ({ x: 2 }) { return; } } finally { f = () => x; } }\ng(); f();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "var x = 1, r; L: { try { with ({ x: 2 }) { break L; } } finally { r = x; } }\nr;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "var x = 1, r; function g() { with ({ x: 2 }) { try { return; } finally { r = x; } } }\ng(); r;",
+        );
+        assert_eq!(out, "2");
     }
 
     /// Runs `src` after a `class` declaration `C` built from `body`, and returns the
