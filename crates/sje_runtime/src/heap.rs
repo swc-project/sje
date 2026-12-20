@@ -44,6 +44,12 @@ pub trait JsInvoker {
         args: &[JsValue],
     ) -> JsResult<JsValue>;
 
+    /// Returns whether the code of the closure `fid` is strict mode code, or
+    /// `None` when the engine does not record it.
+    fn closure_is_strict(&self, _heap: &Heap, _fid: FuncId) -> Option<bool> {
+        None
+    }
+
     fn eval_source(&mut self, _heap: &mut Heap, _source: &str) -> JsResult<JsValue> {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",

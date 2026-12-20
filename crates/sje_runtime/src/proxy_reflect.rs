@@ -3159,7 +3159,8 @@ fn reflect_construct(
     res
 }
 
-fn extract_array_like(
+/// `CreateListFromArrayLike(val)` (ECMA-262 §7.3.18) for an argument list.
+pub(crate) fn extract_array_like(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     val: JsValue,
@@ -3172,10 +3173,13 @@ fn extract_array_like(
     if let Some(aid) = val.as_arr_id() {
         return heap.array_read_all(invoker, aid);
     }
-    let k_len = heap.well_known.length;
-    let len_v = heap.get_property_invoker(invoker, val, k_len)?;
-    let len = heap.to_uint32_val(len_v) as usize;
-    let mut out = Vec::with_capacity(len);
+    let len = crate::array_proto::length_of_array_like(heap, invoker, val)?;
+    let Ok(len) = u32::try_from(len) else {
+        return Err(JsError::range_error("Too many arguments in function call"));
+    };
+    let len = len as usize;
+    // Reserve a bounded amount: the elements are read one at a time.
+    let mut out = Vec::with_capacity(len.min(1024));
     let root_mark = heap.temp_roots_mark();
     let res = (|| -> JsResult<()> {
         for i in 0..len {

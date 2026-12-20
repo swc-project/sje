@@ -757,6 +757,72 @@ mod tests {
 
         let result = run_js("typeof Math.abs.toString()");
         assert_eq!(result, "string");
+
+        let result =
+            run_js("class C { #f() {} static g() { return new C().#f.toString(); } }\nC.g()");
+        assert_eq!(result, "function () { [native code] }");
+
+        let result = run_js("({ get a() {} }).__lookupGetter__('a').toString()");
+        assert_eq!(result, "function get a() { [native code] }");
+    }
+
+    #[test]
+    fn function_apply_argument_lists() {
+        let result = run_js("Math.max.apply(null, { length: 2, 0: 3, 1: 7 })");
+        assert_eq!(result, "7");
+
+        let result = run_js(
+            "(function () { return (function (a, b) { return a + b; }).apply(null, arguments); })(1, 2)",
+        );
+        assert_eq!(result, "3");
+
+        let result =
+            run_js("(function () { return arguments.length; }).apply(null, { length: -1 })");
+        assert_eq!(result, "0");
+
+        let result = run_js("(function (a) { return a; }).apply(null, null)");
+        assert_eq!(result, "undefined");
+
+        let result = run_js_err_name("(function () {}).apply(null, 1)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Function.prototype.apply.call({}, null, [])");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
+    fn function_constructor_arguments() {
+        let result = run_js(
+            "let i = 0; const p = { toString() { return 'a' + ++i; } };\nFunction(p, p, 'return a1 + a2;')(1, 2)",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js_err_name("Function({ toString() { throw new RangeError(); } }, '')");
+        assert_eq!(result, "RangeError");
+    }
+
+    #[test]
+    fn function_restricted_properties() {
+        let result = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');\n[d.get === d.set, d.get === Object.getOwnPropertyDescriptor(Function.prototype, 'arguments').get, d.enumerable, d.configurable].join()",
+        );
+        assert_eq!(result, "true,true,false,true");
+
+        let result =
+            run_js("function f() {}\n[f.caller, f.arguments, f.hasOwnProperty('caller')].join()");
+        assert_eq!(result, ",,false");
+
+        let result = run_js_err_name("(function () { 'use strict'; }).caller");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("(() => {}).arguments = 1");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("(function () {}).bind().caller");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Function.prototype.caller");
+        assert_eq!(result, "TypeError");
     }
 
     #[test]
