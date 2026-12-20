@@ -339,7 +339,7 @@ impl<'a> RootFrame<'a> {
             .store(MachMemFlags::trusted(), len, frame, Self::LEN);
     }
 
-    /// Stores the registers to root for a cold loop-back-edge GC safepoint.
+    /// Stores the registers to root for a cold GC safepoint.
     ///
     /// Unlike [`Self::spill`], when the root set is empty and a frame is
     /// linked, this writes `len = 0` so dead objects from earlier spills in the
@@ -4063,6 +4063,7 @@ fn compile_to_cranelift_inner(
                     proto,
                     &direct_ids,
                     &direct_twins,
+                    direct_budgets[proto_id].is_some_and(|budget| budget.poll_calls()),
                     i32_fn_ids[proto_id],
                     cold_fallback,
                     called_in_loop_or_escaped[proto_id],
@@ -8585,6 +8586,7 @@ fn lower_function(
     proto: &FunctionProto,
     fn_ids: &[Option<ClFuncId>],
     direct_twins: &[Option<DirectTwin>],
+    poll_calls: bool,
     i32_twin: Option<ClFuncId>,
     cold_fallback: bool,
     called_in_loop_or_escaped: bool,
@@ -10618,6 +10620,11 @@ fn lower_function(
                 args_start,
                 argc,
             } => {
+                if poll_calls {
+                    let ready = b.create_block();
+                    emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, ready)?;
+                    b.switch_to_block(ready);
+                }
                 let target_proto_fn = &compiled.functions[target_proto as usize];
                 let target_arity = target_proto_fn.arity;
                 if target_proto_fn.upvalues.is_empty()
@@ -11008,7 +11015,7 @@ fn lower_function(
     Ok(())
 }
 
-/// Polls `alloc_since_gc >= gc_threshold` on a loop back-edge, spilling live
+/// Polls `alloc_since_gc >= gc_threshold` at a call or loop back-edge, spilling live
 /// heap roots and calling `sje_rt_gc_safepoint` on a cold path before jumping
 /// to `tgt`.
 fn emit_gc_poll_jump(

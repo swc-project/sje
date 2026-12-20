@@ -828,6 +828,22 @@ mod tests {
     }
 
     #[test]
+    fn direct_call_gc() {
+        let src = "function make() { return { n: 21 }; }\nfunction batch() { make(); make(); make(); return make(); }\nfunction group() { batch(); batch(); batch(); return batch(); }\nfunction run() { const keep = group(); group(); group(); return keep.n + group().n; }\nrun();";
+        let module = compile_source(src, "direct.js").unwrap();
+        let native = vec![true; module.functions.len()];
+        let budgets = dispatch_budget::plan_direct_call_budgets(&module, &native);
+        assert!(budgets.iter().all(Option::is_some));
+        assert!(budgets[0].is_some_and(|budget| budget.poll_calls()));
+        assert!(!helper_dispatch_entry(src, "run"));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(src, 1);
+        assert_eq!(out, "42");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
     fn native_frames_are_gc_roots() {
         // `vmOnly` uses `arguments`, so the VM runs it and collects garbage
         // while native frames hold the only references to `keep`.
