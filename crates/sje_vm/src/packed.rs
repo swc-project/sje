@@ -1064,7 +1064,8 @@ fn lower_single(
                     && (cur_init_regs as usize) <= num_regs
                     && let (Some(a), Ok(c)) = (fit_reg(dst, num_regs), u8::try_from(copy_n))
                 {
-                    let d = (num_regs as u32) | ((cur_init_regs as u32) << 16);
+                    let zero_regs = (cur_init_regs as usize) - copy_n;
+                    let d = (num_regs as u32) | ((zero_regs as u32) << 16);
                     if c == 0 {
                         return PackedInstr::new(OP_CALL_SELF, a, 0, 0, d);
                     }
