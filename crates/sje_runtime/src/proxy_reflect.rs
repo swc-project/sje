@@ -186,6 +186,8 @@ impl Heap {
                 self.temp_roots.truncate(root_len);
                 return res;
             }
+            // The invariant check reads `[[GetOwnProperty]]` of the target.
+            self.module_namespace_evaluate(invoker, toid, Some(key))?;
             return self.validate_ordinary_get_invariant(toid, key, trap_result);
         }
         if let Some(aid) = target.as_arr_id() {

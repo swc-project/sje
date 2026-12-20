@@ -7289,6 +7289,12 @@ mod tests {
         assert_eq!(out, "u");
 
         let out = run_esm(
+            "import defer * as ns from './d.mjs'; new Proxy(ns, { get() { return 1; } }).x; export default globalThis.log;",
+            &[d],
+        );
+        assert_eq!(out, "d");
+
+        let out = run_esm(
             "try { await import('./bad.mjs'); } catch {} let r; try { await import.defer('./bad.mjs'); } catch (e) { r = e.message; } export default r;",
             &[("bad.mjs", "await 0; throw new Error('boom');")],
         );
