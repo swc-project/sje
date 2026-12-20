@@ -3595,25 +3595,31 @@ fn object_proto_property_is_enumerable(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let pkey =
+        heap.to_prop_key_invoker(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     if this_val.is_nullish() {
         return Err(JsError::type_error(
             "Object.prototype.propertyIsEnumerable called on null or undefined",
         ));
     }
+    let root_mark = heap.temp_roots_mark();
+    if let PropKey::Str(s) = pkey {
+        heap.push_temp_root(JsValue::from_str_id(s));
+    }
     let res = heap
-        .get_own_prop_attrs_invoker(invoker, this_val, pkey)?
-        .is_some_and(|a| a.enumerable);
-    Ok(JsValue::from_bool(res))
+        .to_object(this_val)
+        .and_then(|target| heap.get_own_prop_attrs_invoker(invoker, target, pkey));
+    heap.truncate_temp_roots(root_mark);
+    Ok(JsValue::from_bool(res?.is_some_and(|a| a.enumerable)))
 }
 
 fn object_proto_value_of(
-    _: &mut Heap,
+    heap: &mut Heap,
     _: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    Ok(this_val)
+    heap.to_object(this_val)
 }
 
 /// `Object.prototype.toLocaleString`: `Invoke(this, "toString")`.
@@ -3648,13 +3654,10 @@ pub(crate) fn object_proto_to_string(
     if this_val.is_null() {
         return Ok(JsValue::from_str_id(heap.intern("[object Null]")));
     }
-    let tag_sym = heap.well_known_symbols.to_string_tag;
-    let tag_val = heap.get_prop_key_invoker(invoker, this_val, PropKey::Sym(tag_sym))?;
-    if let Some(sid) = tag_val.as_str_id() {
-        let s = format!("[object {}]", heap.get_str(sid));
-        return Ok(JsValue::from_str_id(heap.alloc_string(s)));
-    }
+    // The built-in tag comes first: `IsArray` throws for a revoked proxy before
+    // the `@@toStringTag` getter runs.
     let wrapped = heap.primitive_wrapper_value(this_val);
+    let tag_target = this_val;
     let this_val = match wrapped {
         Some(prim) if prim.is_string() || prim.is_number() || prim.is_bool() => prim,
         _ => this_val,
@@ -3672,18 +3675,10 @@ pub(crate) fn object_proto_to_string(
         "[object Number]"
     } else if this_val.is_bool() {
         "[object Boolean]"
-    } else if this_val.is_bigint() {
-        "[object BigInt]"
-    } else if this_val.is_symbol() {
-        "[object Symbol]"
     } else if heap.is_callable_val(this_val) {
         "[object Function]"
     } else if heap.as_regexp(this_val).is_some() {
         "[object RegExp]"
-    } else if this_val.is_map() {
-        "[object Map]"
-    } else if this_val.is_set() {
-        "[object Set]"
     } else if this_val.is_error()
         || this_val
             .as_obj_id()
@@ -3693,6 +3688,12 @@ pub(crate) fn object_proto_to_string(
     } else {
         "[object Object]"
     };
+    let tag_sym = heap.well_known_symbols.to_string_tag;
+    let tag_val = heap.get_prop_key_invoker(invoker, tag_target, PropKey::Sym(tag_sym))?;
+    if let Some(sid) = tag_val.as_str_id() {
+        let s = format!("[object {}]", heap.get_str(sid));
+        return Ok(JsValue::from_str_id(heap.alloc_string(s)));
+    }
     Ok(JsValue::from_str_id(heap.intern(tag)))
 }
 

@@ -10170,6 +10170,27 @@ mod tests {
 
     #[test]
     fn object_to_string_builtin_tags() {
+        let out = run_js("typeof Object.prototype.valueOf.call(1);");
+        assert_eq!(out, "object");
+
+        let out = run_js_err_name("Object.prototype.valueOf.call(undefined);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const s = Symbol(); ({ [s]: 1 }).propertyIsEnumerable({ [Symbol.toPrimitive]() { return s; } });",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "delete Map.prototype[Symbol.toStringTag]; Object.prototype.toString.call(new Map());",
+        );
+        assert_eq!(out, "[object Object]");
+
+        let out = run_js(
+            "const r = Proxy.revocable([], { get() { r.revoke(); } }); Object.prototype.toString.call(r.proxy);",
+        );
+        assert_eq!(out, "[object Array]");
+
         let out = run_js("Object.prototype.toString.call(Math);");
         assert_eq!(out, "[object Math]");
 
