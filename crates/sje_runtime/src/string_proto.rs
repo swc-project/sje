@@ -830,46 +830,39 @@ fn pad(
             return Ok(JsValue::from_str_id(sid));
         }
         let fill_units = max_len - len as f64;
-        let fill_is_ascii = fill.is_none_or(|f| heap.get_string(f).is_ascii());
-        // A code unit takes one byte in ASCII and at most three bytes otherwise.
-        let unit_bytes = if fill_is_ascii { 1.0 } else { 3.0 };
-        let estimate = heap.get_string(sid).len() as f64 + fill_units * unit_bytes;
-        check_string_bytes(
-            heap,
-            if estimate > MAX_STRING_BYTES as f64 {
-                usize::MAX
-            } else {
-                estimate as usize
-            },
-        )?;
+        // Each code unit takes at least one byte.
+        if fill_units > MAX_STRING_BYTES as f64 {
+            return Err(JsError::range_error("Invalid string length"));
+        }
         let fill_units = fill_units as usize;
+        // The filler is `reps` full copies of the fill string and the first
+        // `rest` code units of one more copy.
         let fill_str = fill.map_or(" ", |f| heap.get_str(f));
-        let mut filler = String::with_capacity(fill_units);
-        if fill_is_ascii {
-            let unit = fill_str.as_bytes();
-            while filler.len() + unit.len() <= fill_units {
-                filler.push_str(fill_str);
-            }
-            filler.push_str(&fill_str[..fill_units - filler.len()]);
+        let fill_ascii = fill.is_none_or(|f| heap.get_string(f).is_ascii());
+        let fill_len = if fill_ascii {
+            fill_str.len()
         } else {
-            let mut units = 0;
-            'outer: loop {
-                for ch in fill_str.chars() {
-                    let w = ch.len_utf16();
-                    if units + w > fill_units {
-                        if units < fill_units {
-                            // The filler ends inside a surrogate pair.
-                            filler.push('\u{FFFD}');
-                        }
-                        break 'outer;
-                    }
-                    filler.push(ch);
-                    units += w;
-                    if units == fill_units {
-                        break 'outer;
-                    }
-                }
-            }
+            utf16_count(fill_str)
+        };
+        let reps = fill_units / fill_len;
+        let rest = fill_units % fill_len;
+        let (tail_end, tail_split) = if fill_ascii {
+            (rest, false)
+        } else {
+            utf16_to_byte(fill_str, rest)
+        };
+        // The exact size of the result in UTF-8. A surrogate pair that the
+        // end splits becomes U+FFFD, which takes 3 bytes.
+        let bytes = heap.get_string(sid).len() as u128
+            + reps as u128 * fill_str.len() as u128
+            + tail_end as u128
+            + if tail_split { 3 } else { 0 };
+        check_string_bytes(heap, usize::try_from(bytes).unwrap_or(usize::MAX))?;
+        let fill_str = fill.map_or(" ", |f| heap.get_str(f));
+        let mut filler = fill_str.repeat(reps);
+        filler.push_str(&fill_str[..tail_end]);
+        if tail_split {
+            filler.push('\u{FFFD}');
         }
         let s = heap.get_str(sid);
         let mut out = String::with_capacity(s.len() + filler.len());

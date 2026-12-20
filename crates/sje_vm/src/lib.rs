@@ -292,6 +292,13 @@ mod tests {
             limits,
         );
         assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(2000));
+
+        let limits = ExecutionLimits {
+            heap_bytes: Some(25_000),
+            ..Default::default()
+        };
+        let (mut vm, mut heap) = limited_vm("'x'.padEnd(10000, '\\u00e9').length", limits);
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(10000));
     }
 
     #[test]
@@ -9863,6 +9870,12 @@ mod tests {
 
         let out = run_js("'abc'.padStart(6, '\\u{1F600}').length");
         assert_eq!(out, "6");
+
+        let out = run_js("'abc'.padStart(8, '\\u{1F600}x') === '\\u{1F600}x\\u{1F600}abc'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'x'.padEnd(5, '\\u00e9') === 'x\\u00e9\\u00e9\\u00e9\\u00e9'");
+        assert_eq!(out, "true");
     }
 
     #[test]
