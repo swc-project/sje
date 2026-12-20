@@ -9428,6 +9428,14 @@ mod tests {
 
         let out = run_js_err_name("(() => arguments)();");
         assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "function f() { return (() => { arguments = [9]; return arguments[0]; })(); }\nf(1);",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js("(() => { arguments = 4; })();\narguments;");
+        assert_eq!(out, "4");
     }
 
     #[test]

@@ -3200,6 +3200,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
 
+        // In an arrow function, `arguments` names the binding of the enclosing non-arrow
+        // function, which reads use too.
+        if name == "arguments"
+            && self.cur().is_arrow
+            && self.fn_stack[..fn_idx]
+                .iter()
+                .rev()
+                .find(|fb| !fb.is_arrow)
+                .is_some_and(|fb| !fb.is_top_level)
+        {
+            let (storage, _) = self
+                .resolve_upvalue_at(fn_idx, name)
+                .expect("an arrow function captures the arguments of its function");
+            self.emit_store_storage(storage, src);
+            return Ok(());
+        }
+
         if (!self.const_globals.is_empty() && self.const_globals.contains(name))
             || (!self.imported_bindings.is_empty() && self.imported_bindings.contains_key(name))
         {
