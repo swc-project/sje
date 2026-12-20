@@ -7218,6 +7218,22 @@ mod tests {
     #[test]
     fn json_reviver_and_proxies() {
         let out = run_js(
+            "const m=new Map(); m.x=1; JSON.stringify(m, function(k,v){return this===m ? v+1 : v})",
+        );
+        assert_eq!(out, r#"{"x":2}"#);
+
+        let out = run_js("class S extends Set { x=1; y=2 } JSON.stringify({s:new S()}, ['s','y'])");
+        assert_eq!(out, r#"{"s":{"y":2}}"#);
+
+        let out = run_js(
+            "const s=new Set(); Object.defineProperty(s,'g',{get(){return 7},enumerable:true}); JSON.stringify(s)",
+        );
+        assert_eq!(out, r#"{"g":7}"#);
+
+        let out = run_js_err("const m=new Map(); m.self=m; JSON.stringify(m)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
             "JSON.stringify(JSON.parse('[1, 2]', function (k, v) { if (k === '0') Object.defineProperty(this, '1', { configurable: false }); return v === 2 ? 22 : v; }));",
         );
         assert_eq!(out, "[1,2]");

@@ -3574,10 +3574,11 @@ fn serialize_json_prop(
                     )))
                 }
             }
-        } else if let Some(oid) = val.as_obj_id() {
-            let keys = match replacer {
-                JsonReplacer::AllowList(list) => list.clone(),
-                _ => {
+        } else {
+            let keys = match (replacer, val.as_obj_id()) {
+                (JsonReplacer::AllowList(list), _) => list.clone(),
+                (_, None) => heap.extra_props_enumerable_keys(val)?,
+                (_, Some(oid)) => {
                     heap.module_namespace_evaluate(invoker, oid, None)?;
                     if heap.is_proxy_obj(oid) {
                         // EnumerableOwnProperties(val, key)
@@ -3631,8 +3632,6 @@ fn serialize_json_prop(
                     pairs.join(&sep)
                 )))
             }
-        } else {
-            Ok(Some("{}".to_owned()))
         };
 
         stack.pop();
