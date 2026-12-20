@@ -5534,6 +5534,16 @@ mod tests {
         assert_eq!(run_js("eval('const x = 1; (() => x)()')"), "1");
 
         assert_eq!(
+            run_js("eval('function f() { return x; } let x = 1; f()')"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js_err("eval('function f() { return x; } f(); let x = 1;')"),
+            "ReferenceError"
+        );
+
+        assert_eq!(
             run_js("(0, eval)('\"use strict\"; var x = 1'); typeof x"),
             "undefined"
         );

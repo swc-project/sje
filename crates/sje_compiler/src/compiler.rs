@@ -2428,6 +2428,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         // Bind the lexical names of eval code before compiling the functions that can
         // reference them, as a function body does.
+        if self.eval_top_scope {
+            self.predeclare_tdz_stmts(body_stmts, false);
+        }
         let mut lexical_stmts = body_stmts.iter();
         let mut bind_lexical_names_before = |this: &mut Self, func: Function<B>| {
             if !this.eval_top_scope {
