@@ -1605,6 +1605,18 @@ mod tests {
     }
 
     #[test]
+    fn unpaired_string_storage() {
+        let mut heap = Heap::new();
+        let high = heap.alloc_utf16(&[0xd83d]);
+        let low = heap.alloc_utf16(&[0xde00]);
+        assert!(!heap.strings_eq(high, low));
+
+        heap.collect_garbage(&[JsValue::from_str_id(high)]);
+        assert_eq!(heap.unpaired_units(high), Some(&[0xd83d][..]));
+        assert_eq!(heap.unpaired_units(low), None);
+    }
+
+    #[test]
     fn regexp_cached_non_ascii_execution_and_gc() {
         fn match_index(heap: &mut Heap, val: JsValue) -> usize {
             let aid = val.as_arr_id().unwrap();
@@ -2008,6 +2020,23 @@ mod tests {
         let utf8_needle = JsValue::from_str_id(heap.alloc_str("token"));
         let res = call_index_of(&mut heap, utf8_hay, &[utf8_needle]);
         assert_eq!(res, JsValue::from_i32(5));
+    }
+
+    #[test]
+    fn string_concat_i32_unpaired() {
+        let mut heap = Heap::new();
+        let high = heap.alloc_utf16(&[0xd83d]);
+        let right = heap.alloc_concat_str_i32(high, -1);
+        assert_eq!(heap.string_units(right), [0xd83d, 45, 49]);
+
+        let right_fast = heap.alloc_concat_str_i32_no_limits(high, -1);
+        assert!(heap.strings_eq(right, right_fast));
+
+        let left = heap.alloc_concat_i32_str(-1, high);
+        assert_eq!(heap.string_units(left), [45, 49, 0xd83d]);
+
+        let left_fast = heap.alloc_concat_i32_str_no_limits(-1, high);
+        assert!(heap.strings_eq(left, left_fast));
     }
 
     #[test]

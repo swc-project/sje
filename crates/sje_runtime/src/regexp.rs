@@ -234,6 +234,7 @@ struct ClassStrings {
 #[derive(Clone, Debug)]
 pub struct CompiledRegExp {
     pub source: String,
+    unpaired_source: Option<Box<[u16]>>,
     pub flags: RegExpFlags,
     root: Node,
     pub num_captures: usize,
@@ -271,10 +272,10 @@ struct CachedUtf16 {
 #[derive(Debug)]
 struct CachedUnicode {
     str_id: StrId,
-    table: Vec<(u32, char)>,
+    table: Vec<(u32, u32)>,
 }
 
-/// Cached UTF-16 code units and `u`/`v`-mode `(u16_offset, char)` table for one non-ASCII string.
+/// Cached UTF-16 code units and `u`/`v`-mode `(u16_offset, code_point)` table for one non-ASCII string.
 #[derive(Debug, Default)]
 pub(crate) struct RegExpInputCache {
     utf16: Option<CachedUtf16>,
@@ -347,30 +348,14 @@ fn build_utf16_units(raw: &str) -> (Vec<u16>, bool) {
     (units, has_surrogates)
 }
 
-fn build_unicode_table(raw: &str) -> Vec<(u32, char)> {
-    let bytes = raw.as_bytes();
-    assert!(bytes.len() <= u32::MAX as usize);
-    let mut table = Vec::with_capacity(bytes.len());
-    let mut u16_pos = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let run = ascii_prefix_len(&bytes[i..]);
-        if run > 0 {
-            let base = u16_pos;
-            table.extend(
-                bytes[i..i + run]
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &b)| ((base + k) as u32, b as char)),
-            );
-            u16_pos += run;
-            i += run;
-            continue;
-        }
-        let ch = raw[i..].chars().next().unwrap();
-        table.push((u16_pos as u32, ch));
-        u16_pos += ch.len_utf16();
-        i += ch.len_utf8();
+fn build_unicode_table(units: &[u16]) -> Vec<(u32, u32)> {
+    assert!(units.len() <= u32::MAX as usize);
+    let mut table = Vec::with_capacity(units.len());
+    let mut offset = 0u32;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let point = decoded.map_or_else(|err| u32::from(err.unpaired_surrogate()), u32::from);
+        table.push((offset, point));
+        offset += if point > 0xffff { 2 } else { 1 };
     }
     table
 }
@@ -385,7 +370,10 @@ fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool
     {
         entry.has_surrogates
     } else {
-        let (units, has_surrogates) = build_utf16_units(heap.get_str(input_sid));
+        let (units, has_surrogates) = match heap.unpaired_units(input_sid) {
+            Some(units) => (units.to_vec(), true),
+            None => build_utf16_units(heap.get_str(input_sid)),
+        };
         heap.regexp_input_cache.utf16 = Some(CachedUtf16 {
             str_id: input_sid,
             units,
@@ -402,7 +390,12 @@ fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool
         {
             return;
         }
-        let table = build_unicode_table(heap.get_str(input_sid));
+        let utf16 = heap
+            .regexp_input_cache
+            .utf16
+            .as_ref()
+            .expect("utf16 cache populated");
+        let table = build_unicode_table(&utf16.units);
         heap.regexp_input_cache.unicode = Some(CachedUnicode {
             str_id: input_sid,
             table,
@@ -463,15 +456,15 @@ fn alloc_heap_input_slice(
     if start >= end {
         return heap.well_known.empty;
     }
-    let (sliced, is_ascii) = {
-        let input = borrow_heap_input(heap, input_sid, need_unicode);
-        (input.slice(start, end), input.is_ascii)
-    };
-    if is_ascii {
-        heap.alloc_string_with_ascii(sliced, true)
-    } else {
-        heap.alloc_string(sliced)
+    let input = borrow_heap_input(heap, input_sid, need_unicode);
+    if let Some(units) = input.units {
+        let slice = &units[start..end];
+        return match String::from_utf16(slice) {
+            Ok(s) => heap.alloc_string(s),
+            Err(_) => heap.alloc_unpaired_string(slice.into()),
+        };
     }
+    heap.alloc_string_with_ascii(input.raw[start..end].to_owned(), true)
 }
 
 /// Borrowed ASCII / UTF-16 / Unicode view of a JS string for zero-copy matching and slicing.
@@ -480,7 +473,7 @@ struct Utf16Input<'a> {
     raw: &'a str,
     is_ascii: bool,
     units: Option<&'a [u16]>,
-    unicode: Option<&'a [(u32, char)]>,
+    unicode: Option<&'a [(u32, u32)]>,
     u16_len: usize,
 }
 
@@ -488,17 +481,6 @@ impl<'a> Utf16Input<'a> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.u16_len
-    }
-
-    #[inline]
-    fn slice(&self, start: usize, end: usize) -> String {
-        if start >= end {
-            return String::new();
-        }
-        match self.units {
-            None => self.raw[start..end].to_owned(),
-            Some(u) => String::from_utf16_lossy(&u[start..end]),
-        }
     }
 }
 
@@ -551,18 +533,54 @@ impl ReplaceOutput {
     }
 
     #[inline]
-    fn into_string(self) -> String {
+    fn allocate(self, heap: &mut Heap) -> StrId {
         match self {
-            Self::Ascii(out) => out,
-            Self::Utf16(units) => String::from_utf16_lossy(&units),
+            Self::Ascii(out) => heap.alloc_string(out),
+            Self::Utf16(units) => heap.alloc_utf16(&units),
         }
     }
 }
 
 impl CompiledRegExp {
     pub fn compile(pattern: &str, flags_str: &str) -> JsResult<Self> {
+        Self::compile_pattern(pattern, None, flags_str)
+    }
+
+    /// RegExpInitialize converts the pattern before flags. Keep its string
+    /// rooted while a user-defined flags conversion can run JavaScript.
+    pub(crate) fn from_values(
+        heap: &mut Heap,
+        inv: &mut dyn JsInvoker,
+        pattern: JsValue,
+        flags: JsValue,
+    ) -> JsResult<Arc<Self>> {
+        let pattern = if pattern.is_undefined() {
+            heap.well_known.empty
+        } else {
+            heap.to_string_checked(inv, pattern)?
+        };
+        let mark = heap.push_gc_root(JsValue::from_str_id(pattern));
+        let flags = if flags.is_undefined() {
+            Ok(heap.well_known.empty)
+        } else {
+            heap.to_string_checked(inv, flags)
+        };
+        heap.truncate_gc_roots(mark);
+        Self::compile_pattern(
+            heap.get_str(pattern),
+            heap.unpaired_units(pattern),
+            heap.get_str(flags?),
+        )
+        .map(Arc::new)
+    }
+
+    fn with_flags(&self, flags: &str) -> JsResult<Arc<Self>> {
+        Self::compile_pattern(&self.source, self.unpaired_source.as_deref(), flags).map(Arc::new)
+    }
+
+    fn compile_pattern(pattern: &str, raw: Option<&[u16]>, flags_str: &str) -> JsResult<Self> {
         let flags = RegExpFlags::parse(flags_str)?;
-        let mut parser = Parser::new(pattern, flags);
+        let mut parser = Parser::new(pattern, raw, flags);
         let root = parser.parse_alt()?;
         if parser.pos < parser.units.len() {
             return Err(JsError::syntax_error("Unmatched ')' in regular expression"));
@@ -573,6 +591,7 @@ impl CompiledRegExp {
             None
         };
         Ok(Self {
+            unpaired_source: raw.map(Into::into),
             source: if pattern.is_empty() {
                 "(?:)".to_owned()
             } else {
@@ -604,7 +623,7 @@ impl CompiledRegExp {
             let (units, has_surrogates) = build_utf16_units(input);
             units_buf = units;
             let unicode = if need_unicode && has_surrogates {
-                unicode_buf = build_unicode_table(input);
+                unicode_buf = build_unicode_table(&units_buf);
                 Some(unicode_buf.as_slice())
             } else {
                 None
@@ -800,11 +819,14 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(pattern: &str, flags: RegExpFlags) -> Self {
-        let units: Vec<u32> = if flags.unicode || flags.unicode_sets {
-            pattern.chars().map(u32::from).collect()
-        } else {
-            pattern.encode_utf16().map(u32::from).collect()
+    fn new(pattern: &str, raw: Option<&[u16]>, flags: RegExpFlags) -> Self {
+        let units: Vec<u32> = match (raw, flags.unicode || flags.unicode_sets) {
+            (None, true) => pattern.chars().map(u32::from).collect(),
+            (None, false) => pattern.encode_utf16().map(u32::from).collect(),
+            (Some(raw), false) => raw.iter().copied().map(u32::from).collect(),
+            (Some(raw), true) => char::decode_utf16(raw.iter().copied())
+                .map(|r| r.map_or_else(|err| u32::from(err.unpaired_surrogate()), u32::from))
+                .collect(),
         };
         let (total_captures, has_named_groups) = scan_capture_groups(&units, flags.unicode_sets);
         Self {
@@ -1768,7 +1790,7 @@ impl Parser {
 enum InputChars<'a> {
     Ascii(&'a [u8]),
     Utf16(&'a [u16]),
-    Unicode(&'a [(u32, char)]),
+    Unicode(&'a [(u32, u32)]),
 }
 
 impl<'a> InputChars<'a> {
@@ -1786,7 +1808,7 @@ impl<'a> InputChars<'a> {
         match self {
             Self::Ascii(b) => b[idx] as u32,
             Self::Utf16(u) => u[idx] as u32,
-            Self::Unicode(v) => v[idx].1 as u32,
+            Self::Unicode(v) => v[idx].1,
         }
     }
 
@@ -3432,6 +3454,16 @@ impl Heap {
         Ok(self.alloc_regexp_compiled(compiled))
     }
 
+    /// Allocates a RegExp from a heap string that may contain lone surrogates.
+    pub fn alloc_regexp_string(&mut self, pattern: StrId, flags: &str) -> JsResult<ObjId> {
+        let compiled = CompiledRegExp::compile_pattern(
+            self.get_str(pattern),
+            self.unpaired_units(pattern),
+            flags,
+        )?;
+        Ok(self.alloc_regexp_compiled(Arc::new(compiled)))
+    }
+
     /// Allocates a `RegExp` object wrapping an already-compiled pattern.
     pub fn alloc_regexp_compiled(&mut self, compiled: Arc<CompiledRegExp>) -> ObjId {
         let proto = self.protos.regexp_proto;
@@ -4070,8 +4102,17 @@ fn regexp_get_source(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     if let Some(re) = heap.as_regexp(this_val) {
-        let escaped = escape_regexp_pattern(&re.source);
-        return Ok(JsValue::from_str_id(heap.alloc_string(escaped)));
+        let sid = match &re.unpaired_source {
+            Some(units) => heap.alloc_utf16(&escape_regexp_pattern(units.iter().copied())),
+            None if !re
+                .source
+                .contains(['/', '\n', '\r', '\u{2028}', '\u{2029}']) =>
+            {
+                heap.alloc_str(&re.source)
+            }
+            None => heap.alloc_utf16(&escape_regexp_pattern(re.source.encode_utf16())),
+        };
+        return Ok(JsValue::from_str_id(sid));
     }
     if this_val.as_obj_id() == Some(heap.protos.regexp_proto) {
         return Ok(JsValue::from_str_id(heap.intern("(?:)")));
@@ -4081,43 +4122,38 @@ fn regexp_get_source(
     ))
 }
 
-/// EscapeRegExpPattern: returns `source` in a form that parses as a RegExp literal body.
-fn escape_regexp_pattern(source: &str) -> String {
-    if source.is_empty() {
-        return "(?:)".to_owned();
-    }
-    let mut out = String::with_capacity(source.len());
+/// EscapeRegExpPattern leaves lone surrogates and existing escapes intact.
+fn escape_regexp_pattern(source: impl Iterator<Item = u16>) -> Vec<u16> {
+    let mut out = Vec::with_capacity(source.size_hint().0);
     let mut in_class = false;
-    let mut chars = source.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                out.push('\\');
-                if let Some(next) = chars.next() {
-                    match next {
-                        '\n' => out.push('n'),
-                        '\r' => out.push('r'),
-                        '\u{2028}' => out.push_str("u2028"),
-                        '\u{2029}' => out.push_str("u2029"),
-                        _ => out.push(next),
-                    }
-                }
+    let mut escaped = false;
+    for unit in source {
+        let ch = char::from_u32(u32::from(unit));
+        let line_escape = match ch {
+            Some('\n') => Some("n"),
+            Some('\r') => Some("r"),
+            Some('\u{2028}') => Some("u2028"),
+            Some('\u{2029}') => Some("u2029"),
+            _ => None,
+        };
+        if let Some(text) = line_escape {
+            if !escaped {
+                out.push(u16::from(b'\\'));
             }
-            '/' if !in_class => out.push_str("\\/"),
-            '[' => {
-                in_class = true;
-                out.push(ch);
-            }
-            ']' => {
-                in_class = false;
-                out.push(ch);
-            }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
+            out.extend(text.encode_utf16());
+            escaped = false;
+            continue;
         }
+        if !escaped {
+            match ch {
+                Some('/') if !in_class => out.push(u16::from(b'\\')),
+                Some('[') => in_class = true,
+                Some(']') => in_class = false,
+                _ => {}
+            }
+        }
+        escaped = !escaped && ch == Some('\\');
+        out.push(unit);
     }
     out
 }
@@ -4187,14 +4223,13 @@ fn regexp_ctor(
         // `IsRegExp` and `Get(pattern, "constructor")` can call
         // `RegExp.prototype.compile`, so read the source after them.
         let (p, f) = if let Some(re) = heap.as_regexp(p_arg) {
-            if f_arg.is_undefined() {
-                let flags = re.flags.canonical_string();
-                return alloc_regexp_value(heap, &re.source, &flags);
-            }
-            let source = re.source.clone();
-            let sid = heap.to_string_checked(invoker, f_arg)?;
-            let flags = heap.get_str(sid).to_owned();
-            return alloc_regexp_value(heap, &source, &flags);
+            let compiled = if f_arg.is_undefined() {
+                re
+            } else {
+                let sid = heap.to_string_checked(invoker, f_arg)?;
+                re.with_flags(heap.get_str(sid))?
+            };
+            return Ok(JsValue::from_obj_id(heap.alloc_regexp_compiled(compiled)));
         } else if pattern_is_regexp {
             let k_source = heap.intern("source");
             let p = heap.get_property_invoker(invoker, p_arg, k_source)?;
@@ -4210,30 +4245,11 @@ fn regexp_ctor(
         } else {
             (p_arg, f_arg)
         };
-        let pattern = to_string_or_empty(heap, invoker, p)?;
-        let flags = to_string_or_empty(heap, invoker, f)?;
-        alloc_regexp_value(heap, &pattern, &flags)
+        let compiled = CompiledRegExp::from_values(heap, invoker, p, f)?;
+        Ok(JsValue::from_obj_id(heap.alloc_regexp_compiled(compiled)))
     })();
     heap.truncate_temp_roots(mark);
     res
-}
-
-/// `ToString(v)`, or the empty string if `v` is `undefined`.
-fn to_string_or_empty(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    v: JsValue,
-) -> JsResult<String> {
-    if v.is_undefined() {
-        return Ok(String::new());
-    }
-    let sid = heap.to_string_checked(invoker, v)?;
-    Ok(heap.get_str(sid).to_owned())
-}
-
-/// Allocates a RegExp object and returns it as a value.
-fn alloc_regexp_value(heap: &mut Heap, pattern: &str, flags: &str) -> JsResult<JsValue> {
-    Ok(JsValue::from_obj_id(heap.alloc_regexp(pattern, flags)?))
 }
 
 /// ES2025 `RegExp.escape(S)` escaping regex syntax characters and initial ASCII alphanumerics.
@@ -4290,11 +4306,17 @@ fn regexp_to_string(
     let flg_res = heap.get_property_invoker(invoker, this_val, k_flg);
     heap.truncate_gc_roots(root_mark);
     let flg_v = flg_res?;
-    let s1 = heap.value_to_string(src_v);
-    let s2 = heap.value_to_string(flg_v);
-    Ok(JsValue::from_str_id(
-        heap.alloc_string(format!("/{s1}/{s2}")),
-    ))
+    let src = heap.to_js_string(src_v);
+    let flags = heap.to_js_string(flg_v);
+    if heap.unpaired_units(src).is_some() || heap.unpaired_units(flags).is_some() {
+        let mut out = vec![u16::from(b'/')];
+        out.extend(heap.string_units(src));
+        out.push(u16::from(b'/'));
+        out.extend(heap.string_units(flags));
+        return Ok(JsValue::from_str_id(heap.alloc_utf16(&out)));
+    }
+    let text = format!("/{}/{}", heap.get_str(src), heap.get_str(flags));
+    Ok(JsValue::from_str_id(heap.alloc_string(text)))
 }
 
 fn build_match_array(
@@ -4791,16 +4813,17 @@ pub fn regexp_sym_replace(
             Some(sid)
         };
         match heap.pristine_regexp(this_val) {
-            Some(compiled) => {
+            // The fast template parser reads UTF-8. Use GetSubstitution on
+            // exact code units when the template contains a lone surrogate.
+            Some(compiled) if repl_sid.is_none_or(|sid| heap.unpaired_units(sid).is_none()) => {
                 let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
                 let repl_str = repl_sid.map(|sid| heap.get_str(sid).to_owned());
                 sym_replace_fast(
                     heap, invoker, re_oid, &compiled, input_sid, repl_val, repl_str,
                 )
             }
-            None => {
-                let template: Option<Vec<u16>> =
-                    repl_sid.map(|sid| heap.get_str(sid).encode_utf16().collect());
+            _ => {
+                let template = repl_sid.map(|sid| heap.string_units(sid));
                 regexp_protocol::sym_replace(
                     heap,
                     invoker,
@@ -4910,7 +4933,16 @@ fn sym_replace_fast(
             }
             let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
             let rsid = heap.to_string_checked(invoker, r)?;
-            out.push_str(heap.get_str(rsid));
+            if let Some(units) = heap.unpaired_units(rsid) {
+                if let ReplaceOutput::Ascii(prefix) = &out {
+                    out = ReplaceOutput::Utf16(prefix.encode_utf16().collect());
+                }
+                if let ReplaceOutput::Utf16(buf) = &mut out {
+                    buf.extend_from_slice(units);
+                }
+            } else {
+                out.push_str(heap.get_str(rsid));
+            }
             last_end = eu;
         }
         ensure_heap_input_cache(heap, input_sid, full_unicode);
@@ -4937,7 +4969,7 @@ fn sym_replace_fast(
         }
         out.push_input_slice(&u16_input, last_end, u16_input.len());
     }
-    Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
+    Ok(JsValue::from_str_id(out.allocate(heap)))
 }
 
 fn expand_replacement_template(
@@ -5050,8 +5082,9 @@ pub fn regexp_sym_split(
                 if !flags.sticky {
                     new_flags.push('y');
                 }
-                let splitter =
-                    JsValue::from_obj_id(heap.alloc_regexp(&compiled.source, &new_flags)?);
+                let splitter = JsValue::from_obj_id(
+                    heap.alloc_regexp_compiled(compiled.with_flags(&new_flags)?),
+                );
                 heap.temp_roots.push(splitter);
                 regexp_protocol::split_with_splitter(
                     heap,

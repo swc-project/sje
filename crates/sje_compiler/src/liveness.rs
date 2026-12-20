@@ -140,6 +140,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
+        | Instr::NewRegExpUtf16 { .. }
         | Instr::ImportModule { .. }
         | Instr::LoadImportMeta { .. }
         | Instr::Nop => false,
@@ -474,6 +475,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Yield { dst, .. }
         | Instr::Await { dst, .. }
         | Instr::NewRegExp { dst, .. }
+        | Instr::NewRegExpUtf16 { dst, .. }
         | Instr::ImportModule { dst, .. }
         | Instr::DynamicImport { dst, .. }
         | Instr::DynamicImportSource { dst, .. }

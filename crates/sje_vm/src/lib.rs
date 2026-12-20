@@ -4346,6 +4346,12 @@ mod tests {
 
     #[test]
     fn map_and_set_constructors() {
+        let out = run_js(r"new Map([['\ud83d',1],['\ude00',2]]).get('😀'.charAt(0))");
+        assert_eq!(out, "1");
+
+        let out = run_js(r"new Set([...'😀'.match(/./g), '\ud83d', '�']).size");
+        assert_eq!(out, "3");
+
         let out = run_js_err_name("Map();");
         assert_eq!(out, "TypeError");
 
@@ -4703,6 +4709,24 @@ mod tests {
 
     #[test]
     fn regexp_constructor_pattern() {
+        let out = run_js(r"new RegExp('😀'.charAt(0)).test('\ud83d')");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"new RegExp(RegExp('\ud83d'), 'u').test('�')");
+        assert_eq!(out, "false");
+
+        let out = run_js(r"new RegExp('/\ud83d\n').source === '\\/\ud83d\\n'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"String(new RegExp('\ud83d')) === '/\ud83d/'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"/x/.compile('\ude00').test('\ude00')");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"'😀'.search('\ude00')");
+        assert_eq!(out, "1");
+
         assert_eq!(run_js("const re = /a/; RegExp(re) === re"), "true");
 
         assert_eq!(run_js("const re = /a/; new RegExp(re) === re"), "false");
@@ -4784,6 +4808,63 @@ mod tests {
 
     #[test]
     fn regexp_matching_and_string_methods() {
+        let out = run_js(r"(0,eval)('/' + '\udc00' + '/').source === '\udc00'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"eval('/' + '\ud800' + '/').source === '\ud800'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"eval('/a\\' + '\ud800' + '/').test('a\ud800')");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"'use strict'; eval('/�' + '\ud800' + '/u').test('�\ud800')");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"'😀'.match(/./)[0] === '\ud83d'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r#"eval("'a\\ude00'").charCodeAt(1)"#);
+        assert_eq!(out, "56832");
+
+        let out = run_js(r"/\uD83D/u.test('😀'.match(/./)[0])");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"/\uFFFD/u.test('😀'.match(/./)[0])");
+        assert_eq!(out, "false");
+
+        let out = run_js(r"/😀\uD83D/v.test('😀' + '😀'.match(/./)[0])");
+        assert_eq!(out, "true");
+
+        let out = run_js("'x'.replace(/x/, '$&' + '😀'.match(/./)[0]).charCodeAt(1)");
+        assert_eq!(out, "55357");
+
+        let out =
+            run_js("let r=/x/; r.exec=r.exec; 'x'.replace(r,'😀'.match(/./)[0]).charCodeAt()");
+        assert_eq!(out, "55357");
+
+        let out = run_js(r"'😀'.replace(/[\s\S]/g, c => c) === '😀'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'😀'.match(/./g).map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("'😀'.split(/(?:)/).map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("[...'😀'.matchAll(/(.)/g)].map(m => m[1].charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("String.fromCharCode(0xd83d) + String.fromCharCode(0xde00) === '😀'");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "const c = /./.exec('😀')[0]; [c.isWellFormed(), c === c.toWellFormed()].join()",
+        );
+        assert_eq!(out, "false,false");
+
+        let out = run_js("'😀'.match(/./gu)[0] === '😀'");
+        assert_eq!(out, "true");
+
         assert_eq!(run_js("/(?i:a(?s:b.c))/.test('aB\\nC')"), "true");
 
         assert_eq!(run_js("/(?i:a(?-i:b)c)/.test('AbC')"), "true");
@@ -6977,6 +7058,12 @@ mod tests {
         );
         assert_eq!(out, "a%20b%26c%3D%ED%95%9C|a b&c=한|https://ex.com/a b?x=1");
 
+        let out = run_js("decodeURI(String.fromCharCode(0xd800)).charCodeAt(0)");
+        assert_eq!(out, "55296");
+
+        let out = run_js("decodeURIComponent('%2F' + String.fromCharCode(0xdc00)).charCodeAt(1)");
+        assert_eq!(out, "56320");
+
         let out = run_js("decodeURI('%C3%A9%2F');");
         assert_eq!(out, "é%2F");
 
@@ -7159,6 +7246,19 @@ mod tests {
 
     #[test]
     fn json_unicode_escapes() {
+        let result = run_js(r"JSON.stringify('😀'.charAt(0))");
+        assert_eq!(result, r#""\ud83d""#);
+
+        let result =
+            run_js(r"JSON.parse(JSON.stringify({'\ud800':'\udc00'}))['\ud800'] === '\udc00'");
+        assert_eq!(result, "true");
+
+        let result = run_js(r"JSON.stringify({'\ud800':1,'\udc00':2}, ['\udc00'])");
+        assert_eq!(result, r#"{"\udc00":2}"#);
+
+        let result = run_js(r#"JSON.parse('"\ud800"', (k,v,c) => c.source.charCodeAt(1))"#);
+        assert_eq!(result, "55296");
+
         let result = run_js("JSON.parse('\"\\\\uD83D\\\\uDE00\"') === '😀'");
         assert_eq!(result, "true");
 
@@ -8582,6 +8682,12 @@ mod tests {
 
     #[test]
     fn object_own_property_reflection() {
+        let out = run_js("let [a,b]='😀'.match(/./g); Object.keys({[a]:1,[b]:2,'�':3}).length");
+        assert_eq!(out, "3");
+
+        let out = run_js("let a='😀'.match(/./)[0]; ({[a]:1})['😀'.match(/./)[0]]");
+        assert_eq!(out, "1");
+
         let out =
             run_js("const o = { z: 1, a: 2, 1: 3 }; o[0] = 4; o['-1'] = 5; Object.keys(o).join();");
         assert_eq!(out, "0,1,z,a,-1");

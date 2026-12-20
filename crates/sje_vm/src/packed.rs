@@ -1491,6 +1491,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
+        | Instr::NewRegExpUtf16 { .. }
         | Instr::ImportModule { .. }
         | Instr::LoadImportMeta { .. }
         | Instr::Nop => Some(0),
@@ -1839,6 +1840,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Yield { dst, .. }
         | Instr::Await { dst, .. }
         | Instr::NewRegExp { dst, .. }
+        | Instr::NewRegExpUtf16 { dst, .. }
         | Instr::ImportModule { dst, .. }
         | Instr::DynamicImport { dst, .. }
         | Instr::DynamicImportSource { dst, .. }

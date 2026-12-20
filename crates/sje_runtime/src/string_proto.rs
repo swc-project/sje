@@ -171,9 +171,8 @@ fn code_unit_at(s: &JsString, idx: usize) -> Option<u16> {
 }
 
 /// Allocates the code units `start..end` of `sid`, which must satisfy
-/// `start < end <= length`. A surrogate pair that the range splits gives
-/// U+FFFD for its half, because a string cannot hold a lone surrogate.
-fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: usize) -> StrId {
+/// 0 <= start < end <= length.
+pub(crate) fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: usize) -> StrId {
     let js = heap.get_string(sid);
     if js.is_ascii() {
         if start == 0 && end == js.len() {
@@ -182,24 +181,21 @@ fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: usize) -> S
         let out = js.as_str()[start..end].to_owned();
         return heap.alloc_string_with_ascii(out, true);
     }
+    if let Some(units) = heap.unpaired_units(sid) {
+        let slice = units[start..end].to_vec();
+        return heap.alloc_utf16(&slice);
+    }
     let s = js.as_str();
-    let (mut b_start, start_split) = utf16_to_byte(s, start);
+    let (b_start, start_split) = utf16_to_byte(s, start);
     let (b_end, end_split) = utf16_to_byte(s, end);
-    if b_start == 0 && b_end == s.len() && !start_split && !end_split {
+    if start_split || end_split {
+        let units: Vec<_> = s.encode_utf16().skip(start).take(end - start).collect();
+        return heap.alloc_utf16(&units);
+    }
+    if b_start == 0 && b_end == s.len() {
         return sid;
     }
-    let mut out = String::new();
-    if start_split {
-        out.push('\u{FFFD}');
-        b_start += 4;
-    }
-    if b_start < b_end {
-        out.push_str(&s[b_start..b_end]);
-    }
-    if end_split {
-        out.push('\u{FFFD}');
-    }
-    heap.alloc_string(out)
+    heap.alloc_string(s[b_start..b_end].to_owned())
 }
 
 /// `StringIndexOf(hay, needle, from)` for a `from` of at most the length of `hay`.
@@ -315,6 +311,11 @@ pub(crate) fn char_code_at(
         if pos < 0.0 || pos >= u32::MAX as f64 {
             return JsValue::NAN;
         }
+        if let Some(units) = heap.unpaired_units(sid) {
+            return units
+                .get(pos as usize)
+                .map_or(JsValue::NAN, |&u| JsValue::from_i32(i32::from(u)));
+        }
         code_unit_at(heap.get_string(sid), pos as usize)
             .map_or(JsValue::NAN, |u| JsValue::from_i32(i32::from(u)))
     };
@@ -343,6 +344,13 @@ pub(crate) fn code_point_at(
             return Ok(JsValue::UNDEFINED);
         }
         let pos = pos as usize;
+        if let Some(units) = heap.unpaired_units(sid) {
+            let cp = char::decode_utf16(units[pos..].iter().copied())
+                .next()
+                .unwrap()
+                .map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from);
+            return Ok(JsValue::from_i32(cp as i32));
+        }
         if js.is_ascii() {
             return Ok(JsValue::from_i32(i32::from(js.as_bytes()[pos])));
         }
@@ -858,12 +866,24 @@ fn pad(
             + tail_end as u128
             + if tail_split { 3 } else { 0 };
         check_string_bytes(heap, usize::try_from(bytes).unwrap_or(usize::MAX))?;
+        if tail_split
+            || heap.unpaired_units(sid).is_some()
+            || fill.is_some_and(|f| heap.unpaired_units(f).is_some())
+        {
+            let filler = fill.map_or_else(|| vec![32], |f| heap.string_units(f));
+            let mut units = Vec::with_capacity(len + fill_units);
+            if !at_start {
+                units.extend(heap.string_units(sid));
+            }
+            units.extend(filler.iter().copied().cycle().take(fill_units));
+            if at_start {
+                units.extend(heap.string_units(sid));
+            }
+            return Ok(JsValue::from_str_id(heap.alloc_utf16(&units)));
+        }
         let fill_str = fill.map_or(" ", |f| heap.get_str(f));
         let mut filler = fill_str.repeat(reps);
         filler.push_str(&fill_str[..tail_end]);
-        if tail_split {
-            filler.push('\u{FFFD}');
-        }
         let s = heap.get_str(sid);
         let mut out = String::with_capacity(s.len() + filler.len());
         if at_start {
@@ -897,8 +917,7 @@ pub(crate) fn pad_end(
     pad(heap, inv, this, args, "padEnd", false)
 }
 
-/// `String.prototype.isWellFormed()`. A string cannot hold a lone surrogate,
-/// so every string is well formed.
+/// `String.prototype.isWellFormed()`.
 pub(crate) fn is_well_formed(
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -906,13 +925,12 @@ pub(crate) fn is_well_formed(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     rooted(heap, inv, |heap, inv| {
-        this_str(heap, inv, this, "isWellFormed")?;
-        Ok(JsValue::TRUE)
+        let sid = this_str(heap, inv, this, "isWellFormed")?;
+        Ok(JsValue::from_bool(heap.unpaired_units(sid).is_none()))
     })
 }
 
-/// `String.prototype.toWellFormed()`. A string cannot hold a lone surrogate,
-/// so the result is `ToString(this)`.
+/// `String.prototype.toWellFormed()`.
 pub(crate) fn to_well_formed(
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -921,6 +939,11 @@ pub(crate) fn to_well_formed(
 ) -> JsResult<JsValue> {
     rooted(heap, inv, |heap, inv| {
         let sid = this_str(heap, inv, this, "toWellFormed")?;
+        if heap.unpaired_units(sid).is_some() {
+            return Ok(JsValue::from_str_id(
+                heap.alloc_string(heap.get_str(sid).to_owned()),
+            ));
+        }
         Ok(JsValue::from_str_id(sid))
     })
 }

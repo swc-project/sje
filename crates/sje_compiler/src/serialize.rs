@@ -84,6 +84,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
                 ConstValue::Null => w.write_u8(4),
                 ConstValue::Undefined => w.write_u8(5),
                 ConstValue::BigInt(idx) => w.write_op_u32(6, idx),
+                ConstValue::Utf16(idx) => w.write_op_u32(7, idx),
             }
         }
 
@@ -308,6 +309,18 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         }
         constants
     };
+
+    for constant in &constants {
+        if let ConstValue::Utf16(index) = *constant
+            && !strings.get(index as usize).is_some_and(|hex| {
+                !hex.is_empty()
+                    && hex.len().is_multiple_of(4)
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err(DecodeErr::InvalidUtf16Literal);
+        }
+    }
 
     let fn_count = cur.read_u32()? as usize;
     if cur.rest.len() / FUNC_MIN_BYTES < fn_count {
@@ -846,7 +859,7 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 14] = [
+const HIGH_OPCODES: [u8; 15] = [
     180, 181, // Global declarations and `delete` of global bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
@@ -855,6 +868,7 @@ const HIGH_OPCODES: [u8; 14] = [
     211, // Defer phase `import()`.
     220, // `super()` in an arrow function.
     230, // `for-in` key checks.
+    240, // RegExp literal with an exact UTF-16 pattern.
     250, // `new` with spread arguments.
 ];
 
@@ -936,7 +950,7 @@ macro_rules! dispatch_op_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
             _ => $invalid,
         }
     };
@@ -983,7 +997,7 @@ macro_rules! dispatch_le_decode_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
             _ => $invalid,
         }
     }};
@@ -1449,6 +1463,7 @@ const _: () = {
             Instr::Yield { dst, val } => check_u16x2(&instr, 101, dst, val),
             Instr::Await { dst, val } => check_u16x2(&instr, 102, dst, val),
             Instr::NewRegExp { .. } => check_rare(instr, 103),
+            Instr::NewRegExpUtf16 { .. } => check_rare(instr, 240),
             Instr::ImportModule { .. } => check_rare(instr, 104),
             Instr::DynamicImport { dst, spec, opts } => check_u16x3(&instr, 105, dst, spec, opts),
             Instr::DynamicImportSource { dst, spec, opts } => {
@@ -1921,6 +1936,11 @@ const _: () = {
             key: 0,
             idx: 0,
         },
+        Instr::NewRegExpUtf16 {
+            dst: 0,
+            pattern: 0,
+            flags: 0,
+        },
         Instr::ConstructSpread {
             dst: 0,
             callee: 0,
@@ -2284,12 +2304,18 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
                 dst: a,
                 pattern,
                 flags,
+            }
+            | Instr::NewRegExpUtf16 {
+                dst: a,
+                pattern,
+                flags,
             } => {
-                write_le_u64(
-                    dst,
-                    0,
-                    103u64 | ((a as u64) << 8) | ((pattern as u64) << 24),
-                );
+                let op = if matches!(instr, Instr::NewRegExpUtf16 { .. }) {
+                    240
+                } else {
+                    103
+                };
+                write_le_u64(dst, 0, op | ((a as u64) << 8) | ((pattern as u64) << 24));
                 write_le_u32(dst, 7, flags);
                 11
             }
@@ -2356,6 +2382,10 @@ unsafe fn decode_const_into(buf: &[u8; MAX_CONST_BYTES], dst: *mut ConstValue) -
         5 => emit!(ConstValue::Undefined, 1),
         6 => emit!(
             ConstValue::BigInt(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
+            5
+        ),
+        7 => emit!(
+            ConstValue::Utf16(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
             5
         ),
         _ => 0,
@@ -2566,6 +2596,14 @@ unsafe fn decode_rare_instr_into(
         ),
         103 => (
             Instr::NewRegExp {
+                dst: read_u16_at(buf, 1),
+                pattern: read_u32_at(buf, 3),
+                flags: read_u32_at(buf, 7),
+            },
+            nz!(11),
+        ),
+        240 => (
+            Instr::NewRegExpUtf16 {
                 dst: read_u16_at(buf, 1),
                 pattern: read_u32_at(buf, 3),
                 flags: read_u32_at(buf, 7),
@@ -3215,6 +3253,7 @@ enum DecodeErr {
     InvalidMagic,
     UnsupportedVersion(u32),
     InvalidUtf8,
+    InvalidUtf16Literal,
     UnknownConstTag(u8),
     UnknownOpcode(u8),
 }
@@ -3229,6 +3268,7 @@ impl DecodeErr {
             Self::UnsupportedVersion(version) => {
                 format!("unsupported .sjec format version {version}")
             }
+            Self::InvalidUtf16Literal => "invalid UTF-16 literal in .sjec constant pool".to_owned(),
             Self::InvalidUtf8 => "invalid UTF-8 in .sjec string pool".to_owned(),
             Self::UnknownConstTag(tag) => format!("unknown constant tag {tag}"),
             Self::UnknownOpcode(op) => format!("unknown instruction opcode {op}"),
@@ -5458,10 +5498,10 @@ mod tests {
         let res = decode_rejection(&module_with_const_tag(99));
         assert_eq!(res, (Err(DecodeErr::UnknownConstTag(99)), true));
 
-        let mut fast_bad_const = module_with_const_tag(7);
+        let mut fast_bad_const = module_with_const_tag(8);
         fast_bad_const.extend_from_slice(&[0u8; 16]);
         let res = decode_rejection(&fast_bad_const);
-        assert_eq!(res, (Err(DecodeErr::UnknownConstTag(7)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownConstTag(8)), true));
 
         // Huge corrupt code_len must return EOF without OOMing
         let res = decode_rejection(&module_with_single_function_code(u32::MAX, &[]));

@@ -78,7 +78,7 @@ type CompileResult<T = ()> = Result<T, CompileFailure>;
 /// Parses, semantically checks, compiles, and optimizes JavaScript script source code
 /// into a [`CompiledModule`].
 pub fn compile_source(source: &str, filename: &str) -> Result<CompiledModule, CompileError> {
-    compile_with_source_type(source, filename, SourceType::Script, None)
+    compile_with_source_type(source, filename, SourceType::Script, None, &[])
 }
 
 /// Compiles the source code of a direct eval call (ECMA-262 PerformEval with
@@ -93,26 +93,65 @@ pub fn compile_direct_eval_source(
     filename: &str,
     ctx: &DirectEvalContext,
 ) -> Result<CompiledModule, CompileError> {
+    compile_eval(source, filename, ctx, Vec::new())
+}
+
+/// Compiles eval source while retaining the raw code units in RegExp literals.
+/// The parser takes UTF-8, so record the byte positions of replacement
+/// characters that actually represent lone surrogates.
+pub fn compile_eval_utf16(
+    units: &[u16],
+    filename: &str,
+    ctx: &DirectEvalContext,
+) -> Result<CompiledModule, CompileError> {
+    let mut source = String::new();
+    let mut unpaired = Vec::new();
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        source.push(decoded.unwrap_or_else(|e| {
+            unpaired.push((source.len(), e.unpaired_surrogate()));
+            char::REPLACEMENT_CHARACTER
+        }));
+    }
+    compile_eval(&source, filename, ctx, unpaired)
+}
+
+fn compile_eval(
+    source: &str,
+    filename: &str,
+    ctx: &DirectEvalContext,
+    mut unpaired: Vec<(usize, u16)>,
+) -> Result<CompiledModule, CompileError> {
     if ctx.strict {
         // The parser has no option for strict scripts, so add a directive. It goes on an
         // existing line to keep line numbers, after a hashbang comment that must stay first.
         // The compiler skips this directive when it finds the completion value of the script.
         const DIRECTIVE: &str = "'use strict';";
-        let strict_source = if source.starts_with("#!") {
+        let (strict_source, insert) = if source.starts_with("#!") {
             match source.find(['\n', '\r', '\u{2028}', '\u{2029}']) {
                 Some(lt) => {
                     let after_lt = lt + source[lt..].chars().next().map_or(0, char::len_utf8);
                     let (head, tail) = source.split_at(after_lt);
-                    format!("{head}{DIRECTIVE}{tail}")
+                    (format!("{head}{DIRECTIVE}{tail}"), after_lt)
                 }
-                None => format!("{source}\n{DIRECTIVE}"),
+                None => (format!("{source}\n{DIRECTIVE}"), source.len()),
             }
         } else {
-            format!("{DIRECTIVE}{source}")
+            (format!("{DIRECTIVE}{source}"), 0)
         };
-        compile_with_source_type(&strict_source, filename, SourceType::Script, Some(ctx))
+        for (pos, _) in &mut unpaired {
+            if *pos >= insert {
+                *pos += DIRECTIVE.len();
+            }
+        }
+        compile_with_source_type(
+            &strict_source,
+            filename,
+            SourceType::Script,
+            Some(ctx),
+            &unpaired,
+        )
     } else {
-        compile_with_source_type(source, filename, SourceType::Script, Some(ctx))
+        compile_with_source_type(source, filename, SourceType::Script, Some(ctx), &unpaired)
     }
 }
 
@@ -120,7 +159,7 @@ pub fn compile_direct_eval_source(
 /// (supporting `import`/`export`, live bindings, `import.meta`, dynamic `import()`,
 /// JSON import attributes, and top-level `await`) into a [`CompiledModule`].
 pub fn compile_module_source(source: &str, filename: &str) -> Result<CompiledModule, CompileError> {
-    compile_with_source_type(source, filename, SourceType::Module, None)
+    compile_with_source_type(source, filename, SourceType::Module, None, &[])
 }
 
 /// Maximum retained arena capacity for the thread-local parser allocator.
@@ -338,6 +377,7 @@ fn compile_with_source_type(
     _filename: &str,
     source_type: SourceType,
     eval_ctx: Option<&DirectEvalContext>,
+    unpaired: &[(usize, u16)],
 ) -> Result<CompiledModule, CompileError> {
     let mut module = with_parser_allocator(|allocator| {
         let options = Options {
@@ -374,7 +414,7 @@ fn compile_with_source_type(
             let fast_result: Option<CompiledModule> = parsed.ast.with(|ast| {
                 let total_fn_count = fast_prefilter_script(ast)?;
                 let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
-                ctx.set_eval_context(eval_ctx);
+                ctx.set_eval_context(eval_ctx, unpaired);
                 ctx.compile_program(ast.root_program())
                     .ok()
                     .filter(|()| !ctx.fast_arrow_arguments)
@@ -412,7 +452,7 @@ fn compile_with_source_type(
         parsed.ast.with(|ast| {
             let mut ctx =
                 ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
-            ctx.set_eval_context(eval_ctx);
+            ctx.set_eval_context(eval_ctx, unpaired);
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
@@ -1611,6 +1651,7 @@ enum ConstKey {
     Int(i32),
     FloatBits(u64),
     Str(u32),
+    Utf16(u32),
     Bool(bool),
     Null,
     Undefined,
@@ -1624,6 +1665,7 @@ impl ConstKey {
             ConstValue::Int(v) => Self::Int(v),
             ConstValue::Float(v) => Self::FloatBits(v.to_bits()),
             ConstValue::Str(id) => Self::Str(id),
+            ConstValue::Utf16(id) => Self::Utf16(id),
             ConstValue::Bool(b) => Self::Bool(b),
             ConstValue::Null => Self::Null,
             ConstValue::Undefined => Self::Undefined,
@@ -1861,6 +1903,7 @@ enum SemanticData<'a, 's> {
 
 #[derive(Default)]
 struct ColdModuleState<'a> {
+    eval_surrogates: Vec<(usize, u16)>,
     template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     /// Lexically nested class private name tables (`(brand_var, #name -> unique slot_id)`).
     private_scopes: Vec<(String, FxHashMap<&'a str, u32>)>,
@@ -2404,7 +2447,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Records that the code is the eval code of a call with the static context `eval_ctx`,
     /// or of an indirect eval call when it is the default context.
-    fn set_eval_context(&mut self, eval_ctx: Option<&DirectEvalContext>) {
+    fn set_eval_context(
+        &mut self,
+        eval_ctx: Option<&DirectEvalContext>,
+        unpaired: &[(usize, u16)],
+    ) {
+        if !unpaired.is_empty() {
+            self.cold_mut().eval_surrogates = unpaired.to_vec();
+        }
         self.is_eval = eval_ctx.is_some();
         self.added_strict_directive = eval_ctx.is_some_and(|ctx| ctx.strict);
         self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
@@ -7214,6 +7264,46 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         scopes.get(&scope).copied()
     }
 
+    fn utf16_literal(&mut self, units: impl Iterator<Item = u16>) -> ConstValue {
+        use std::fmt::Write;
+        let mut encoded = String::new();
+        for unit in units {
+            write!(encoded, "{unit:04x}").unwrap();
+        }
+        ConstValue::Utf16(self.intern_cow(Cow::Owned(encoded)))
+    }
+
+    /// Reconstructs the literal body from its byte span. A genuine U+FFFD
+    /// in the same pattern has no entry in the list of surrogate positions.
+    fn eval_pattern(&self, start: usize, pattern: &str) -> Option<Vec<u16>> {
+        let positions = &self.cold.as_ref()?.eval_surrogates;
+        let first = positions.partition_point(|&(pos, _)| pos < start);
+        let end = positions.partition_point(|&(pos, _)| pos < start + pattern.len());
+        if first == end {
+            return None;
+        }
+        let mut units = Vec::new();
+        let mut prev = 0;
+        for &(pos, unit) in &positions[first..end] {
+            let offset = pos - start;
+            units.extend(pattern[prev..offset].encode_utf16());
+            units.push(unit);
+            prev = offset + char::REPLACEMENT_CHARACTER.len_utf8();
+        }
+        units.extend(pattern[prev..].encode_utf16());
+        Some(units)
+    }
+
+    fn string_literal_const(&mut self, literal: StringLiteral<B>) -> u32 {
+        let text = self.ast.get_wtf8(literal.value(self.ast));
+        let literal = if let Some(utf8) = text.as_str() {
+            ConstValue::Str(self.intern_str(utf8))
+        } else {
+            self.utf16_literal(text.to_ill_formed_utf16())
+        };
+        self.add_const(literal)
+    }
+
     /// Stores the value of the last directive of a script in `comp_reg`. A directive is an
     /// expression statement, so it gives the completion value of the script unless a later
     /// statement gives one.
@@ -7224,9 +7314,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         let directive = self.ast.get_node_in_sub_range(id);
         let literal = directive.expression(self.ast);
-        let text = self.ast.get_wtf8(literal.value(self.ast)).to_string_lossy();
-        let str_id = self.intern_cow(text);
-        let idx = self.add_const(ConstValue::Str(str_id));
+        let idx = self.string_literal_const(literal);
         self.cur_mut().emit(Instr::LoadConst { dst: comp_reg, idx });
     }
 
@@ -8819,9 +8907,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::StringLiteral(s) => {
-                let text = self.ast.get_wtf8(s.value(self.ast)).to_string_lossy();
-                let str_id = self.intern_cow(text);
-                let idx = self.add_const(ConstValue::Str(str_id));
+                let idx = self.string_literal_const(s);
                 self.cur_mut().emit(Instr::LoadConst { dst, idx });
                 Ok(())
             }
@@ -9288,13 +9374,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ExprData::RegExpLiteral(re) => {
                 let pat = self.ast.get_utf8(re.pattern(self.ast));
                 let flg = self.ast.get_utf8(re.flags(self.ast));
-                let pattern = self.intern_str(pat);
-                let flags = self.intern_str(flg);
-                self.cur_mut().emit(Instr::NewRegExp {
-                    dst,
-                    pattern,
-                    flags,
-                });
+                let start = self.ast.span(re.node_id()).start as usize + 1;
+                if let Some(raw) = self.eval_pattern(start, pat) {
+                    let literal = self.utf16_literal(raw.into_iter());
+                    let pattern = self.add_const(literal);
+                    let flags = self.intern_str(flg);
+                    self.cur_mut().emit(Instr::NewRegExpUtf16 {
+                        dst,
+                        pattern,
+                        flags,
+                    });
+                } else {
+                    let pattern = self.intern_str(pat);
+                    let flags = self.intern_str(flg);
+                    self.cur_mut().emit(Instr::NewRegExp {
+                        dst,
+                        pattern,
+                        flags,
+                    });
+                }
                 Ok(())
             }
             _ => Err(CompileFailure::error(
@@ -11477,6 +11575,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let computed = p.computed(self.ast);
                     let static_key = if computed {
                         None
+                    } else if let PropertyKeyData::Expr(e) = self.ast.property_key_data(key)
+                        && let ExprData::StringLiteral(s) = self.ast.expr_data(e)
+                    {
+                        // A lone surrogate needs the exact string literal path.
+                        self.ast
+                            .get_wtf8(s.value(self.ast))
+                            .as_str()
+                            .map(Cow::Borrowed)
                     } else {
                         self.static_property_key_name(key)
                     };

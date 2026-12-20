@@ -6,6 +6,9 @@ pub enum ConstValue {
     Int(i32),
     Float(f64),
     Str(u32),
+    /// String pool index of a literal with lone surrogates, stored as four
+    /// hexadecimal digits per UTF-16 code unit in the UTF-8 pool.
+    Utf16(u32),
     Bool(bool),
     Null,
     Undefined,
@@ -744,6 +747,12 @@ pub enum Instr {
         pattern: u32,
         flags: u32,
     } = 103,
+    /// RegExp literal whose pattern references an exact UTF-16 constant.
+    NewRegExpUtf16 {
+        dst: u16,
+        pattern: u32,
+        flags: u32,
+    } = 240,
     // ES Modules
     /// Loads the namespace object of the module that the static import `spec` names, or
     /// its deferred namespace object when `is_defer` is true (`import defer * as ns`).

@@ -62,7 +62,7 @@ fn to_integer_or_infinity(heap: &mut Heap, inv: &mut dyn JsInvoker, v: JsValue) 
 /// `ToString(v)` as UTF-16 code units.
 fn to_units(heap: &mut Heap, inv: &mut dyn JsInvoker, v: JsValue) -> JsResult<Vec<u16>> {
     let sid = heap.to_string_checked(inv, v)?;
-    Ok(heap.get_str(sid).encode_utf16().collect())
+    Ok(heap.string_units(sid))
 }
 
 /// Allocates a string from UTF-16 code units.
@@ -70,7 +70,7 @@ fn alloc_units(heap: &mut Heap, units: &[u16]) -> JsValue {
     if units.is_empty() {
         return JsValue::from_str_id(heap.well_known.empty);
     }
-    JsValue::from_str_id(heap.alloc_string(String::from_utf16_lossy(units)))
+    JsValue::from_str_id(heap.alloc_utf16(units))
 }
 
 /// `AdvanceStringIndex(S, index, unicode)`.
@@ -181,7 +181,7 @@ pub(crate) fn sym_match(
         }
         let full_unicode = flags.contains('u') || flags.contains('v');
         set_throw(heap, inv, rx, "lastIndex", JsValue::from_i32(0))?;
-        let units: Vec<u16> = heap.get_str(s).encode_utf16().collect();
+        let units: Vec<u16> = heap.string_units(s);
         let mut out = Vec::new();
         loop {
             let result = regexp_exec(heap, inv, rx, s)?;
@@ -250,7 +250,7 @@ pub(crate) fn sym_replace(
     template: Option<&[u16]>,
 ) -> JsResult<JsValue> {
     scoped(heap, |heap| {
-        let units: Vec<u16> = heap.get_str(s).encode_utf16().collect();
+        let units: Vec<u16> = heap.string_units(s);
         let length_s = units.len();
         let flags = get_flags(heap, inv, rx)?;
         let global = flags.contains('g');
@@ -306,7 +306,7 @@ pub(crate) fn sym_replace(
                 } else {
                     let sid = heap.to_string_checked(inv, cap)?;
                     heap.push_temp_root(JsValue::from_str_id(sid));
-                    captures.push(Some(heap.get_str(sid).encode_utf16().collect()));
+                    captures.push(Some(heap.string_units(sid)));
                     capture_values.push(JsValue::from_str_id(sid));
                 }
             }
@@ -492,7 +492,7 @@ pub(crate) fn split_with_splitter(
         if lim == 0 {
             return Ok(JsValue::from_arr_id(heap.alloc_array(out)));
         }
-        let units: Vec<u16> = heap.get_str(s).encode_utf16().collect();
+        let units: Vec<u16> = heap.string_units(s);
         let size = units.len() as u64;
         if size == 0 {
             let z = regexp_exec(heap, inv, splitter, s)?;

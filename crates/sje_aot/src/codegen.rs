@@ -486,6 +486,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::Yield { .. }
             | Instr::Await { .. }
             | Instr::NewRegExp { .. }
+            | Instr::NewRegExpUtf16 { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
             | Instr::DynamicImportSource { .. }
@@ -715,6 +716,7 @@ pub(crate) fn is_pure_ctor_proto(compiled: &CompiledModule, proto: &FunctionProt
                     ConstValue::Int(_)
                         | ConstValue::Float(_)
                         | ConstValue::Str(_)
+                        | ConstValue::Utf16(_)
                         | ConstValue::Bool(_)
                         | ConstValue::Null
                         | ConstValue::Undefined
@@ -1855,7 +1857,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
                 Some(ConstValue::Bool(_) | ConstValue::Null | ConstValue::Undefined) => {
                     KnownVal::OtherPrim
                 }
-                Some(ConstValue::Str(_)) => KnownVal::String,
+                Some(ConstValue::Str(_) | ConstValue::Utf16(_)) => KnownVal::String,
                 _ => KnownVal::Any,
             };
             set(state, dst, v);
@@ -7239,7 +7241,7 @@ fn lower_function(
                     ConstValue::Undefined => b
                         .ins()
                         .iconst(types::I64, JsValue::UNDEFINED.raw_bits() as i64),
-                    ConstValue::Str(_) | ConstValue::BigInt(_) => {
+                    ConstValue::Str(_) | ConstValue::Utf16(_) | ConstValue::BigInt(_) => {
                         let base_ptr = b.ins().load(
                             ptr_ty,
                             MachMemFlags::trusted(),
@@ -8932,6 +8934,7 @@ fn lower_function(
             | Instr::Yield { .. }
             | Instr::Await { .. }
             | Instr::NewRegExp { .. }
+            | Instr::NewRegExpUtf16 { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
             | Instr::DynamicImportSource { .. }

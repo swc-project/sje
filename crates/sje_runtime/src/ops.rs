@@ -763,6 +763,13 @@ impl Heap {
             return sa_id;
         }
         let is_ascii = sa.is_ascii() && sb.is_ascii();
+        if !is_ascii
+            && (self.unpaired_units(sa_id).is_some() || self.unpaired_units(sb_id).is_some())
+        {
+            let mut units = self.string_units(sa_id);
+            units.extend(self.string_units(sb_id));
+            return self.alloc_utf16(&units);
+        }
         let a_ptr = sa.as_bytes().as_ptr();
         let b_ptr = sb.as_bytes().as_ptr();
         // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
@@ -3353,12 +3360,12 @@ impl Heap {
             }
             return JsValue::UNDEFINED;
         }
-        let unit = s.as_str().encode_utf16().nth(idx);
+        let unit = match self.unpaired_units(sid) {
+            Some(units) => units.get(idx).copied(),
+            None => s.as_str().encode_utf16().nth(idx),
+        };
         match unit {
-            Some(u) => {
-                let out = String::from_utf16_lossy(&[u]);
-                JsValue::from_str_id(self.alloc_string(out))
-            }
+            Some(u) => JsValue::from_str_id(self.alloc_utf16(&[u])),
             None => JsValue::UNDEFINED,
         }
     }

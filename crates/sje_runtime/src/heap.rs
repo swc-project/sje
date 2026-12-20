@@ -62,6 +62,12 @@ pub trait JsInvoker {
         self.eval_source(heap, source)
     }
 
+    /// Evaluates the original heap string, including any unpaired surrogates.
+    fn indirect_eval_string(&mut self, heap: &mut Heap, sid: StrId) -> JsResult<JsValue> {
+        let code = heap.get_str(sid).to_owned();
+        self.indirect_eval(heap, &code)
+    }
+
     /// Evaluates the module whose namespace object is `ns` synchronously, for an access to a
     /// deferred namespace object of the module (ECMA-262 EvaluateModuleSync).
     fn evaluate_module_sync(&mut self, _heap: &mut Heap, _ns: ObjId) -> JsResult<()> {
@@ -1376,6 +1382,7 @@ impl JsClosure {
 pub enum CollectionKey {
     Raw(u64),
     Str(String),
+    Unpaired(Rc<[u16]>),
     BigInt(BigInt),
 }
 
@@ -1721,6 +1728,10 @@ pub struct Heap {
     string_arena: StringArena,
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
+    /// Exact code units for strings with unpaired surrogates. Their UTF-8
+    /// view has one replacement character per unpaired unit.
+    unpaired_strings: FxHashMap<StrId, Rc<[u16]>>,
+    interned_unpaired: FxHashMap<Rc<[u16]>, StrId>,
     /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
     pub(crate) regexp_input_cache: crate::regexp::RegExpInputCache,
     /// The original `RegExp` built-ins that the RegExp fast paths check for.
@@ -2056,6 +2067,8 @@ impl Heap {
             string_arena: StringArena::new(),
             intern_map,
             free_strings: Vec::new(),
+            unpaired_strings: FxHashMap::default(),
+            interned_unpaired: FxHashMap::default(),
             regexp_input_cache: crate::regexp::RegExpInputCache::default(),
             regexp_pristine: crate::regexp::RegExpPristine::default(),
             objects,
@@ -2260,6 +2273,20 @@ impl Heap {
         if s.is_interned() {
             return sid;
         }
+        if !s.is_ascii()
+            && let Some(units) = self.unpaired_strings.get(&sid)
+        {
+            // alloc_unpaired_string always uses owned storage.
+            debug_assert!(!s.is_arena());
+            let id = *self.interned_unpaired.entry(units.clone()).or_insert(sid);
+            if id == sid {
+                self.strings[sid.index()]
+                    .as_mut()
+                    .expect("valid StrId")
+                    .set_interned();
+            }
+            return id;
+        }
         if let Some(&id) = self.intern_map.get(s.as_str()) {
             return id;
         }
@@ -2278,6 +2305,33 @@ impl Heap {
                 .set_interned();
         }
         self.intern_map.insert(key, sid);
+        sid
+    }
+
+    /// Returns the exact UTF-16 units when a string has unpaired surrogates.
+    pub fn unpaired_units(&self, sid: StrId) -> Option<&[u16]> {
+        self.unpaired_strings.get(&sid).map(Rc::as_ref)
+    }
+
+    pub(crate) fn string_units(&self, sid: StrId) -> Vec<u16> {
+        match self.unpaired_units(sid) {
+            Some(units) => units.to_vec(),
+            None => self.get_str(sid).encode_utf16().collect(),
+        }
+    }
+
+    /// Allocates a string from exact JavaScript UTF-16 code units.
+    pub fn alloc_utf16(&mut self, units: &[u16]) -> StrId {
+        match String::from_utf16(units) {
+            Ok(s) => self.alloc_string(s),
+            Err(_) => self.alloc_unpaired_string(units.into()),
+        }
+    }
+
+    pub(crate) fn alloc_unpaired_string(&mut self, units: Rc<[u16]>) -> StrId {
+        let sid = self.alloc_string(String::from_utf16_lossy(&units));
+        self.charge_heap(size_of_val(&*units));
+        self.unpaired_strings.insert(sid, units);
         sid
     }
 
@@ -2411,6 +2465,14 @@ impl Heap {
         let sa = self.get_string(sa_id);
         let a_len = sa.len();
         let is_ascii = sa.is_ascii();
+        if !is_ascii && let Some(units) = self.unpaired_units(sa_id) {
+            let joined = units
+                .iter()
+                .copied()
+                .chain(n.to_string().encode_utf16())
+                .collect();
+            return self.alloc_unpaired_string(joined);
+        }
         let a_ptr = sa.as_bytes().as_ptr();
         if a_len <= STRING_ARENA_MAX_LEN - 11 && a_len + 11 <= self.string_arena.cur_rem {
             let dst = self.string_arena.cur_ptr;
@@ -2524,6 +2586,14 @@ impl Heap {
         let sb = self.get_string(sb_id);
         let b_len = sb.len();
         let is_ascii = sb.is_ascii();
+        if !is_ascii && let Some(units) = self.unpaired_units(sb_id) {
+            let joined = n
+                .to_string()
+                .encode_utf16()
+                .chain(units.iter().copied())
+                .collect();
+            return self.alloc_unpaired_string(joined);
+        }
         let b_ptr = sb.as_bytes().as_ptr();
         if b_len <= STRING_ARENA_MAX_LEN - 11 && b_len + 11 <= self.string_arena.cur_rem {
             let dst = self.string_arena.cur_ptr;
@@ -3079,7 +3149,10 @@ impl Heap {
     /// Fast string equality checking `StrId` identity before comparing bytes.
     #[inline]
     pub fn strings_eq(&self, a: StrId, b: StrId) -> bool {
-        a == b || self.get_str(a) == self.get_str(b)
+        a == b
+            || (self.get_str(a) == self.get_str(b)
+                && (self.unpaired_strings.is_empty()
+                    || self.unpaired_units(a) == self.unpaired_units(b)))
     }
 
     /// Allocates a new plain object inheriting from `Object.prototype`.
@@ -4233,6 +4306,9 @@ impl Heap {
     /// Converts a `JsValue` into a `SameValueZero` collection key for `Map`/`Set`.
     pub fn to_collection_key(&self, val: JsValue) -> CollectionKey {
         if let Some(sid) = val.as_str_id() {
+            if let Some(units) = self.unpaired_strings.get(&sid) {
+                return CollectionKey::Unpaired(units.clone());
+            }
             return CollectionKey::Str(self.get_str(sid).to_owned());
         }
         if let Some(bid) = val.as_bigint_id() {
@@ -6676,6 +6752,9 @@ impl Heap {
                     had_arena_frees = true;
                 }
                 *slot = None;
+                if !self.unpaired_strings.is_empty() {
+                    self.unpaired_strings.remove(&StrId(i as u32));
+                }
                 self.free_strings.push(i as u32);
                 freed += 1;
             }

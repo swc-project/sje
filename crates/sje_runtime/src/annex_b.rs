@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use sje_value::{JsValue, ObjId, StrId};
+use sje_value::{JsValue, ObjId};
 
 use crate::{
     builtins_ext::{decompose_ms, local_time, make_date_ms, require_date, utc_from_local},
@@ -231,7 +231,6 @@ fn string_substr(
     let (start, length) = res?;
 
     let js = h.get_string(sid);
-    let is_ascii = js.is_ascii();
     let size = js.utf16_len() as f64;
     let start = integer_or_infinity(start);
     let start = if start < 0.0 {
@@ -245,14 +244,9 @@ fn string_substr(
         return Ok(JsValue::from_str_id(h.well_known.empty));
     }
     let (start, end) = (start as usize, end as usize);
-    let s = h.get_str(sid);
-    let out = if is_ascii {
-        s[start..end].to_owned()
-    } else {
-        let units: Vec<u16> = s.encode_utf16().skip(start).take(end - start).collect();
-        String::from_utf16_lossy(&units)
-    };
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
+    Ok(JsValue::from_str_id(
+        crate::string_proto::alloc_utf16_range(h, sid, start, end),
+    ))
 }
 
 /// `CreateHTML(string, tag, attribute, value)` (B.2.2.2.1).
@@ -784,14 +778,9 @@ fn regexp_compile(
         source
     } else {
         let mark = h.push_gc_roots(&[t, pattern, flags]);
-        let res = (|| -> JsResult<(String, String)> {
-            let p = to_string_or_empty(h, inv, pattern)?;
-            let f = to_string_or_empty(h, inv, flags)?;
-            Ok((p, f))
-        })();
+        let res = CompiledRegExp::from_values(h, inv, pattern, flags);
         h.truncate_gc_roots(mark);
-        let (p, f) = res?;
-        Arc::new(CompiledRegExp::compile(&p, &f)?)
+        res?
     };
     reinitialize_regexp(h, oid, compiled);
 
@@ -806,14 +795,6 @@ fn regexp_compile(
     }
     h.set_object_prop(oid, k_last, JsValue::from_i32(0));
     Ok(t)
-}
-
-fn to_string_or_empty(h: &mut Heap, inv: &mut dyn JsInvoker, val: JsValue) -> JsResult<String> {
-    if val.is_undefined() {
-        return Ok(String::new());
-    }
-    let sid: StrId = h.to_string_checked(inv, val)?;
-    Ok(h.get_str(sid).to_owned())
 }
 
 /// Replaces the matcher of RegExp `oid`. The source and flag accessors on
