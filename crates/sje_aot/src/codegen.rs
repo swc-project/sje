@@ -464,10 +464,10 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::GetPrivate { .. }
             | Instr::SetPrivate { .. }
             | Instr::HasPrivate { .. }
-            | Instr::PushWith { .. }
-            | Instr::PopWith
-            | Instr::GetWithVar { .. }
-            | Instr::SetWithVar { .. }
+            | Instr::EnterWith { .. }
+            | Instr::GetWithBinding { .. }
+            | Instr::SetWithBinding { .. }
+            | Instr::ResolveWith { .. }
             | Instr::Dispose { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
@@ -2986,7 +2986,7 @@ pub(crate) fn compute_called_in_loop_or_escaped(compiled: &CompiledModule) -> Ve
                 }
                 Instr::GetGlobal { name, .. }
                 | Instr::GetGlobalOrUndef { name, .. }
-                | Instr::GetWithVar { name, .. } => {
+                | Instr::ResolveWith { name, .. } => {
                     in_hoisted_prologue = false;
                     let idx = name as usize;
                     if idx < global_read.len() {
@@ -2996,7 +2996,7 @@ pub(crate) fn compute_called_in_loop_or_escaped(compiled: &CompiledModule) -> Ve
                         }
                     }
                 }
-                Instr::DirectEval { .. } | Instr::PushWith { .. } => {
+                Instr::DirectEval { .. } | Instr::EnterWith { .. } => {
                     in_hoisted_prologue = false;
                     has_dynamic_global = true;
                 }
@@ -8824,10 +8824,10 @@ fn lower_function(
             | Instr::GetPrivate { .. }
             | Instr::SetPrivate { .. }
             | Instr::HasPrivate { .. }
-            | Instr::PushWith { .. }
-            | Instr::PopWith
-            | Instr::GetWithVar { .. }
-            | Instr::SetWithVar { .. }
+            | Instr::EnterWith { .. }
+            | Instr::GetWithBinding { .. }
+            | Instr::SetWithBinding { .. }
+            | Instr::ResolveWith { .. }
             | Instr::Dispose { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }

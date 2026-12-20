@@ -603,7 +603,6 @@ struct FrameRareData {
     construct_val: JsValue,
     new_target: JsValue,
     arguments_obj: Option<ObjId>,
-    with_stack: Vec<ObjId>,
     active_gen: Option<ObjId>,
     module_exports: Option<ObjId>,
 }
@@ -615,7 +614,6 @@ impl Default for FrameRareData {
             construct_val: JsValue::UNDEFINED,
             new_target: JsValue::UNDEFINED,
             arguments_obj: None,
-            with_stack: Vec::new(),
             active_gen: None,
             module_exports: None,
         }
@@ -980,12 +978,6 @@ impl Vm {
     fn frame_rare(&self, frame_idx: usize) -> Option<&FrameRareData> {
         let idx = self.frames[frame_idx].rare_idx;
         (idx != NONE_U32).then(|| &self.rare_frames[idx as usize])
-    }
-
-    #[inline]
-    fn frame_rare_mut(&mut self, frame_idx: usize) -> Option<&mut FrameRareData> {
-        let idx = self.frames[frame_idx].rare_idx;
-        (idx != NONE_U32).then(|| &mut self.rare_frames[idx as usize])
     }
 
     #[inline]
@@ -1783,7 +1775,6 @@ impl Vm {
             construct_val: JsValue::UNDEFINED,
             new_target: JsValue::UNDEFINED,
             arguments_obj,
-            with_stack: Vec::new(),
             active_gen: Some(gen_obj),
             module_exports,
         });
@@ -1854,7 +1845,6 @@ impl Vm {
             construct_val: JsValue::UNDEFINED,
             new_target: JsValue::UNDEFINED,
             arguments_obj,
-            with_stack: Vec::new(),
             active_gen: Some(gen_obj),
             module_exports,
         });
@@ -2225,7 +2215,6 @@ impl Vm {
                     construct_val: JsValue::UNDEFINED,
                     new_target: JsValue::UNDEFINED,
                     arguments_obj,
-                    with_stack: Vec::new(),
                     active_gen: None,
                     module_exports,
                 });
@@ -2285,7 +2274,6 @@ impl Vm {
             construct_val: JsValue::UNDEFINED,
             new_target: JsValue::UNDEFINED,
             arguments_obj,
-            with_stack: Vec::new(),
             active_gen: None,
             module_exports,
         }
@@ -4487,6 +4475,21 @@ impl Vm {
     /// code throws a `TypeError`, and other code ignores the failure (ECMA-262 PutValue).
     #[cold]
     #[inline(never)]
+    /// Evaluates `HasBinding(key)` of an object environment record whose `withEnvironment`
+    /// flag is true and whose binding object is `obj` (ECMA-262 9.1.1.2.1).
+    fn with_has_binding(&mut self, heap: &mut Heap, obj: JsValue, key: StrId) -> JsResult<bool> {
+        if !heap.has_property_invoker(self, obj, JsValue::from_str_id(key))? {
+            return Ok(false);
+        }
+        let unscopables_key = PropKey::Sym(heap.well_known_symbols.unscopables);
+        let unscopables = heap.get_prop_key_invoker(self, obj, unscopables_key)?;
+        if unscopables.is_object_like() {
+            let blocked = heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key))?;
+            return Ok(!heap.to_boolean(blocked));
+        }
+        Ok(true)
+    }
+
     fn failed_assignment(&self, heap: &Heap, proto_id: usize, key: PropKey) -> JsResult<()> {
         if self.prepared.module.functions[proto_id].strict {
             return Err(heap.failed_assignment_error(key));
@@ -5276,134 +5279,73 @@ impl Vm {
                     None
                 })
             }
-            Instr::PushWith { obj } => {
+            Instr::EnterWith { obj } => {
                 let v = self.regs[base + obj as usize];
-                if v.is_nullish() {
-                    Err(JsError::type_error(
-                        "Cannot convert undefined or null to object",
-                    ))
-                } else if let Some(oid) = v.as_obj_id() {
-                    self.ensure_top_frame_rare(frame_idx).with_stack.push(oid);
-                    Ok(None)
-                } else {
-                    let empty = heap.alloc_object();
-                    self.ensure_top_frame_rare(frame_idx).with_stack.push(empty);
-                    Ok(None)
-                }
+                heap.to_object(v).map(|o| {
+                    self.regs[base + obj as usize] = o;
+                    None
+                })
             }
-            Instr::PopWith => {
-                if let Some(rare) = self.frame_rare_mut(frame_idx) {
-                    rare.with_stack.pop();
-                }
-                Ok(None)
-            }
-            Instr::GetWithVar {
+            Instr::ResolveWith {
                 dst,
                 name,
-                limit,
-                has_lexical,
+                objs,
+                count,
             } => {
                 let key_id = self.prepared.str_ids[name as usize];
-                let with_objs: SmallVec<[ObjId; 4]> = self
-                    .frame_rare(frame_idx)
-                    .map(|r| {
-                        r.with_stack
-                            .iter()
-                            .rev()
-                            .take(limit as usize)
-                            .copied()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut found_oid = None;
-                let unscopables_sym = heap.well_known_symbols.unscopables;
-                for oid in with_objs {
-                    if heap.has_object_prop(oid, key_id) {
-                        let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
-                        let blocked = if unscopables.is_object_like() {
-                            heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
-                                .is_ok_and(|u| heap.to_boolean(u))
-                        } else {
-                            false
-                        };
-                        if !blocked {
-                            found_oid = Some(oid);
-                            break;
-                        }
+                let mut found = JsValue::UNDEFINED;
+                for i in 0..count {
+                    let obj = self.regs[base + (objs + i) as usize];
+                    if self.with_has_binding(heap, obj, key_id)? {
+                        found = obj;
+                        break;
                     }
                 }
-                if let Some(oid) = found_oid {
-                    heap.get_prop_key_invoker(self, JsValue::from_obj_id(oid), PropKey::Str(key_id))
-                        .map(|v| {
-                            self.regs[base + dst as usize] = v;
-                            None
-                        })
-                } else if has_lexical {
-                    Ok(None)
-                } else {
-                    match heap.get_global_binding(self, key_id)? {
-                        Some(v) => {
-                            self.regs[base + dst as usize] = v;
-                            Ok(None)
-                        }
-                        None => Err(JsError::reference_error(format!(
-                            "{} is not defined",
-                            heap.get_str(key_id)
-                        ))),
-                    }
-                }
+                self.regs[base + dst as usize] = found;
+                Ok(None)
             }
-            Instr::SetWithVar {
-                handled,
-                name,
-                src,
-                limit,
-            } => {
+            Instr::GetWithBinding { dst, obj, name } => {
                 let key_id = self.prepared.str_ids[name as usize];
-                let val = self.regs[base + src as usize];
-                let with_objs: SmallVec<[ObjId; 4]> = self
-                    .frame_rare(frame_idx)
-                    .map(|r| {
-                        r.with_stack
-                            .iter()
-                            .rev()
-                            .take(limit as usize)
-                            .copied()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut found_oid = None;
-                let unscopables_sym = heap.well_known_symbols.unscopables;
-                for oid in with_objs {
-                    if heap.has_object_prop(oid, key_id) {
-                        let unscopables = heap.get_object_symbol_prop(oid, unscopables_sym);
-                        let blocked = if unscopables.is_object_like() {
-                            heap.get_prop_key_invoker(self, unscopables, PropKey::Str(key_id))
-                                .is_ok_and(|u| heap.to_boolean(u))
-                        } else {
-                            false
-                        };
-                        if !blocked {
-                            found_oid = Some(oid);
-                            break;
-                        }
-                    }
-                }
-                if let Some(oid) = found_oid {
-                    if !heap.set_prop_key_invoker(
-                        self,
-                        JsValue::from_obj_id(oid),
-                        PropKey::Str(key_id),
-                        val,
-                    )? {
-                        self.failed_assignment(heap, proto_id, PropKey::Str(key_id))?;
-                    }
-                    self.regs[base + handled as usize] = JsValue::TRUE;
-                    Ok(None)
+                let obj = self.regs[base + obj as usize];
+                let val = if heap.has_property_invoker(self, obj, JsValue::from_str_id(key_id))? {
+                    heap.get_prop_key_invoker(self, obj, PropKey::Str(key_id))?
+                } else if self.prepared.module.functions[proto_id].strict {
+                    return Err(JsError::reference_error(format!(
+                        "{} is not defined",
+                        heap.get_str(key_id)
+                    )));
                 } else {
-                    self.regs[base + handled as usize] = JsValue::FALSE;
-                    Ok(None)
+                    JsValue::UNDEFINED
+                };
+                self.regs[base + dst as usize] = val;
+                Ok(None)
+            }
+            Instr::SetWithBinding { obj, name, src } => {
+                let key_id = self.prepared.str_ids[name as usize];
+                let obj = self.regs[base + obj as usize];
+                let val = self.regs[base + src as usize];
+                let strict = self.prepared.module.functions[proto_id].strict;
+                let still_exists =
+                    heap.has_property_invoker(self, obj, JsValue::from_str_id(key_id))?;
+                if strict && !still_exists {
+                    return Err(JsError::reference_error(format!(
+                        "{} is not defined",
+                        heap.get_str(key_id)
+                    )));
                 }
+                let key = PropKey::Str(key_id);
+                // For an ordinary object, follow every step of [[Set]] through the prototype
+                // chain: the binding can be gone by now, and a typed array in the chain then
+                // ignores a canonical numeric key.
+                let done = if obj.as_obj_id().is_some() {
+                    heap.ordinary_set(self, obj, key, val, obj)?
+                } else {
+                    heap.set_prop_key_invoker(self, obj, key, val)?
+                };
+                if !done {
+                    self.failed_assignment(heap, proto_id, key)?;
+                }
+                Ok(None)
             }
             Instr::Dispose { reg, is_async } => {
                 let res_val = self.regs[base + reg as usize];
@@ -5884,9 +5826,6 @@ impl Vm {
             if let Some(ns_oid) = rare.module_exports {
                 roots.push(JsValue::from_obj_id(ns_oid));
             }
-            for &oid in &rare.with_stack {
-                roots.push(JsValue::from_obj_id(oid));
-            }
             root_upvalues.extend_from_slice(&rare.local_cells);
         }
         for &oid in &self.temp_roots {
@@ -6073,8 +6012,9 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }
         | Instr::DeleteGlobal { name, .. }
-        | Instr::GetWithVar { name, .. }
-        | Instr::SetWithVar { name, .. } => *name += str_off,
+        | Instr::GetWithBinding { name, .. }
+        | Instr::SetWithBinding { name, .. }
+        | Instr::ResolveWith { name, .. } => *name += str_off,
         Instr::GetProp { key, .. }
         | Instr::SetProp { key, .. }
         | Instr::DefineOwnProp { key, .. }
