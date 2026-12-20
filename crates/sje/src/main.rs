@@ -203,7 +203,12 @@ fn main() -> ExitCode {
                         EmitKind::Obj => input.with_extension("o"),
                         EmitKind::Exe => input.with_extension(env::consts::EXE_EXTENSION),
                     };
-                    output.to_string_lossy().into_owned()
+                    // On Unix an extensionless executable can have the input name.
+                    if output == input {
+                        format!("{path}.out")
+                    } else {
+                        output.to_string_lossy().into_owned()
+                    }
                 });
                 build_native(path, &output, emit, &link_options, profile)
             }

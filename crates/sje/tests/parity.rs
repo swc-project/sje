@@ -242,6 +242,23 @@ fn compare(lib: &Path, name: &str, source: &str, stdout: &str, error: Option<&st
 
 fn executable() {
     let lib = runtime_lib();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("build-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = "console.log(42)";
+    fs::write(dir.join("prog"), source).unwrap();
+    checked(
+        &dir,
+        Command::new(SJE)
+            .args(["build", "prog", "--runtime-lib"])
+            .arg(&lib),
+    );
+    assert_eq!(fs::read_to_string(dir.join("prog")).unwrap(), source);
+    assert_eq!(
+        checked(&dir, &mut Command::new(dir.join("prog.out"))),
+        "42\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+
     let check = |name, source, stdout| compare(&lib, name, source, stdout, None);
 
     check(
