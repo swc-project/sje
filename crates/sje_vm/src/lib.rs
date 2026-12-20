@@ -6208,6 +6208,14 @@ mod tests {
         );
         assert_eq!(out, "p,true");
 
+        let out = run_js(
+            "const a = [1, , 3];\n[Object.keys(a), Object.getOwnPropertyNames(a)].join(';');",
+        );
+        assert_eq!(out, "0,2;0,2,length");
+
+        let out = run_js("JSON.stringify([Object.values([1, , 3]), Object.entries([1, , 3])]);");
+        assert_eq!(out, "[[1,3],[[\"0\",1],[\"2\",3]]]");
+
         let out =
             run_js("const e = ['x', 1];\ndelete e[1];\nObject.fromEntries([e]).x === undefined;");
         assert_eq!(out, "true");

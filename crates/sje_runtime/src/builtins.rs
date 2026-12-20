@@ -3282,20 +3282,7 @@ fn object_keys(
                     .collect())
             }
         } else if let Some(aid) = target.as_arr_id() {
-            let len = heap.get_array(aid).elements.len();
-            let extra = heap.get_array(aid).extra_props;
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                let s = heap.intern(&i.to_string());
-                if let Some(e) = extra
-                    && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
-                    && !attrs.enumerable
-                {
-                    continue;
-                }
-                out.push(JsValue::from_str_id(s));
-            }
-            Ok(out)
+            Ok(heap.array_enumerable_index_keys(aid))
         } else {
             Ok(Vec::new())
         }
@@ -3359,6 +3346,9 @@ fn object_values(
                             continue;
                         }
                         heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
+                    } else if elem.is_empty() {
+                        // A hole is not an own property.
+                        continue;
                     } else {
                         elem
                     };
@@ -3367,6 +3357,7 @@ fn object_values(
                 }
             } else {
                 vals = heap.get_array(aid).elements.clone();
+                vals.retain(|v| !v.is_empty());
             }
         }
         Ok(vals)
@@ -3435,6 +3426,9 @@ fn object_entries(
                             continue;
                         }
                         heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
+                    } else if elem.is_empty() {
+                        // A hole is not an own property.
+                        continue;
                     } else {
                         elem
                     };
@@ -3446,6 +3440,9 @@ fn object_entries(
             } else {
                 let elems = heap.get_array(aid).elements.clone();
                 for (i, v) in elems.into_iter().enumerate() {
+                    if v.is_empty() {
+                        continue;
+                    }
                     let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
                     pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
                 }
@@ -3794,14 +3791,7 @@ fn object_get_own_property_names(
             .into_iter()
             .map(JsValue::from_str_id)
             .collect()
-    } else if let Some(aid) = target.as_arr_id() {
-        let len = heap.get_array(aid).elements.len();
-        let mut out: Vec<JsValue> = (0..len)
-            .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-            .collect();
-        out.push(JsValue::from_str_id(heap.well_known.length));
-        out
-    } else if is_function_value(target) {
+    } else if target.is_array() || is_function_value(target) {
         heap.ordinary_own_keys(target)?
             .into_iter()
             .filter_map(|k| match k {
