@@ -357,6 +357,12 @@ mod tests {
         let out = run_js("console.table([42])");
         assert!(out.contains("42"));
 
+        let out = run_js("console.table(new Uint8Array([42, 7]))");
+        assert_eq!(out, "(index) | Values\n0 | 42\n1 | 7");
+
+        let out = run_js("console.table(Object.assign(new Int8Array([-1]), {tag: 3}))");
+        assert_eq!(out, "(index) | Values\n0 | -1\ntag | 3");
+
         let out = run_js("console.clear(); console.trace('m')");
         assert!(out.starts_with("Trace"));
     }

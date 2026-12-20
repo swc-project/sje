@@ -1373,6 +1373,16 @@ fn console_table(
         }
     } else if let Some(id) = value.as_obj_id() {
         console_line(heap, "(index) | Values".to_owned(), false);
+        // Typed array indices are virtual. Read them before the stored properties
+        // without interning a string key for every element.
+        for i in 0..heap.typed_array_len(id) {
+            let element = heap.typed_array_get_elem(id, i);
+            console_line(
+                heap,
+                format!("{i} | {}", heap.format_console_value(element, 0)),
+                false,
+            );
+        }
         for key in heap.object_own_keys(id) {
             let element = heap.get_object_prop(id, key);
             let line = format!(
