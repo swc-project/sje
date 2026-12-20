@@ -2087,8 +2087,7 @@ impl Heap {
             )
             && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
         {
-            self.typed_array_set_canonical_index(invoker, obj_id, num, value)?;
-            return Ok(true);
+            return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
         }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
@@ -2564,8 +2563,7 @@ impl Heap {
                 Some(crate::exotic::ExoticObject::TypedArray(_))
             )
         {
-            self.typed_array_set_elem(invoker, oid, idx as usize, value)?;
-            return Ok(true);
+            return self.typed_array_set_elem(invoker, oid, idx as usize, value);
         }
         if key.is_object_like() && !target.is_nullish() {
             let key = self.element_key_to_primitive(invoker, key, [target, value])?;

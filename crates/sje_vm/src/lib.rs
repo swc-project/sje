@@ -5481,6 +5481,97 @@ mod tests {
         );
     }
 
+    /// Runs `expr` with `u` bound to a `Uint8Array` `[1, 2]` on an immutable buffer.
+    fn run_immutable_u8(expr: &str) -> String {
+        run_js(&format!(
+            "const u = new Uint8Array(new Uint8Array([1, 2]).buffer.transferToImmutable()); {expr}"
+        ))
+    }
+
+    #[test]
+    fn immutable_array_buffers() {
+        let out = run_js(
+            "const b = new ArrayBuffer(2); const i = b.transferToImmutable(4); [b.detached, i.immutable, i.byteLength, i.resizable].join()",
+        );
+        assert_eq!(out, "true,true,4,false");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(8); const i = b.sliceToImmutable(2, 5); [b.detached, i.immutable, i.byteLength].join()",
+        );
+        assert_eq!(out, "false,true,3");
+
+        assert_eq!(run_js("new ArrayBuffer(1).immutable"), "false");
+
+        assert_eq!(
+            run_js_err("new ArrayBuffer(1).transferToImmutable().transfer()"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("new ArrayBuffer(1).transferToImmutable().resize(0)"),
+            "TypeError"
+        );
+
+        let out = run_js(
+            "let n = 0; try { new ArrayBuffer(1).transferToImmutable().resize({ valueOf() { n++; return 0; } }); } catch (e) {} n",
+        );
+        assert_eq!(out, "0");
+
+        assert_eq!(
+            run_js_err("new DataView(new ArrayBuffer(1).transferToImmutable()).setUint8(0, 1)"),
+            "TypeError"
+        );
+
+        assert_eq!(run_immutable_u8("u[0] = 9; u[0]"), "1");
+
+        assert_eq!(
+            run_strict_err(
+                "const u = new Uint8Array(new ArrayBuffer(1).transferToImmutable()); u[0] = 9"
+            ),
+            "TypeError"
+        );
+
+        let out = run_immutable_u8(
+            "let n = 0; [Reflect.set(u, 0, { valueOf() { n++; return 3; } }), n].join()",
+        );
+        assert_eq!(out, "false,0");
+
+        let out = run_immutable_u8(
+            "const d = Object.getOwnPropertyDescriptor(u, 0); [d.value, d.writable, d.configurable].join()",
+        );
+        assert_eq!(out, "1,false,false");
+
+        let out = run_immutable_u8(
+            "[Reflect.defineProperty(u, 0, { value: 1 }), Reflect.defineProperty(u, 0, { value: 2 })].join()",
+        );
+        assert_eq!(out, "true,false");
+
+        assert_eq!(
+            run_immutable_u8("Object.isFrozen(Object.freeze(u))"),
+            "true"
+        );
+
+        assert_eq!(
+            run_immutable_u8("try { u.fill(0); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_immutable_u8("try { u.set([0]); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        assert_eq!(run_immutable_u8("u.slice().join()"), "1,2");
+
+        let out = run_immutable_u8(
+            "try { Uint8Array.from.call(function () { return u; }, [0]); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_immutable_u8("try { Atomics.store(u, 0, 0); } catch (e) { e.name; }");
+        assert_eq!(out, "TypeError");
+    }
+
     /// Runs `expr` and returns the name of the error it throws, or `none`.
     fn run_error_name(expr: &str) -> String {
         run_js(&format!(

@@ -383,14 +383,16 @@ impl Heap {
                 )
                 && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
             {
+                if self.typed_array_is_immutable(oid) {
+                    return Ok(false);
+                }
                 if receiver == target {
-                    self.typed_array_set_elem(
+                    return self.typed_array_set_elem(
                         invoker,
                         oid,
                         numeric_idx.unwrap_or(usize::MAX),
                         val,
-                    )?;
-                    return Ok(true);
+                    );
                 }
                 if numeric_idx.is_none_or(|idx| idx >= self.typed_array_len(oid)) {
                     return Ok(true);
@@ -441,9 +443,14 @@ impl Heap {
                 )
                 && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
             {
+                let mutable = !self.typed_array_is_immutable(oid);
                 return numeric_idx
                     .filter(|&idx| idx < self.typed_array_len(oid))
-                    .map(|_| PropAttrs::default());
+                    .map(|_| PropAttrs {
+                        kind: PropKind::Data { writable: mutable },
+                        enumerable: true,
+                        configurable: mutable,
+                    });
             }
             return self.get_own_prop_attrs(oid, key);
         }
@@ -998,8 +1005,7 @@ impl Heap {
                 if let Some(idx) = numeric_idx
                     && idx < self.typed_array_len(recv_oid)
                 {
-                    self.typed_array_set_elem(invoker, recv_oid, idx, val)?;
-                    return Ok(true);
+                    return self.typed_array_set_elem(invoker, recv_oid, idx, val);
                 }
                 return Ok(false);
             }
@@ -2331,8 +2337,9 @@ impl Heap {
                 return Ok(JsValue::UNDEFINED);
             };
             let val = self.typed_array_get_elem(oid, idx);
+            let mutable = !self.typed_array_is_immutable(oid);
             return Ok(JsValue::from_obj_id(
-                self.alloc_data_descriptor_obj(val, true, true, true),
+                self.alloc_data_descriptor_obj(val, mutable, true, mutable),
             ));
         }
         let Some(attrs) = self.get_own_prop_attrs(oid, key) else {
