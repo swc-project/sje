@@ -295,6 +295,7 @@ mod tests {
             prototype_writable: true,
             bound_this: None,
             is_arrow: false,
+            is_constructor: true,
             extra_props: None,
             home_object: None,
             super_ctor: None,

@@ -916,6 +916,9 @@ pub struct JsObject {
     inline_cap: u8,
     flags: u8,
     pub is_error: bool,
+    /// `true` for an arguments object, which has the `Arguments` built-in tag
+    /// in `Object.prototype.toString`.
+    pub is_arguments: bool,
 }
 
 const _: () = {
@@ -953,6 +956,7 @@ impl JsObject {
             inline_cap: INLINE_SLOT_CAP as u8,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 
@@ -977,6 +981,7 @@ impl JsObject {
             inline_cap: 0,
             flags: 0,
             is_error: false,
+            is_arguments: false,
         }
     }
 
@@ -1253,6 +1258,9 @@ pub struct JsClosure {
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
     pub is_arrow: bool,
+    /// `true` when the closure has a `[[Construct]]` method: it is not an
+    /// arrow, generator, or async function.
+    pub is_constructor: bool,
     pub extra_props: Option<ObjId>,
     pub home_object: Option<JsValue>,
     pub super_ctor: Option<JsValue>,
@@ -5339,7 +5347,7 @@ impl Heap {
     /// Returns `true` if `val` can be invoked as a constructor (`new` / `Reflect.construct`).
     pub fn is_constructor_val(&self, val: JsValue) -> bool {
         if let Some(fid) = val.as_func_id() {
-            return !self.get_closure(fid).is_arrow;
+            return self.get_closure(fid).is_constructor;
         }
         if let Some(nid) = val.as_native_fn_id() {
             return self.native_fn(nid).is_constructor;

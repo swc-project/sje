@@ -1170,6 +1170,219 @@ pub(crate) fn fill(
     })
 }
 
+/// Returns `true` if `c` is a constructor other than the intrinsic `%Array%`.
+fn is_custom_constructor(heap: &Heap, c: JsValue) -> bool {
+    !heap
+        .array_ctor
+        .is_some_and(|id| c == JsValue::from_obj_id(id))
+        && heap.is_constructor_val(c)
+}
+
+/// Returns the new array of `Array.from` and `Array.of`: `Construct(c, args)`
+/// when `c` is a constructor other than the intrinsic `%Array%`, otherwise an
+/// empty `Array` that the caller fills with `store_from`. For `%Array%`, an
+/// empty array gives the same result as `Construct(%Array%, «len»)`, because
+/// script code cannot observe the array before the method returns it.
+fn construct_or_array_create(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    c: JsValue,
+    len: Option<u64>,
+) -> JsResult<SpeciesTarget> {
+    if is_custom_constructor(heap, c) {
+        let a = match len {
+            Some(len) => inv.construct_value(heap, c, &[JsValue::from_number(len as f64)])?,
+            None => inv.construct_value(heap, c, &[])?,
+        };
+        heap.push_temp_root(a);
+        return Ok(SpeciesTarget::Custom(a));
+    }
+    alloc_result(heap, len.unwrap_or(0)).map(SpeciesTarget::Fresh)
+}
+
+/// `CreateDataPropertyOrThrow(a, k, v)` for the `k`-th element of an
+/// `Array.from` or `Array.of` result. A fresh array gets `v` appended, because
+/// the methods store the elements in index order.
+#[inline(always)]
+fn store_from(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    a: SpeciesTarget,
+    k: u64,
+    v: JsValue,
+) -> JsResult<()> {
+    match a {
+        SpeciesTarget::Fresh(aid) => push_fresh(heap, aid, v),
+        SpeciesTarget::Custom(a) => {
+            let mark = heap.temp_roots_mark();
+            heap.push_temp_root(v);
+            let res = create_data_index(heap, inv, a, k, v);
+            heap.truncate_temp_roots(mark);
+            res
+        }
+    }
+}
+
+/// Finishes an `Array.from` or `Array.of` result with `Set(a, "length", len, true)`.
+fn finish_from(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    a: SpeciesTarget,
+    len: u64,
+) -> JsResult<JsValue> {
+    match a {
+        SpeciesTarget::Fresh(aid) => Ok(finish_fresh(heap, aid)),
+        SpeciesTarget::Custom(a) => {
+            set_length(heap, inv, a, len)?;
+            Ok(a)
+        }
+    }
+}
+
+/// `Array.from(items [, mapfn [, thisArg]])`.
+pub(crate) fn from(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    this: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let items = arg(args, 0);
+    let map_fn = arg(args, 1);
+    let this_arg = arg(args, 2);
+    let map_fn = if map_fn.is_undefined() {
+        None
+    } else if heap.is_callable_val(map_fn) {
+        Some(map_fn)
+    } else {
+        return Err(JsError::type_error("Array.from: mapper is not a function"));
+    };
+    rooted(heap, inv, |heap, inv| {
+        if let Some(aid) = items.as_arr_id()
+            && heap.array_iterates_by_default(aid)
+            && !is_custom_constructor(heap, this)
+        {
+            return from_array(heap, inv, aid, map_fn, this_arg);
+        }
+        let k_iter = PropKey::Sym(heap.well_known_symbols.iterator);
+        let using_iterator = heap.get_prop_key_invoker(inv, items, k_iter)?;
+        if !using_iterator.is_nullish() {
+            // `GetMethod` rejects a non-callable method before `Construct(C)`.
+            if !heap.is_callable_val(using_iterator) {
+                return Err(JsError::type_error(
+                    "Array.from: @@iterator is not a function",
+                ));
+            }
+            heap.push_temp_root(using_iterator);
+            return from_iterable(heap, inv, this, items, using_iterator, map_fn, this_arg);
+        }
+        let len = length_of_array_like(heap, inv, items)?;
+        let a = construct_or_array_create(heap, inv, this, Some(len))?;
+        for k in 0..len {
+            // Nothing allocates between the read and the call, and the call
+            // roots its arguments.
+            let value = get_index(heap, inv, items, k)?;
+            let value = match map_fn {
+                Some(f) => inv.invoke(heap, f, this_arg, &[value, index_value(k)])?,
+                None => value,
+            };
+            store_from(heap, inv, a, k, value)?;
+        }
+        finish_from(heap, inv, a, len)
+    })
+}
+
+/// `Array.from(items, mapfn, thisArg)` for an array `items` that iterates with
+/// the built-in array iterator and a `this` value that makes a plain `Array`.
+/// It reads the elements in the order that the array iterator reads them.
+fn from_array(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    items: ArrId,
+    map_fn: Option<JsValue>,
+    this_arg: JsValue,
+) -> JsResult<JsValue> {
+    let elems = &heap.get_array(items).elements;
+    if map_fn.is_none() && !elems.iter().any(|v| v.is_empty()) {
+        // `alloc_array` charges the element storage, so only check the budget here.
+        let bytes = elems.len().saturating_mul(size_of::<JsValue>());
+        heap.check_heap_request(bytes)?;
+        let elems = heap.get_array(items).elements.clone();
+        return Ok(JsValue::from_arr_id(heap.alloc_array(elems)));
+    }
+    let len = heap.get_array(items).elements.len() as u64;
+    let aid = alloc_result(heap, len)?;
+    let src = JsValue::from_arr_id(items);
+    let mut k = 0;
+    while k < heap.get_array(items).elements.len() as u64 {
+        let value = get_index(heap, inv, src, k)?;
+        let value = match map_fn {
+            Some(f) => inv.invoke(heap, f, this_arg, &[value, index_value(k)])?,
+            None => value,
+        };
+        push_fresh(heap, aid, value)?;
+        k += 1;
+    }
+    Ok(finish_fresh(heap, aid))
+}
+
+/// The iterable branch of `Array.from`, which iterates `items` with the
+/// callable `@@iterator` method `method`.
+fn from_iterable(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    c: JsValue,
+    items: JsValue,
+    method: JsValue,
+    map_fn: Option<JsValue>,
+    this_arg: JsValue,
+) -> JsResult<JsValue> {
+    let a = construct_or_array_create(heap, inv, c, None)?;
+    let iter = inv.invoke(heap, method, items, &[])?;
+    if !iter.is_object_like() {
+        return Err(JsError::type_error("Iterator result is not an object"));
+    }
+    heap.push_temp_root(iter);
+    let record = heap.get_iterator_direct(inv, iter)?;
+    if let Some(next) = record.next_method {
+        heap.push_temp_root(next);
+    }
+    let mut k = 0;
+    loop {
+        let (value, done) = heap.iterator_record_step(inv, record)?;
+        if done {
+            return finish_from(heap, inv, a, k);
+        }
+        let stored = match map_fn {
+            Some(f) => inv
+                .invoke(heap, f, this_arg, &[value, index_value(k)])
+                .and_then(|mapped| store_from(heap, inv, a, k, mapped)),
+            None => store_from(heap, inv, a, k, value),
+        };
+        if let Err(e) = stored {
+            heap.iterator_close_on_error(inv, iter, &e);
+            return Err(e);
+        }
+        k += 1;
+    }
+}
+
+/// `Array.of(...items)`.
+pub(crate) fn of(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    this: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let len = args.len() as u64;
+    rooted(heap, inv, |heap, inv| {
+        let a = construct_or_array_create(heap, inv, this, Some(len))?;
+        for (k, &value) in args.iter().enumerate() {
+            store_from(heap, inv, a, k as u64, value)?;
+        }
+        finish_from(heap, inv, a, len)
+    })
+}
+
 /// `Array.prototype.copyWithin`.
 pub(crate) fn copy_within(
     heap: &mut Heap,

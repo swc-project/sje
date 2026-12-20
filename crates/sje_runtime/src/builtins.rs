@@ -60,6 +60,57 @@ pub fn install_builtins(heap: &mut Heap) {
     // ECMA-262 defines every property of the built-in objects as non-enumerable.
     heap.make_all_props_non_enumerable();
     crate::wrapper::install_primitive_wrappers(heap);
+    install_array_unscopables(heap);
+}
+
+/// Installs `Array.prototype[@@unscopables]`: a null-prototype object whose
+/// own enumerable properties name the methods that a `with` statement does
+/// not bind. It runs after `make_all_props_non_enumerable`, because ECMA-262
+/// makes these properties enumerable.
+fn install_array_unscopables(heap: &mut Heap) {
+    let proto = heap.protos.array_proto;
+    let unscopables = heap.alloc_object_with_proto(None);
+    for name in [
+        "at",
+        "copyWithin",
+        "entries",
+        "fill",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "includes",
+        "keys",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "values",
+    ] {
+        let key = PropKey::Str(heap.intern(name));
+        let _ = heap.object_define_own_property(
+            unscopables,
+            key,
+            Some(JsValue::TRUE),
+            Some(true),
+            None,
+            None,
+            Some(true),
+            Some(true),
+        );
+    }
+    let unscopables_key = PropKey::Sym(heap.well_known_symbols.unscopables);
+    let _ = heap.object_define_own_property(
+        proto,
+        unscopables_key,
+        Some(JsValue::from_obj_id(unscopables)),
+        Some(false),
+        None,
+        None,
+        Some(false),
+        Some(true),
+    );
 }
 
 #[inline(always)]
@@ -139,6 +190,7 @@ fn install_math(heap: &mut Heap) {
             ("random", 0, math_random),
         ],
     );
+    crate::temporal::define_to_string_tag(heap, obj, "Math");
 
     heap.set_global("Math", JsValue::from_obj_id(obj));
 }
@@ -251,8 +303,8 @@ fn install_string(heap: &mut Heap) {
 fn install_array(heap: &mut Heap) {
     let obj = heap.alloc_object();
     install_method_on_obj(heap, obj, "isArray", 1, array_is_array);
-    install_method_on_obj(heap, obj, "from", 1, array_from);
-    install_method_on_obj(heap, obj, "of", 0, array_of);
+    install_method_on_obj(heap, obj, "from", 1, array_proto::from);
+    install_method_on_obj(heap, obj, "of", 0, array_proto::of);
 
     let proto = heap.protos.array_proto;
     let methods: &[(&str, u16, NativeFn)] = &[
@@ -376,6 +428,7 @@ fn install_json(heap: &mut Heap) {
     let obj = heap.alloc_object();
     install_method_on_obj(heap, obj, "parse", 1, builtin_json_parse);
     install_method_on_obj(heap, obj, "stringify", 3, builtin_json_stringify);
+    crate::temporal::define_to_string_tag(heap, obj, "JSON");
     heap.set_global("JSON", JsValue::from_obj_id(obj));
 }
 
@@ -2691,73 +2744,6 @@ fn array_is_array(
     Ok(JsValue::from_bool(array_proto::is_array(heap, v)?))
 }
 
-fn array_from(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
-    if map_fn.is_some_and(|cb| !heap.is_callable_val(cb)) {
-        return Err(JsError::type_error("Array.from mapper must be callable"));
-    }
-    if src.is_nullish() {
-        return Err(JsError::type_error(
-            "Array.from requires an iterable or array-like value",
-        ));
-    }
-    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let items = if src.is_array() || src.is_string() || src.is_set() || src.is_map() {
-        heap.collect_iterable(invoker, src)?
-    } else if let Some(oid) = src.as_obj_id() {
-        let sym_iter = heap.well_known_symbols.iterator;
-        let has_iter = heap.has_object_symbol_prop(oid, sym_iter);
-        if has_iter {
-            heap.collect_iterable(invoker, src)?
-        } else {
-            let len_val = heap.get_object_prop(oid, heap.well_known.length);
-            let len = heap.to_uint32_val(len_val) as usize;
-            heap.check_heap_request(len.saturating_mul(size_of::<JsValue>()))?;
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                let v = heap.get_element(src, JsValue::from_i32(i as i32))?;
-                out.push(v);
-            }
-            out
-        }
-    } else {
-        Vec::new()
-    };
-
-    let out_id = heap.alloc_array(items);
-    if let Some(cb) = map_fn {
-        let root_mark = heap.push_gc_root(JsValue::from_arr_id(out_id));
-        let res = (|| -> JsResult<()> {
-            let len = heap.get_array(out_id).elements.len();
-            for i in 0..len {
-                let item = heap.get_array(out_id).elements[i];
-                let mapped =
-                    invoker.invoke(heap, cb, this_arg, &[item, JsValue::from_i32(i as i32)])?;
-                heap.get_array_mut(out_id).elements[i] = mapped;
-            }
-            Ok(())
-        })();
-        heap.truncate_gc_roots(root_mark);
-        res?;
-    }
-    Ok(JsValue::from_arr_id(out_id))
-}
-
-fn array_of(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    Ok(JsValue::from_arr_id(heap.alloc_array(args.to_vec())))
-}
-
 fn array_push(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -4284,6 +4270,11 @@ pub(crate) fn object_proto_to_string(
     };
     let tag = if array_proto::is_array(heap, this_val)? {
         "[object Array]"
+    } else if this_val
+        .as_obj_id()
+        .is_some_and(|oid| heap.get_object(oid).is_arguments)
+    {
+        "[object Arguments]"
     } else if this_val.is_string() {
         "[object String]"
     } else if this_val.is_number() {
