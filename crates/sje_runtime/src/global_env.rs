@@ -182,6 +182,7 @@ impl Heap {
         }
         let global = JsValue::from_obj_id(self.global_obj);
         self.set_prop_key_invoker(invoker, global, PropKey::Str(key), value)
+            .map(|_| ())
     }
 
     /// Deletes the global binding `key` (ECMA-262 DeleteBinding of the global environment)

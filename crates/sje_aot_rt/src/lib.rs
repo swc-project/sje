@@ -349,6 +349,8 @@ define_runtime_symbols!(
     sje_rt_eq,
     sje_rt_lt,
     sje_rt_le,
+    sje_rt_gt,
+    sje_rt_ge,
     sje_rt_in,
     sje_rt_instanceof,
     sje_rt_get_global,
@@ -786,15 +788,29 @@ unsafe extern "C" fn sje_rt_eq(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
     unsafe { (*ctx).heap().abstract_eq(v(a), v(b)) as u64 }
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_lt(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().less_than(v(a), v(b)) as u64 }
+macro_rules! relational_helper {
+    ($name:ident, $compare:ident) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
+            unsafe {
+                let heap = (*ctx).heap();
+                let result = heap
+                    .relational_operands((*ctx).vm(), v(a), v(b))
+                    .map(|(lhs, rhs)| heap.$compare(lhs, rhs));
+                (*ctx).refresh_views();
+                match result {
+                    Ok(value) => value as u64,
+                    Err(err) => (*ctx).finish(Err(err)),
+                }
+            }
+        }
+    };
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_le(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
-    unsafe { (*ctx).heap().less_eq(v(a), v(b)) as u64 }
-}
+relational_helper!(sje_rt_lt, less_than);
+relational_helper!(sje_rt_le, less_eq);
+relational_helper!(sje_rt_gt, greater_than);
+relational_helper!(sje_rt_ge, greater_eq);
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_in(ctx: *mut AotContext, a: u64, b: u64) -> u64 {
@@ -863,10 +879,18 @@ unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u
 }
 
 /// Returns the `this` value that a non-strict function binds for the call `this` value
-/// `this_val` (ECMA-262 OrdinaryCallBindThis).
+/// `this_val` (ECMA-262 OrdinaryCallBindThis). A primitive becomes a new wrapper object,
+/// which the calling function keeps in its root frame.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> u64 {
-    unsafe { (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits() }
+    unsafe {
+        let res = (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits();
+        if res != this_val {
+            // Boxing a primitive allocates and can relocate the object slabs.
+            (*ctx).refresh_views();
+        }
+        res
+    }
 }
 
 /// Runs `Instr::DeclareGlobals` for the declarations in module string `decls_idx`.
@@ -1193,10 +1217,10 @@ unsafe fn sje_rt_set_prop_slow(
                 obj_ref.is_fast_shape().then_some(obj_ref.shape_id)
             };
             let mut ic = ShapeIc::new();
-            let res = heap
-                .set_property_ic_invoker(vm, target, key, value, &mut ic)
-                .map(|()| JsValue::UNDEFINED);
-            if res.is_ok() {
+            let res = heap.set_property_ic_invoker(vm, target, key, value, &mut ic);
+            let succeeded = matches!(res, Ok(true));
+            let res = finish_set(heap, vm, res, proto_id, PropKey::Str(key));
+            if succeeded {
                 let (ics, vm_ics) = vm.ic_slots_mut(pid);
                 if ic.shape_id != IC_UNINITIALIZED {
                     ics[ic_i] = ic;
@@ -1208,11 +1232,29 @@ unsafe fn sje_rt_set_prop_slow(
             (*ctx).refresh_views();
             return (*ctx).finish(res);
         }
-        let res = heap
-            .set_prop_key_invoker(vm, target, PropKey::Str(key), value)
-            .map(|()| JsValue::UNDEFINED);
+        let res = heap.set_prop_key_invoker(vm, target, PropKey::Str(key), value);
+        let res = finish_set(heap, vm, res, proto_id, PropKey::Str(key));
         (*ctx).refresh_views();
         (*ctx).finish(res)
+    }
+}
+
+/// Finishes a property assignment in the function `proto_id`: a rejected `[[Set]]` throws
+/// a `TypeError` in strict mode code and is ignored otherwise (ECMA-262 PutValue).
+#[inline]
+fn finish_set(
+    heap: &Heap,
+    vm: &Vm,
+    res: JsResult<bool>,
+    proto_id: u32,
+    key: PropKey,
+) -> JsResult<JsValue> {
+    match res {
+        Ok(false) if vm.prepared().module().functions[proto_id as usize].strict => {
+            Err(heap.failed_assignment_error(key))
+        }
+        Ok(_) => Ok(JsValue::UNDEFINED),
+        Err(e) => Err(e),
     }
 }
 
@@ -1254,13 +1296,21 @@ unsafe extern "C" fn sje_rt_get_elem(ctx: *mut AotContext, obj: u64, key: u64) -
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_set_elem(ctx: *mut AotContext, obj: u64, key: u64, val: u64) -> u64 {
+unsafe extern "C" fn sje_rt_set_elem(
+    ctx: *mut AotContext,
+    obj: u64,
+    key: u64,
+    val: u64,
+    strict: u32,
+) -> u64 {
     unsafe {
         let vm = (*ctx).vm();
-        let res = (*ctx)
-            .heap()
-            .set_element_invoker(vm, v(obj), v(key), v(val))
-            .map(|()| JsValue::UNDEFINED);
+        let heap = (*ctx).heap();
+        let res = match heap.set_element_invoker(vm, v(obj), v(key), v(val)) {
+            Ok(false) if strict != 0 => Err(heap.failed_assignment_error_val(v(key))),
+            Ok(_) => Ok(JsValue::UNDEFINED),
+            Err(e) => Err(e),
+        };
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -1355,7 +1405,11 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
                 .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
                 .collect()
         } else {
-            Vec::new()
+            heap.extra_props_enumerable_keys(target)
+                .unwrap_or_default()
+                .into_iter()
+                .map(JsValue::from_str_id)
+                .collect()
         };
         let id = heap.alloc_array(keys);
         (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
