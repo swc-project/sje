@@ -6983,6 +6983,11 @@ mod tests {
         );
         assert_eq!(out, "TypeError,false");
 
+        let out = run_js_with_temp_root_gc(
+            "const g = (v) => { for (let j = 0; j < 64; j++) String(j); return 'x'.repeat(2) + v; }; [Array.from([1, , 3], g), Array.from({ length: 2, 0: 'a' }, g), Array.from(new Set(['s']), g)].join('|');",
+        );
+        assert_eq!(out, "xx1,xxundefined,xx3|xxa,xxundefined|xxs");
+
         let out = run_js_err_name("Array.from([], null);");
         assert_eq!(out, "TypeError");
 
