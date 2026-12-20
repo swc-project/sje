@@ -443,7 +443,7 @@ pub struct PreparedModule {
     pub(crate) func_meta: Vec<PreparedFuncMeta>,
     pub(crate) pure_ctor_indices: Vec<u16>,
     pub(crate) pure_ctors: Vec<PureCtorFastPath>,
-    pure_ctors_initialized: bool,
+    pub(crate) pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
     pub(crate) global_cache: Vec<GlobalCacheEntry>,
     pub(crate) template_cache: Vec<JsValue>,
@@ -570,7 +570,7 @@ impl PreparedModule {
     }
 
     /// Populates [`Self::pure_ctors`] and [`Self::pure_ctor_indices`]
-    /// once per module for AOT constructor fast paths.
+    /// once per module for VM and AOT constructor fast paths.
     pub fn init_pure_ctors(&mut self, proto_key: StrId) {
         if self.pure_ctors_initialized {
             return;
@@ -2885,6 +2885,7 @@ impl Vm {
         )
     }
 
+    #[inline(never)]
     fn exec_construct(
         &mut self,
         heap: &mut Heap,
@@ -2896,21 +2897,66 @@ impl Vm {
     ) -> JsResult<()> {
         let callee_val = self.regs[base + callee as usize];
         if let Some(fid) = callee_val.as_func_id() {
-            if !heap.get_closure(fid).is_constructor {
-                cold_path();
-                return Err(JsError::type_error("Target is not a constructor"));
-            }
-            let (proto_obj_opt, target_proto, bound_this, has_super, field_init, module_exports) = {
+            let (
+                proto_obj_opt,
+                target_proto,
+                bound_this,
+                is_arrow,
+                is_constructor,
+                has_super,
+                field_init,
+                module_exports,
+                has_upvalues,
+            ) = {
                 let cl = heap.get_closure(fid);
                 (
                     cl.prototype,
                     cl.proto_id,
                     cl.bound_this,
+                    cl.is_arrow,
+                    cl.is_constructor,
                     cl.is_derived,
                     cl.field_init,
                     cl.module_exports,
+                    !cl.upvalues.is_empty(),
                 )
             };
+            if !is_constructor {
+                cold_path();
+                return Err(JsError::type_error("Target is not a constructor"));
+            }
+            if !heap.has_execution_limits()
+                && !is_arrow
+                && !has_super
+                && field_init.is_none()
+                && bound_this.is_none()
+                && module_exports.is_none()
+                && !has_upvalues
+            {
+                if !self.prepared.pure_ctors_initialized {
+                    cold_path();
+                    self.prepared.init_pure_ctors(heap.well_known.proto_key);
+                }
+                let ctor_idx = self.prepared.pure_ctor_indices[target_proto as usize];
+                if ctor_idx != NO_PURE_CTOR {
+                    let fast = &mut self.prepared.pure_ctors[ctor_idx as usize];
+                    let cached = if let Some(proto_obj) = proto_obj_opt
+                        && fast.proto_set_version == heap.proto_set_version
+                        && fast.expected_proto == proto_obj
+                    {
+                        Some((proto_obj, fast.final_shape_id))
+                    } else {
+                        fast.prepare_cache_slow(heap, fid)
+                    };
+                    if let Some((proto_obj, final_shape_id)) = cached {
+                        let args_base = base + args_start as usize;
+                        let args = &self.regs[args_base..args_base + argc as usize];
+                        let inst = fast.alloc_instance(heap, proto_obj, final_shape_id, args);
+                        self.regs[base + dst as usize] = JsValue::from_obj_id(inst);
+                        return Ok(());
+                    }
+                }
+            }
             if has_super {
                 let call_args: SmallVec<[JsValue; 8]> = self.regs
                     [base + args_start as usize..base + args_start as usize + argc as usize]

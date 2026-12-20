@@ -11007,7 +11007,7 @@ mod tests {
         assert_eq!(out, "1,2,11,false,false");
 
         let (out, vm, heap) = run_js_inspect(
-            "function Holder(v) { this.x = v; }\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\n[h1.x, h2.x].join(',');",
+            "function Holder(v) { this.x = v + 0; }\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\n[h1.x, h2.x].join(',');",
         );
         assert_eq!(out, "1,2");
         let has_active_transition = vm.prepared.vm_ics.iter().flatten().any(|ic| {
@@ -11022,7 +11022,7 @@ mod tests {
         assert!(has_active_transition);
 
         let (out, vm, heap) = run_js_inspect(
-            "function Holder(v) { this.x = v; }\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\nconst proxy = new Proxy({}, {});\nObject.setPrototypeOf(Holder.prototype, proxy);\nconst h3 = new Holder(9);\n[h1.x, h2.x, h3.x].join(',');",
+            "function Holder(v) { this.x = v + 0; }\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\nconst proxy = new Proxy({}, {});\nObject.setPrototypeOf(Holder.prototype, proxy);\nconst h3 = new Holder(9);\n[h1.x, h2.x, h3.x].join(',');",
         );
         assert_eq!(out, "1,2,9");
         let has_active_transition = vm.prepared.vm_ics.iter().flatten().any(|ic| {
@@ -11037,7 +11037,7 @@ mod tests {
         assert!(!has_active_transition);
 
         let (out, vm, heap) = run_js_inspect(
-            "function Holder(v) { this.x = v; }\nObject.defineProperty(Holder.prototype, 'y', { get() { return 0; } });\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\n[h1.x, h2.x].join(',');",
+            "function Holder(v) { this.x = v + 0; }\nObject.defineProperty(Holder.prototype, 'y', { get() { return 0; } });\nconst h1 = new Holder(1);\nconst h2 = new Holder(2);\n[h1.x, h2.x].join(',');",
         );
         assert_eq!(out, "1,2");
         let has_active_transition = vm.prepared.vm_ics.iter().flatten().any(|ic| {
@@ -11074,6 +11074,140 @@ mod tests {
         );
         assert_eq!(out, "400,20");
         assert!(gcs > 0);
+    }
+
+    #[test]
+    fn vm_pure_ctor_fast_path() {
+        let run_inspect = |src: &str, ctor_name: &str| -> (String, bool, bool, bool) {
+            let module = compile_source(src, "pure_ctor.js").unwrap();
+            let mut heap = Heap::new();
+            let mut vm = Vm::new(module, &mut heap);
+            let val = vm.run(&mut heap).unwrap();
+            let out = heap.value_to_string(val);
+            let initialized = vm.prepared.pure_ctors_initialized;
+            let fn_idx = vm
+                .prepared
+                .module
+                .functions
+                .iter()
+                .position(|proto| vm.prepared.module.strings[proto.name_str as usize] == ctor_name)
+                .unwrap();
+            let ctor_idx = vm.prepared.pure_ctor_idx(fn_idx);
+            let recognized = ctor_idx != NO_PURE_CTOR;
+            let cached = recognized
+                && vm.prepared.pure_ctors()[ctor_idx as usize].proto_set_version
+                    == heap.proto_set_version;
+            (out, initialized, recognized, cached)
+        };
+
+        let (out, initialized, recognized, cached) = run_inspect(
+            "function Point(x, y) { this.x = x; this.y = y; }\n1 + 2;",
+            "Point",
+        );
+        assert_eq!(out, "3");
+        assert!(!initialized);
+        assert!(!recognized);
+        assert!(!cached);
+
+        let (out, initialized, recognized, cached) = run_inspect(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nlet p = new Point(1, 2); const d = new Point(3, 4); for (let i = 0; i < 10; i++) p = p.add(d); [p.x, p.y, p instanceof Point, Object.keys(p).join(':')].join(',');",
+            "Point",
+        );
+        assert_eq!(out, "31,42,true,x:y");
+        assert!(initialized);
+        assert!(recognized);
+        assert!(cached);
+
+        let out = run_js(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(5); const b = new Point(1, 2, 3, 4); const c = new Point();\n[a.x, String(a.y), b.x, b.y, String(c.x), String(c.y), Object.keys(a).join(':')].join(',');",
+        );
+        assert_eq!(out, "5,undefined,1,2,undefined,undefined,x:y");
+
+        let out = run_js(
+            "function Swap(a, b) { this.first = b; this.second = a; this.tag = 'ok'; this.flag = false; return this; }\nconst s = new Swap(10, 20); const t = new Swap(7); const z = new Swap();\n[s.first, s.second, s.tag, s.flag, String(t.first), t.second, String(z.first), String(z.second), Object.keys(s).join(':')].join(',');",
+        );
+        assert_eq!(
+            out,
+            "20,10,ok,false,undefined,7,undefined,undefined,first:second:tag:flag"
+        );
+
+        let (out, _, recognized, cached) = run_inspect(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(1, 2);\nlet hits = 0;\nObject.defineProperty(Point.prototype, 'x', { set(v) { hits += v; }, get() { return -1; } });\nconst b = new Point(7, 8);\n[a.x, a.y, b.x, b.y, hits, b.hasOwnProperty('x')].join(',');",
+            "Point",
+        );
+        assert_eq!(out, "1,2,-1,8,7,false");
+        assert!(recognized);
+        assert!(!cached);
+
+        let (out, _, recognized, cached) = run_inspect(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(1, 2);\nPoint.prototype = { tag: 99 };\nconst b = new Point(3, 4);\n[a.x, String(a.tag), b.x, b.y, b.tag, b instanceof Point].join(',');",
+            "Point",
+        );
+        assert_eq!(out, "1,undefined,3,4,99,true");
+        assert!(recognized);
+        assert!(cached);
+
+        let out = run_js(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(1, 2);\nPoint.prototype = 123;\nconst b = new Point(3, 4);\n[a.x, b.x, b.y, Object.getPrototypeOf(b) === Object.prototype].join(',');",
+        );
+        assert_eq!(out, "1,3,4,true");
+
+        let out = run_js(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(1, 2);\nlet hits = 0;\nObject.defineProperty(Object.prototype, 'x', { set(v) { hits += v; }, get() { return -5; }, configurable: true });\nconst b = new Point(9, 10);\nPoint.prototype = null;\nconst c = new Point(4, 5);\nconst res = [a.x, b.x, b.y, c.x, c.y, hits, b.hasOwnProperty('x'), c.hasOwnProperty('x')].join(',');\ndelete Object.prototype.x;\nres;",
+        );
+        assert_eq!(out, "1,-5,10,-5,5,13,false,false");
+
+        let out = run_js(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(1, 2);\nconst proxy = new Proxy({}, { set(t, k, v, r) { t[k] = v; return true; } });\nObject.setPrototypeOf(Point.prototype, proxy);\nconst b = new Point(3, 4);\n[a.x, b.x, b.y].join(',');",
+        );
+        assert_eq!(out, "1,3,4");
+
+        let out = run_js(
+            "class Base { constructor(x) { this.x = x; } }\nclass Sub extends Base { constructor(x, y) { super(x); this.y = y; } }\nclass WithField { k = 10; constructor(x) { this.x = x; } }\nfunction Point(x, y) { this.x = x; this.y = y; }\nconst Bound = Point.bind(null, 5);\nlet extra = 10;\nfunction WithUpval(x) { this.x = x + extra; }\nconst s = new Sub(1, 2); const f = new WithField(3); const b = new Bound(6); const u = new WithUpval(4);\n[s.x, s.y, f.k, f.x, b.x, b.y, u.x].join(',');",
+        );
+        assert_eq!(out, "1,2,10,3,5,6,14");
+
+        let (out, initialized, recognized, cached) = run_inspect(
+            "const target = { x: 0 };\nfunction make() { return (x) => { this.x = x; }; }\nconst Arrow = make.call(target);\nlet err = '';\ntry { new Arrow(42); } catch (e) { err = e.name; }\n[err, target.x].join(',');",
+            "make",
+        );
+        assert_eq!(out, "TypeError,0");
+        assert!(!initialized);
+        assert!(!recognized);
+        assert!(!cached);
+
+        let (out, gcs) = run_js_gc(
+            "function Point(x, y) { this.x = x; this.y = y; }\nlet sum = 0; const keep = [];\nfor (let i = 0; i < 40; i++) { const p = new Point(i, i + 1); sum += p.x + p.y; if (i % 5 === 0) keep.push(p); }\n[sum, keep.length, keep[0].x, keep[7].y].join(',');",
+            4,
+        );
+        assert_eq!(out, "1600,8,0,36");
+        assert!(gcs > 0);
+
+        let limits = ExecutionLimits {
+            call_depth: Some(1),
+            ..Default::default()
+        };
+        let (mut vm, mut heap) = limited_vm(
+            "function Point(x, y) { this.x = x; this.y = y; }\nnew Point(1, 2);",
+            limits,
+        );
+        assert!(vm.run(&mut heap).is_err());
+        assert_eq!(
+            heap.termination_reason(),
+            Some(TerminationReason::CallDepth)
+        );
+        assert!(!vm.prepared.pure_ctors_initialized);
+
+        let limits = ExecutionLimits {
+            instructions: Some(1000),
+            ..Default::default()
+        };
+        let (mut vm, mut heap) = limited_vm(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst p = new Point(3, 4); p.x + p.y;",
+            limits,
+        );
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(7));
+        assert!(!vm.prepared.pure_ctors_initialized);
     }
 
     #[test]
