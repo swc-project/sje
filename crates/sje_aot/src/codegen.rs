@@ -146,6 +146,7 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::CallMethod { .. }
             | Instr::CallSpread { .. }
             | Instr::Construct { .. }
+            | Instr::ConstructSpread { .. }
     )
 }
 
@@ -482,6 +483,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::NewRegExp { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
+            | Instr::DynamicImportSource { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
             | Instr::ReexportBinding { .. }
@@ -584,6 +586,7 @@ fn is_loop_call_instr(instr: Instr) -> bool {
             | Instr::CallMethod { .. }
             | Instr::CallSpread { .. }
             | Instr::Construct { .. }
+            | Instr::ConstructSpread { .. }
             | Instr::NewObject { .. }
             | Instr::NewArray { .. }
             | Instr::ArrayPush { .. }
@@ -1869,7 +1872,8 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::DirectEval { dst, .. }
         | Instr::CallMethod { dst, .. }
         | Instr::CallSpread { dst, .. }
-        | Instr::Construct { dst, .. } => set(state, dst, KnownVal::Any),
+        | Instr::Construct { dst, .. }
+        | Instr::ConstructSpread { dst, .. } => set(state, dst, KnownVal::Any),
         // A primitive key stays unchanged; an object key becomes a primitive.
         Instr::ToElemKey { key, .. } => {
             if !get(state, key).is_non_object_prim() {
@@ -2369,6 +2373,7 @@ enum Helper {
     CallKnown,
     CallSpread,
     Construct,
+    ConstructSpread,
     Construct1,
     Construct2,
     Throw,
@@ -2378,7 +2383,7 @@ enum Helper {
     DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 71;
+const HELPER_COUNT: usize = 72;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2619,6 +2624,9 @@ impl HelperTable {
                 &[ptr_ty, i64t, i64t, i64t],
                 Some(i64t),
             ),
+            Helper::ConstructSpread => {
+                ("sje_rt_construct_spread", &[ptr_ty, i64t, i64t], Some(i64t))
+            }
             Helper::Construct => (
                 "sje_rt_construct",
                 &[ptr_ty, i64t, ptr_ty, i32t],
@@ -8710,6 +8718,20 @@ fn lower_function(
                 emit_exc_check(&mut b, res, &mut exc_block);
                 b.def_var(vars[dst as usize], res);
             }
+            Instr::ConstructSpread {
+                dst,
+                callee,
+                args_arr,
+            } => {
+                let h = refs.helper(b.func, Helper::ConstructSpread)?;
+                let c = b.use_var(vars[callee as usize]);
+                let a = b.use_var(vars[args_arr as usize]);
+                roots.spill(&mut b);
+                let call = b.ins().call(h, &[ctx_val, c, a]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+                b.def_var(vars[dst as usize], res);
+            }
             Instr::Construct {
                 dst,
                 callee,
@@ -8849,6 +8871,7 @@ fn lower_function(
             | Instr::NewRegExp { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
+            | Instr::DynamicImportSource { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
             | Instr::ReexportBinding { .. }
@@ -9373,7 +9396,12 @@ fn emit_get_elem_inline(
     let val = b
         .ins()
         .load(types::I64, MachMemFlags::trusted(), elem_addr, 0);
-    b.ins().jump(merge_blk, &[val.into()]);
+    // A hole has no own property, so the helper reads it through the prototype chain.
+    let is_hole = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, val, JsValue::EMPTY.raw_bits() as i64);
+    b.ins()
+        .brif(is_hole, slow_blk, &[], merge_blk, &[val.into()]);
 
     b.switch_to_block(slow_blk);
     roots.spill(b);

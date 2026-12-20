@@ -248,7 +248,8 @@ impl Heap {
             }
             if elems.len() == 1 {
                 let first = elems[0];
-                if first.is_nullish() {
+                // A hole joins to the empty string, like `null` and `undefined`.
+                if first.is_nullish() || first.is_empty() {
                     return 0.0;
                 }
                 return self.to_number(first);
@@ -1385,11 +1386,7 @@ impl Heap {
             }
             if let PropKey::Str(key) = pkey
                 && obj.has_exotic()
-                && matches!(
-                    obj.exotic(),
-                    Some(crate::exotic::ExoticObject::ModuleNamespace(_))
-                )
-                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
+                && let Some(val) = self.module_export_get(oid, key)?
             {
                 return Ok(val);
             }
@@ -1735,11 +1732,11 @@ impl Heap {
                 let len = self.get_string(sid).utf16_len();
                 return Ok(from_usize_len(len));
             }
-            if let Some(&method) = self.string_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
-            }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
                 return Ok(self.string_char_at_value(sid, idx));
+            }
+            if let Some(value) = self.proto_own_data_prop(self.protos.string_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1751,8 +1748,8 @@ impl Heap {
         }
 
         if target.is_number() {
-            if let Some(&method) = self.number_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.number_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1764,8 +1761,8 @@ impl Heap {
         }
 
         if target.is_bool() {
-            if let Some(&method) = self.boolean_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.boolean_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1777,8 +1774,8 @@ impl Heap {
         }
 
         if target.is_bigint() {
-            if let Some(&method) = self.bigint_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.bigint_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1797,8 +1794,8 @@ impl Heap {
                     .map(JsValue::from_str_id)
                     .unwrap_or(JsValue::UNDEFINED));
             }
-            if let Some(&method) = self.symbol_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.symbol_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1811,8 +1808,7 @@ impl Heap {
 
         if let Some(fid) = target.as_func_id() {
             if self.is_builtin_closure_prototype(fid, key) {
-                let proto = self.closure_prototype(fid);
-                return Ok(JsValue::from_obj_id(proto));
+                return Ok(self.closure_prototype_value(fid));
             }
             if self.is_builtin_fn_prop(target, key) {
                 return Ok(self.builtin_fn_prop_value(target, key));
@@ -1825,8 +1821,8 @@ impl Heap {
             if let Some(proto) = self.get_closure(fid).proto_override {
                 return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
             }
-            if let Some(&method) = self.function_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.function_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1849,8 +1845,8 @@ impl Heap {
             if let Some(proto) = self.native_fn(nid).proto_override {
                 return self.get_inherited_function_prop(invoker, proto, pkey, receiver);
             }
-            if let Some(&method) = self.function_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.function_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -2102,6 +2098,10 @@ impl Heap {
         if self.is_proxy_obj(obj_id) {
             return self.proxy_set(invoker, obj_id, pkey, value, receiver);
         }
+        if self.is_module_namespace(obj_id) {
+            // `[[Set]]` of a module namespace object always fails.
+            return Ok(false);
+        }
         if let PropKey::Str(key) = pkey
             && matches!(
                 self.get_object(obj_id).exotic(),
@@ -2263,9 +2263,7 @@ impl Heap {
                 if !self.get_closure(fid).prototype_writable {
                     return Ok(false);
                 }
-                if let Some(proto_id) = value.as_obj_id() {
-                    self.get_closure_mut(fid).prototype = Some(proto_id);
-                }
+                self.set_closure_prototype_value(fid, value);
                 return Ok(true);
             }
             if let PropKey::Str(key) = pkey
@@ -2809,8 +2807,7 @@ impl Heap {
                     JsValue::from_str_id(key_id),
                 );
             }
-            return Ok(self.function_methods.contains_key(&key_id)
-                || self.has_object_prop(self.protos.function_proto, key_id));
+            return Ok(self.has_object_prop(self.protos.function_proto, key_id));
         }
         if let Some(nid) = target.as_native_fn_id() {
             if key_id == self.well_known.name || key_id == self.well_known.length {
@@ -2828,8 +2825,7 @@ impl Heap {
                     JsValue::from_str_id(key_id),
                 );
             }
-            return Ok(self.function_methods.contains_key(&key_id)
-                || self.has_object_prop(self.protos.function_proto, key_id));
+            return Ok(self.has_object_prop(self.protos.function_proto, key_id));
         }
         Ok(false)
     }
@@ -2918,7 +2914,7 @@ impl Heap {
             }
             let arr = self.get_array_mut(aid);
             if (idx as usize) < arr.elements.len() {
-                arr.elements[idx as usize] = JsValue::UNDEFINED;
+                arr.elements[idx as usize] = JsValue::EMPTY;
             }
             return true;
         }
@@ -2938,7 +2934,7 @@ impl Heap {
             {
                 let arr = self.get_array_mut(aid);
                 if idx < arr.elements.len() {
-                    arr.elements[idx] = JsValue::UNDEFINED;
+                    arr.elements[idx] = JsValue::EMPTY;
                 }
             }
             return true;
@@ -3127,10 +3123,20 @@ impl Heap {
             rhs = bf.target;
         }
         let target_proto = if let Some(fid) = rhs.as_func_id() {
-            Some(self.closure_prototype(fid))
+            match self.get_closure(fid).prototype_value {
+                // OrdinaryHasInstance requires an object `prototype`.
+                Some(value) if !value.is_object_like() => {
+                    return Err(JsError::type_error(
+                        "Function has non-object prototype in instanceof check",
+                    ));
+                }
+                // A function or a proxy can be in the chain of another function.
+                Some(value) => Some(value),
+                None => Some(JsValue::from_obj_id(self.closure_prototype(fid))),
+            }
         } else {
             let p = self.get_property(rhs, self.well_known.prototype)?;
-            p.as_obj_id()
+            p.as_obj_id().map(JsValue::from_obj_id)
         };
         let Some(target_proto) = target_proto else {
             // Handle built-in constructors (Array, Map, Set, Error)
@@ -3152,7 +3158,6 @@ impl Heap {
 
         // The chain of a function can hold other functions and proxies before it
         // reaches an ordinary object. Walk without traps until a Proxy appears.
-        let target_proto = JsValue::from_obj_id(target_proto);
         let mut cur = lhs;
         loop {
             if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {

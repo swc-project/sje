@@ -659,6 +659,13 @@ pub enum Instr {
         args_start: u16,
         argc: u16,
     } = 70,
+    /// `new callee(...args)`: constructs `callee` with the elements of the array in
+    /// `args_arr` as the arguments. A `new` expression with a spread argument emits it.
+    ConstructSpread {
+        dst: u16,
+        callee: u16,
+        args_arr: u16,
+    } = 250,
     Return {
         val: u16,
     } = 71,
@@ -708,6 +715,13 @@ pub enum Instr {
         spec: u16,
         opts: u16,
     } = 105,
+    /// `import.source(spec, opts)`: `dst` is a promise for the source of the module that
+    /// `spec` names. `opts` is `u16::MAX` when there is no options argument.
+    DynamicImportSource {
+        dst: u16,
+        spec: u16,
+        opts: u16,
+    } = 210,
     LoadImportMeta {
         dst: u16,
     } = 106,

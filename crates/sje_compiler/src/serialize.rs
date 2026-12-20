@@ -808,11 +808,13 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 9] = [
+const HIGH_OPCODES: [u8; 11] = [
     180, 181, // Global declarations and `delete` of global bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
     200, // Property key conversion before evaluating an assigned value.
+    210, // Source phase `import()`.
+    250, // `new` with spread arguments.
 ];
 
 /// Whether `op` is in [`HIGH_OPCODES`].
@@ -883,7 +885,7 @@ macro_rules! dispatch_op_shape {
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
-            | 116 | 118 | 193 => $u16x3,
+            | 116 | 118 | 193 | 210 | 250 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
@@ -932,7 +934,7 @@ macro_rules! dispatch_le_decode_shape {
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 | 193 => $payload6,
+            | 111 | 115 | 116 | 118 | 193 | 210 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 => $payload8,
             110 => $u16_u32_u16,
@@ -1326,6 +1328,11 @@ const _: () = {
                 args_start,
                 argc,
             } => check_u16x4(&instr, 70, dst, callee, args_start, argc),
+            Instr::ConstructSpread {
+                dst,
+                callee,
+                args_arr,
+            } => check_u16x3(&instr, 250, dst, callee, args_arr),
             Instr::Return { val } => check_u16(&instr, 71, val),
             Instr::Throw { val } => check_u16(&instr, 72, val),
             Instr::Nop => check_empty(instr, 73),
@@ -1389,6 +1396,9 @@ const _: () = {
             Instr::NewRegExp { .. } => check_rare(instr, 103),
             Instr::ImportModule { .. } => check_rare(instr, 104),
             Instr::DynamicImport { dst, spec, opts } => check_u16x3(&instr, 105, dst, spec, opts),
+            Instr::DynamicImportSource { dst, spec, opts } => {
+                check_u16x3(&instr, 210, dst, spec, opts)
+            }
             Instr::LoadImportMeta { dst } => check_u16(&instr, 106, dst),
             Instr::ExportBinding { name, val } => check_u32_u16(&instr, 107, name, val),
             Instr::ExportStar { ns } => check_u16(&instr, 108, ns),
@@ -1827,6 +1837,16 @@ const _: () = {
         },
         Instr::ThrowReferenceError { msg: 0 },
         Instr::ToElemKey { obj: 0, key: 0 },
+        Instr::DynamicImportSource {
+            dst: 0,
+            spec: 0,
+            opts: 0,
+        },
+        Instr::ConstructSpread {
+            dst: 0,
+            callee: 0,
+            args_arr: 0,
+        },
     ];
 
     let mut i = 0;
@@ -3650,6 +3670,11 @@ mod tests {
                 spec: 2,
                 opts: 3,
             },
+            Instr::DynamicImportSource {
+                dst: 1,
+                spec: 2,
+                opts: 3,
+            },
             Instr::LoadImportMeta { dst: 1 },
             Instr::ExportBinding { name: 812, val: 2 },
             Instr::ExportStar { ns: 3 },
@@ -3670,6 +3695,11 @@ mod tests {
             },
             Instr::ToPropKey { dst: 1, src: 2 },
             Instr::ToElemKey { obj: 3, key: 4 },
+            Instr::ConstructSpread {
+                dst: 1,
+                callee: 2,
+                args_arr: 3,
+            },
             Instr::AllocPrivateBrand { dst: 5 },
             Instr::GetTemplateObject {
                 dst: 1,
@@ -4283,6 +4313,14 @@ mod tests {
             callee: 2,
             args_start: 3,
             argc: 4,
+        };
+        let res = decode_tail(instr);
+        assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
+
+        let instr = Instr::ConstructSpread {
+            dst: 1,
+            callee: 2,
+            args_arr: 3,
         };
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
@@ -5326,8 +5364,8 @@ mod tests {
         let res = decode_rejection(&module_with_single_function_code(1, &[122]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(122)), true));
 
-        let res = decode_rejection(&module_with_single_function_code(1, &[250]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(250)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[254]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(254)), true));
 
         let res = decode_rejection(&module_with_single_function_code(
             1,

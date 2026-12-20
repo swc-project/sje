@@ -387,6 +387,7 @@ define_runtime_symbols!(
     sje_rt_call_method_1,
     sje_rt_call_known,
     sje_rt_call_spread,
+    sje_rt_construct_spread,
     sje_rt_construct,
     sje_rt_construct_1,
     sje_rt_construct_2,
@@ -1446,10 +1447,7 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
                 .map(JsValue::from_str_id)
                 .collect()
         } else if let Some(aid) = target.as_arr_id() {
-            let len = heap.get_array(aid).elements.len();
-            (0..len)
-                .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-                .collect()
+            heap.array_enumerable_index_keys(aid)
         } else {
             heap.extra_props_enumerable_keys(target)
                 .unwrap_or_default()
@@ -1563,6 +1561,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             length_slot: FnNameSlot::Builtin,
             arity,
             prototype: None,
+            prototype_value: None,
             prototype_writable: true,
             bound_this,
             is_arrow,
@@ -2582,6 +2581,25 @@ unsafe extern "C" fn sje_rt_call_spread(
             None => Vec::new(),
         };
         let res = vm.invoke(heap, v(callee), v(this_val), &args);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_construct_spread(
+    ctx: *mut AotContext,
+    callee: u64,
+    args_arr: u64,
+) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let args = match v(args_arr).as_arr_id() {
+            Some(aid) => heap.get_array(aid).elements.clone(),
+            None => Vec::new(),
+        };
+        let res = vm.construct_value(heap, v(callee), &args);
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
