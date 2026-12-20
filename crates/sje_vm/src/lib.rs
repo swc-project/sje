@@ -6240,6 +6240,16 @@ mod tests {
         let out = run_strict_err("const a = [1, 2]; Object.freeze(a); a.length = -1");
         assert_eq!(out, "TypeError");
 
+        let out = run_strict_err(
+            "const a = [1]; a.length = { valueOf() { Object.defineProperty(a, 'length', { writable: false }); return 1; } }",
+        );
+        assert_eq!(out, "ok");
+
+        let out = run_strict_err(
+            "const a = [1]; a.length = { valueOf() { Object.defineProperty(a, 'length', { writable: false }); return 0; } }",
+        );
+        assert_eq!(out, "TypeError");
+
         let out = run_js_err("Object.assign(Object.freeze({ x: 1 }), { x: 2 })");
         assert_eq!(out, "TypeError");
 

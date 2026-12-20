@@ -2048,8 +2048,8 @@ impl Heap {
             if let PropKey::Str(key) = pkey {
                 if key == self.well_known.length {
                     // OrdinarySet rejects a non-writable `length` before it converts the
-                    // value. ArraySetLength checks again after the conversion, which can
-                    // run user code that makes `length` non-writable.
+                    // value. The conversion can run user code that makes `length`
+                    // non-writable; ArraySetLength then accepts only the current length.
                     let arr = self.get_array(aid);
                     if !arr.length_writable || arr.frozen {
                         return Ok(false);
@@ -2057,7 +2057,7 @@ impl Heap {
                     let new_len = self.validate_array_length(invoker, value)?;
                     let arr = self.get_array(aid);
                     if !arr.length_writable || arr.frozen {
-                        return Ok(false);
+                        return Ok(new_len == arr.elements.len());
                     }
                     return Ok(self.set_array_length(aid, new_len));
                 }
