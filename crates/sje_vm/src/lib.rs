@@ -4189,6 +4189,86 @@ mod tests {
         assert_eq!(run_detached_u8_err("a.toLocaleString()"), "TypeError");
     }
 
+    /// Runs `expr` with `a` bound to `Uint8Array [1, 2, 3, 4]` and `detach` to an
+    /// object whose `valueOf` and `toString` detach the buffer of `a` and return `v`.
+    fn run_typed_array_coercion(v: &str, expr: &str) -> String {
+        run_js(&format!(
+            "const a = new Uint8Array([1, 2, 3, 4]); const detach = {{ valueOf() {{ a.buffer.transfer(); return {v}; }}, toString() {{ a.buffer.transfer(); return {v}; }} }}; {expr}"
+        ))
+    }
+
+    #[test]
+    fn typed_array_argument_coercion_order() {
+        assert_eq!(
+            run_typed_array_coercion("0", "a.indexOf(undefined, detach)"),
+            "-1"
+        );
+
+        assert_eq!(
+            run_typed_array_coercion("0", "a.lastIndexOf(undefined, detach)"),
+            "-1"
+        );
+
+        assert_eq!(
+            run_typed_array_coercion("0", "a.includes(undefined, detach)"),
+            "true"
+        );
+
+        assert_eq!(run_typed_array_coercion("','", "a.join(detach)"), ",,,");
+
+        assert_eq!(
+            run_typed_array_coercion(
+                "0",
+                "try { a.copyWithin(detach, 1); } catch (e) { e.name; }"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_typed_array_coercion("0", "try { a.with(0, detach); } catch (e) { e.name; }"),
+            "RangeError"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array(0).indexOf(0, { valueOf() { throw 1; } })"),
+            "-1"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array(0).includes(0, { valueOf() { throw 1; } })"),
+            "false"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array([1, 2, 3]).with(undefined, 9).join()"),
+            "9,2,3"
+        );
+
+        assert_eq!(
+            run_js(
+                "let i = 0; const r = new Uint8Array([1, 2]).with({ valueOf() { i = 1; return 1; } }, { valueOf() { return i + 6; } }); r.join()"
+            ),
+            "1,7"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array([1, 2, 3, 4, 5]).copyWithin(1, 0, 3).join()"),
+            "1,1,2,3,5"
+        );
+
+        let out = run_js(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); const a = new Uint8Array(b); a.copyWithin(0, { valueOf() { b.resize(2); return 4; } }).length",
+        );
+        assert_eq!(out, "2");
+
+        assert_eq!(
+            run_js(
+                "const f = new Float64Array([NaN, 0]); new Uint8Array(f.buffer)[0] = 1; const b = new Uint8Array(f.copyWithin(1, 0).buffer); b[8]"
+            ),
+            "1"
+        );
+    }
+
     #[test]
     fn binary_data_constructors_require_new() {
         assert_eq!(run_js_err("Uint8Array(1)"), "TypeError");

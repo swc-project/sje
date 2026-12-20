@@ -2227,7 +2227,7 @@ fn ta_construct(
                 }
                 Some(l)
             }
-            _ => {
+            None => {
                 if resizable {
                     None
                 } else {
@@ -2915,7 +2915,7 @@ fn ta_copy_within(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, _, len) = require_ta(h, t)?;
+    let (oid, kind, len) = require_ta(h, t)?;
     let to = clamp_slice_index(
         h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
         len,
@@ -2933,11 +2933,30 @@ fn ta_copy_within(
         .map(|n| clamp_slice_index(n, len))
         .unwrap_or(len);
     let count = fin.saturating_sub(from).min(len.saturating_sub(to));
-    let snapshot: Vec<JsValue> = (from..from + count)
-        .map(|i| h.typed_array_get_elem(oid, i))
-        .collect();
-    for (i, v) in snapshot.into_iter().enumerate() {
-        h.typed_array_set_elem(inv, oid, to + i, v)?;
+    if count == 0 {
+        return Ok(t);
+    }
+    // The coercions above can detach or resize the buffer.
+    let Some(cur_len) = h.typed_array_len_checked(oid) else {
+        return Err(JsError::type_error(
+            "TypedArray buffer is detached or out of bounds",
+        ));
+    };
+    let count = count
+        .min(cur_len.saturating_sub(from))
+        .min(cur_len.saturating_sub(to));
+    if count == 0 {
+        return Ok(t);
+    }
+    let (buf, byte_offset) = match h.get_object(oid).exotic() {
+        Some(ExoticObject::TypedArray(ta)) => (ta.buffer, ta.byte_offset),
+        _ => unreachable!(),
+    };
+    let sz = kind.elem_size();
+    if let Some(ExoticObject::ArrayBuffer(ab)) = h.get_object_mut(buf).exotic_mut() {
+        let src = byte_offset + from * sz;
+        ab.data
+            .copy_within(src..src + count * sz, byte_offset + to * sz);
     }
     Ok(t)
 }
@@ -3066,27 +3085,37 @@ fn ta_to_sorted(
 
 fn ta_with(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let (oid, kind, len) = require_ta(h, t)?;
-    let idx = h
-        .to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?
-        .trunc() as isize;
-    let actual = if idx < 0 { len as isize + idx } else { idx };
-    if actual < 0 || (actual as usize) >= len {
+    let rel = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let rel = if rel.is_nan() { 0.0 } else { rel.trunc() };
+    let actual = if rel < 0.0 { len as f64 + rel } else { rel };
+    // The value is converted before the index is checked against the current length.
+    let bytes = encode_ta_elem(
+        h,
+        inv,
+        kind,
+        a.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let cur_len = h.typed_array_len_checked(oid).unwrap_or(0);
+    if !(actual >= 0.0 && actual < cur_len as f64) {
         return Err(JsError::range_error(
             "Invalid index for TypedArray.prototype.with",
         ));
     }
-    let val = a.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
+    let actual = actual as usize;
+    let sz = kind.elem_size();
+    let buf = h.alloc_array_buffer(len * sz, None, false)?;
     let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
     let root_mark = h.push_gc_root(JsValue::from_obj_id(dst));
     let res = (|| -> JsResult<()> {
         for i in 0..len {
-            let v = if i == actual as usize {
-                val
+            if i == actual {
+                if let Some(ExoticObject::ArrayBuffer(ab)) = h.get_object_mut(buf).exotic_mut() {
+                    ab.data[i * sz..(i + 1) * sz].copy_from_slice(&bytes[..sz]);
+                }
             } else {
-                h.typed_array_get_elem(oid, i)
-            };
-            h.typed_array_set_elem(inv, dst, i, v)?;
+                let v = h.typed_array_get_elem(oid, i);
+                h.typed_array_set_elem(inv, dst, i, v)?;
+            }
         }
         Ok(())
     })();
@@ -3342,6 +3371,9 @@ fn ta_includes(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
+    if len == 0 {
+        return Ok(JsValue::FALSE);
+    }
     let needle = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let start = a
         .get(1)
@@ -3367,6 +3399,9 @@ fn ta_index_of(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, _, len) = require_ta(h, t)?;
+    if len == 0 {
+        return Ok(JsValue::from_i32(-1));
+    }
     let needle = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let start = a
         .get(1)
@@ -3376,6 +3411,8 @@ fn ta_index_of(
         .transpose()?
         .map(|n| clamp_slice_index(n, len))
         .unwrap_or(0);
+    // Elements past the current length are absent, so they never match.
+    let len = len.min(h.typed_array_len(oid));
     for i in start..len {
         let v = h.typed_array_get_elem(oid, i);
         if h.strict_eq(v, needle) {
@@ -3406,6 +3443,8 @@ fn ta_last_index_of(
     } else {
         (len - 1) as isize
     };
+    // Elements past the current length are absent, so they never match.
+    let from = from.min(h.typed_array_len(oid) as isize - 1);
     if from < 0 {
         return Ok(JsValue::from_i32(-1));
     }
@@ -3429,8 +3468,14 @@ fn ta_join(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
     };
     let mut parts = Vec::with_capacity(len);
     for i in 0..len {
+        // Elements are undefined, and join as empty strings, once the buffer
+        // is detached or shrunk by the separator conversion.
         let v = h.typed_array_get_elem(oid, i);
-        parts.push(h.value_to_string(v));
+        parts.push(if v.is_undefined() {
+            String::new()
+        } else {
+            h.value_to_string(v)
+        });
     }
     Ok(JsValue::from_str_id(h.alloc_string(parts.join(&sep))))
 }
