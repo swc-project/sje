@@ -753,6 +753,26 @@ mod tests {
     }
 
     #[test]
+    fn function_apply_argument_lists() {
+        let result = run_js("Math.max.apply(null, { length: 2, 0: 3, 1: 7 })");
+        assert_eq!(result, "7");
+
+        let result = run_js(
+            "(function () { return (function (a, b) { return a + b; }).apply(null, arguments); })(1, 2)",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js("(function (a) { return a; }).apply(null, null)");
+        assert_eq!(result, "undefined");
+
+        let result = run_js_err_name("(function () {}).apply(null, 1)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Function.prototype.apply.call({}, null, [])");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
     fn function_prototype_property() {
         let result = run_js("Object.getPrototypeOf(Function.prototype) === Object.prototype");
         assert_eq!(result, "true");

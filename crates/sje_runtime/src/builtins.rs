@@ -4809,10 +4809,19 @@ fn function_apply(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    if !heap.is_callable_val(this_val) {
+        return Err(JsError::type_error(
+            "Function.prototype.apply was called on a value that is not a function",
+        ));
+    }
     let recv = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let call_args = match args.get(1).copied().and_then(JsValue::as_arr_id) {
-        Some(aid) => heap.array_read_all(invoker, aid)?,
-        None => Vec::new(),
+    let arg_array = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let call_args = if let Some(aid) = arg_array.as_arr_id() {
+        heap.array_read_all(invoker, aid)?
+    } else if arg_array.is_nullish() {
+        Vec::new()
+    } else {
+        crate::proxy_reflect::extract_array_like(heap, invoker, arg_array)?
     };
     let root_len = heap.temp_roots.len();
     heap.temp_roots.extend_from_slice(&call_args);

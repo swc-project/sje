@@ -3058,7 +3058,8 @@ fn reflect_construct(
     res
 }
 
-fn extract_array_like(
+/// `CreateListFromArrayLike(val)` (ECMA-262 §7.3.18) for an argument list.
+pub(crate) fn extract_array_like(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     val: JsValue,
