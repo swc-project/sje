@@ -361,6 +361,7 @@ fn install_full_date(heap: &mut Heap) {
         ("toUTCString", 0, date_to_utc_string),
         ("toString", 0, date_to_utc_string),
         ("toJSON", 1, date_to_json),
+        ("toTemporalInstant", 0, date_to_temporal_instant),
     ];
     heap.install_methods(proto, methods);
     let sym_tag = heap.well_known_symbols.to_string_tag;
@@ -816,6 +817,24 @@ fn date_to_json(
     h.truncate_temp_roots(root_mark);
     result
 }
+/// `Date.prototype.toTemporalInstant()`: a `Temporal.Instant` at the time value.
+fn date_to_temporal_instant(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let (_, ms) = require_date(h, t)?;
+    if ms.is_nan() {
+        return Err(JsError::range_error("Invalid time value"));
+    }
+    let ns = i128::from(ms as i64) * 1_000_000;
+    Ok(crate::temporal::alloc(
+        h,
+        crate::temporal::Temporal::Instant(ns),
+    ))
+}
+
 // ============================================================================
 // Extended Math (Hyperbolic, expm1, log1p, ES2025 f16round, ES2026 sumPrecise)
 // ============================================================================

@@ -3714,6 +3714,9 @@ mod tests {
             "Date.prototype.toJSON.call({ valueOf() { return 1; }, toISOString() { return 'iso'; } })",
         );
         assert_eq!(result, "iso");
+
+        let result = run_js("new Date(0).toTemporalInstant().epochMilliseconds");
+        assert_eq!(result, "0");
     }
 
     #[test]
