@@ -1259,6 +1259,50 @@ mod tests {
             run_js("let i = 0; const a = []; a[i++] = 'v'; i + a[0];"),
             "1v"
         );
+
+        let r = run_js("function f() { let x = Object(1n); void x++; return x === 2n; } f();");
+        assert_eq!(r, "true");
+
+        let r = run_js("function f() { let x = Object(1n); void x--; return x === 0n; } f();");
+        assert_eq!(r, "true");
+
+        let r = run_js(
+            "function f() { let x = Object(1n); const y = (x++, 0); return y + ':' + (x === 2n); } f();",
+        );
+        assert_eq!(r, "0:true");
+
+        let r = run_js(
+            "function f() { let x = Object(1n); for (x++; false; ) {} return x === 2n; } f();",
+        );
+        assert_eq!(r, "true");
+
+        let r = run_js(
+            "function f() { let x = Object(0n); for (; x < 3n; x++) {} return x === 3n; } f();",
+        );
+        assert_eq!(r, "true");
+
+        let r = run_js(
+            "function f() { let x = Object(1n); return (++x === 2n) + ':' + (--x === 1n); } f();",
+        );
+        assert_eq!(r, "true:true");
+
+        let r = run_js(
+            "function f() { let h = ''; let x = { [Symbol.toPrimitive](hint) { h = hint; return 1n; } }; void x++; return h + ':' + (x === 2n); } f();",
+        );
+        assert_eq!(r, "number:true");
+
+        let r = run_js(
+            "function f() { let x = { [Symbol.toPrimitive]() { return 1n; } }; void x--; return x === 0n; } f();",
+        );
+        assert_eq!(r, "true");
+
+        let r = run_js_err_name("function f() { let x = Symbol(); void x++; } f();");
+        assert_eq!(r, "TypeError");
+
+        let r = run_js_err_name(
+            "function f() { let x = { valueOf() { throw new RangeError('x'); } }; void x++; } f();",
+        );
+        assert_eq!(r, "RangeError");
     }
 
     #[test]

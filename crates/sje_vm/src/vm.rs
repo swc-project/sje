@@ -5118,29 +5118,15 @@ impl Vm {
             }
             Instr::Inc { reg } => {
                 let v = self.regs[base + reg as usize];
-                if let Some(bid) = v.as_bigint_id() {
-                    let next = heap.get_bigint(bid) + 1;
-                    self.regs[base + reg as usize] =
-                        JsValue::from_bigint_id(heap.alloc_bigint(next));
-                    Ok(())
-                } else {
-                    let n = heap.to_number_checked(self, v)?;
-                    self.regs[base + reg as usize] = JsValue::from_f64(n + 1.0);
-                    Ok(())
-                }
+                let res = heap.inc_checked(self, v)?;
+                self.regs[base + reg as usize] = res;
+                Ok(())
             }
             Instr::Dec { reg } => {
                 let v = self.regs[base + reg as usize];
-                if let Some(bid) = v.as_bigint_id() {
-                    let next = heap.get_bigint(bid) - 1;
-                    self.regs[base + reg as usize] =
-                        JsValue::from_bigint_id(heap.alloc_bigint(next));
-                    Ok(())
-                } else {
-                    let n = heap.to_number_checked(self, v)?;
-                    self.regs[base + reg as usize] = JsValue::from_f64(n - 1.0);
-                    Ok(())
-                }
+                let res = heap.dec_checked(self, v)?;
+                self.regs[base + reg as usize] = res;
+                Ok(())
             }
             Instr::ToNumber { dst, src } => {
                 let v = self.regs[base + src as usize];
