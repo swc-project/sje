@@ -9402,6 +9402,35 @@ mod tests {
     }
 
     #[test]
+    fn arrow_function_arguments() {
+        let out = run_js("function f(a) { return () => arguments[0]; }\nf(1)();");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f() { return () => () => arguments.length; }\nf(1, 2)()();");
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("function f() { const a = () => arguments; return a() === arguments; }\nf();");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function f(c) { if (c) { var g = () => arguments; } const h = () => arguments[1]; return h(); }\nf(false, 7);",
+        );
+        assert_eq!(out, "7");
+
+        let out = run_js("function f(arguments) { return () => arguments; }\nf(5)();");
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "async function f() { return (async () => arguments[0])(); }\nf(3).then(v => console.log(v));",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js_err_name("(() => arguments)();");
+        assert_eq!(out, "ReferenceError");
+    }
+
+    #[test]
     fn spread_arguments() {
         let out = run_js("function C(...a) { this.a = a; }\nnew C(...[1, 2]).a.join();");
         assert_eq!(out, "1,2");

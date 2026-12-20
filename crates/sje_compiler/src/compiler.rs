@@ -1159,6 +1159,10 @@ struct FunctionBuilder<'a, B> {
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
+
+    /// Local cell that holds the `arguments` object of this non-arrow function for the
+    /// arrow functions nested in it, which read the `arguments` of this function.
+    arrow_arguments_cell: Option<u16>,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1221,6 +1225,8 @@ impl<'a, B> FunctionBuilder<'a, B> {
             derived_ctor: false,
             derived_ctor_fn_var: None,
             this_initialized: false,
+
+            arrow_arguments_cell: None,
         }
     }
 
@@ -2661,7 +2667,41 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if fn_idx == 0 {
             return None;
         }
+        let fb = &self.fn_stack[fn_idx];
+        if name == "arguments" && !fb.is_arrow && !fb.is_top_level {
+            // A nested arrow function reads the `arguments` object of this function.
+            return Some((
+                self.arrow_arguments_storage(fn_idx),
+                Cow::Borrowed("arguments"),
+            ));
+        }
         self.resolve_upvalue_at(fn_idx, name)
+    }
+
+    /// Returns the local cell that passes the `arguments` object of the non-arrow function
+    /// `fn_idx` to a nested arrow function that is being compiled.
+    ///
+    /// The arrow function is created at the current position of the code of `fn_idx`, so
+    /// the cell is filled there. Each arrow function that captures the cell fills it again
+    /// at its own position, because an earlier one might not run.
+    fn arrow_arguments_storage(&mut self, fn_idx: usize) -> VarStorage {
+        let fb = &mut self.fn_stack[fn_idx];
+        let slot = match fb.arrow_arguments_cell {
+            Some(slot) => slot,
+            None => {
+                let slot = fb.num_local_cells;
+                fb.num_local_cells += 1;
+                fb.arrow_arguments_cell = Some(slot);
+                slot
+            }
+        };
+        fb.uses_arguments = true;
+        let save = fb.next_reg;
+        let tmp = fb.alloc_reg();
+        fb.emit(Instr::LoadArguments { dst: tmp });
+        fb.emit(Instr::SetLocalCell { slot, src: tmp });
+        fb.next_reg = save;
+        VarStorage::LocalCell(slot)
     }
 
     fn resolve_upvalue_at(
