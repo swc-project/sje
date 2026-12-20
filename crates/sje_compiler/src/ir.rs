@@ -836,7 +836,7 @@ pub struct GlobalDeclarations {
     /// function's ([`DirectEvalContext::function_var_env`]).
     pub in_function: bool,
     /// Names of the top-level `let`, `const`, and `class` declarations, with `true` for
-    /// `const`.
+    /// `const`. Eval code lists them only when it contains a direct eval call.
     pub lexical: Vec<(String, bool)>,
     /// Names of the top-level function declarations.
     pub functions: Vec<String>,

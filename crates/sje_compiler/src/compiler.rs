@@ -1819,10 +1819,14 @@ struct ModuleCompiler<'a, 's, B> {
     /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
     is_eval: bool,
     /// Whether this compilation unit is eval code that keeps its `var` and function bindings
-    /// in `Heap::function_eval_vars`: eval code from a direct eval call whose variable
+    /// in `Heap::eval_bindings`: eval code from a direct eval call whose variable
     /// environment is a function's ([`DirectEvalContext::function_var_env`]), and strict eval
     /// code that contains a direct eval call.
     eval_in_function: bool,
+    /// Whether this compilation unit is eval code that contains a direct eval call. The
+    /// nested eval code cannot access local bindings of this code, so its lexical bindings
+    /// are in `Heap::eval_bindings`.
+    eval_has_nested_eval: bool,
     /// Whether the top-level code of this eval code keeps its declarations in its own
     /// environment at scope depth 1. Its `let`, `const`, and `class` declarations are always
     /// there, and its `var` and function declarations are there when `local_var_env` is set.
@@ -1869,6 +1873,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             hoisted_block_fns: FxHashSet::default(),
             is_eval: false,
             eval_in_function: false,
+            eval_has_nested_eval: false,
             eval_top_scope: false,
             local_var_env: false,
             tdz_refs: FxHashSet::default(),
@@ -1922,6 +1927,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             hoisted_block_fns: FxHashSet::default(),
             is_eval: false,
             eval_in_function: false,
+            eval_has_nested_eval: false,
             eval_top_scope: false,
             local_var_env: false,
             tdz_refs: FxHashSet::default(),
@@ -2267,12 +2273,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     return Err(CompileFailure::Bail);
                 }
             } else {
-                self.eval_top_scope = true;
+                // The code of a nested direct eval call cannot access the local bindings of this
+                // eval code. Such eval code keeps its bindings in `Heap::eval_bindings`, so the
+                // nested eval code can access them.
+                self.eval_has_nested_eval = self.references_name("eval");
+                self.eval_top_scope = !self.eval_has_nested_eval;
                 if strict {
-                    // The code of a nested direct eval call cannot access the bindings of this
-                    // eval code. Such eval code keeps its bindings where eval code in a
-                    // function does, so the nested eval code can access them.
-                    if self.references_name("eval") {
+                    if self.eval_has_nested_eval {
                         self.eval_in_function = true;
                     } else {
                         self.local_var_env = true;
@@ -6357,8 +6364,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             in_function: self.eval_in_function,
             ..GlobalDeclarations::default()
         };
-        // The lexical declarations of eval code are in its own lexical environment.
-        let lexical_is_global = !self.is_eval;
+        // The lexical declarations of eval code are in its own lexical environment, unless the
+        // eval code contains a direct eval call.
+        let lexical_is_global = !self.is_eval || self.eval_has_nested_eval;
         let mut seen: FxHashSet<&'a str> = FxHashSet::default();
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);

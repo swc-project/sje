@@ -5524,6 +5524,13 @@ mod tests {
 
     #[test]
     fn eval_declarations() {
+        assert_eq!(run_js("eval('let x = 1; eval(\"x\")')"), "1");
+
+        assert_eq!(
+            run_js("function f() { return eval('const x = 2; eval(\"x\")'); } f()"),
+            "2"
+        );
+
         assert_eq!(run_js("eval('let x = 1'); typeof x"), "undefined");
 
         assert_eq!(
