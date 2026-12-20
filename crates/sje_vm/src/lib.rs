@@ -6695,6 +6695,14 @@ mod tests {
         );
         assert_eq!(out, "2");
 
+        let out = run_js("const s = new Set(Array(32).keys()); s.difference(s).size");
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "[...new Set(Array(64).keys()).difference({ size: 64, has: v => v % 31 !== 0, keys() {} })].join()",
+        );
+        assert_eq!(out, "0,31,62");
+
         let out = run_js(
             "[...new Set([1, 2, 3]).symmetricDifference({ size: 1, has() {}, keys: () => [-0, 4, 4][Symbol.iterator]() })].map(v => Object.is(v, -0) ? '-0' : v).join(',');",
         );

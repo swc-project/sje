@@ -2262,9 +2262,9 @@ fn set_difference(
     with_set_method(h, inv, t, a, "difference", |h, inv, sid, rec| {
         let out = copy_set(h, sid);
         if h.get_set(sid).len as f64 <= rec.size {
-            // Only this function changes `out`, so its length does not grow.
-            for pos in 0..h.get_set(out).entries.len() {
-                if let Some(v) = h.get_set(out).entries[pos]
+            let mut idx = 0;
+            while let Some(entry) = set_data_next(h, out, &mut idx) {
+                if let Some(v) = entry
                     && set_record_has(h, inv, &rec, v)?
                 {
                     set_remove_elem(h, out, v);
