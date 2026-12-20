@@ -664,6 +664,12 @@ fn date_get_ms<const LOCAL: bool>(
         decompose_ms(if LOCAL { local_time(ms) } else { ms }).map_or(f64::NAN, |c| c.7 as f64),
     ))
 }
+/// The shared steps of the `Date.prototype.set*` methods other than `setTime`.
+///
+/// `field` is the first calendar field that the method sets: 0 year, 1 month,
+/// 2 date, 3 hours, 4 minutes, 5 seconds, and 6 milliseconds. The method reads
+/// the time value first, then converts each present argument with `ToNumber`
+/// in order, even when the time value is NaN.
 fn set_date_field<const LOCAL: bool>(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -671,62 +677,34 @@ fn set_date_field<const LOCAL: bool>(
     a: &[JsValue],
     field: u8,
 ) -> JsResult<JsValue> {
+    const ARG_COUNTS: [usize; 7] = [3, 2, 1, 4, 3, 2, 1];
     let (oid, cur) = require_date(h, t)?;
-    let cur = if LOCAL { local_time(cur) } else { cur };
-    let (mut y, mut mo, mut d, _, mut hh, mut mm, mut ss, mut ms) = match decompose_ms(cur) {
-        Some(c) => (
-            c.0 as f64, c.1 as f64, c.2 as f64, c.3, c.4 as f64, c.5 as f64, c.6 as f64, c.7 as f64,
-        ),
-        None if field == 0 => (1970.0, 0.0, 1.0, 4, 0.0, 0.0, 0.0, 0.0),
-        None => return Ok(JsValue::NAN),
-    };
-    let n0 = h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::NAN))?;
-    match field {
-        0 => {
-            y = n0;
-            if a.len() >= 2 {
-                mo = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                d = h.to_number_checked(inv, a[2])?;
-            }
-        }
-        1 => {
-            mo = n0;
-            if a.len() >= 2 {
-                d = h.to_number_checked(inv, a[1])?;
-            }
-        }
-        2 => d = n0,
-        3 => {
-            hh = n0;
-            if a.len() >= 2 {
-                mm = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                ss = h.to_number_checked(inv, a[2])?;
-            }
-            if a.len() >= 4 {
-                ms = h.to_number_checked(inv, a[3])?;
-            }
-        }
-        4 => {
-            mm = n0;
-            if a.len() >= 2 {
-                ss = h.to_number_checked(inv, a[1])?;
-            }
-            if a.len() >= 3 {
-                ms = h.to_number_checked(inv, a[2])?;
-            }
-        }
-        5 => {
-            ss = n0;
-            if a.len() >= 2 {
-                ms = h.to_number_checked(inv, a[1])?;
-            }
-        }
-        _ => ms = n0,
+    let field = usize::from(field);
+    let arg_count = a.len().clamp(1, ARG_COUNTS[field]);
+    let mut values = [0.0; 4];
+    for (i, value) in values.iter_mut().enumerate().take(arg_count) {
+        *value = h.to_number_checked(inv, a.get(i).copied().unwrap_or(JsValue::UNDEFINED))?;
     }
+    let cur = if !cur.is_nan() {
+        if LOCAL { local_time(cur) } else { cur }
+    } else if field == 0 {
+        // `setFullYear` and `setUTCFullYear` start from +0 for an invalid date.
+        0.0
+    } else {
+        return Ok(JsValue::NAN);
+    };
+    let (y, mo, d, _, hh, mm, ss, ms) = decompose_ms(cur).expect("finite time value");
+    let mut fields = [
+        y as f64,
+        f64::from(mo),
+        f64::from(d),
+        f64::from(hh),
+        f64::from(mm),
+        f64::from(ss),
+        f64::from(ms),
+    ];
+    fields[field..field + arg_count].copy_from_slice(&values[..arg_count]);
+    let [y, mo, d, hh, mm, ss, ms] = fields;
     let next = make_date_ms(y, mo, d, hh, mm, ss, ms);
     let next = if LOCAL { utc_from_local(next) } else { next };
     if let Some(ExoticObject::Date(slot)) = h.get_object_mut(oid).exotic_mut() {

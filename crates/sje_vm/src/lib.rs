@@ -3709,6 +3709,22 @@ mod tests {
     }
 
     #[test]
+    fn date_setters() {
+        let result = run_js(
+            "const log = []; const arg = (n) => ({ valueOf() { log.push(n); return 0; } });\nconst r = new Date(NaN).setHours(arg('h'), arg('m'), arg('s'), arg('ms'));\n[r, log.join()].join('|')",
+        );
+        assert_eq!(result, "NaN|h,m,s,ms");
+
+        let result = run_js(
+            "const d = new Date(0); d.setUTCMinutes(5, 6); [d.getUTCMinutes(), d.getUTCSeconds()].join()",
+        );
+        assert_eq!(result, "5,6");
+
+        let result = run_js("const d = new Date(NaN); d.setUTCFullYear(2000); d.getUTCMonth()");
+        assert_eq!(result, "0");
+    }
+
+    #[test]
     fn annex_b_builtins() {
         let out = run_js("escape('a b+@*_-./\\u00e4\\u0100')");
         assert_eq!(out, "a%20b+@*_-./%E4%u0100");
