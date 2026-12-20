@@ -2953,12 +2953,6 @@ fn object_has_own(
     Ok(JsValue::from_bool(res?.is_some()))
 }
 
-/// Returns whether `val` is a closure or native function, whose own properties the
-/// `Object` reflection built-ins read through the generic exotic-object paths.
-fn is_function_value(val: JsValue) -> bool {
-    val.is_function() || val.is_native_fn()
-}
-
 fn object_define_property(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -3170,25 +3164,7 @@ fn object_get_own_property_names(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    heap.module_namespace_evaluate_val(invoker, target, None)?;
-    let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-        heap.object_own_all_keys_mut(oid)
-            .into_iter()
-            .map(JsValue::from_str_id)
-            .collect()
-    } else if target.is_array() || is_function_value(target) {
-        heap.ordinary_own_keys(target)?
-            .into_iter()
-            .filter_map(|k| match k {
-                PropKey::Str(s) => Some(JsValue::from_str_id(s)),
-                PropKey::Sym(_) => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(JsValue::from_arr_id(heap.alloc_array(keys)))
+    get_own_property_keys(heap, invoker, args, false)
 }
 
 fn object_get_own_property_symbols(
@@ -3197,17 +3173,36 @@ fn object_get_own_property_symbols(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    heap.module_namespace_evaluate_val(invoker, target, None)?;
-    let syms: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-        heap.object_own_symbols(oid)
+    get_own_property_keys(heap, invoker, args, true)
+}
+
+/// Implements ECMA-262 `GetOwnPropertyKeys`: returns the own string keys of
+/// `ToObject(args[0])`, or its own symbol keys when `symbols` is `true`.
+fn get_own_property_keys(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    symbols: bool,
+) -> JsResult<JsValue> {
+    let target = heap.to_object(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(target);
+    let res = heap.own_property_keys_val(invoker, target).map(|keys| {
+        let keys: Vec<JsValue> = keys
             .into_iter()
-            .map(JsValue::from_sym_id)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(JsValue::from_arr_id(heap.alloc_array(syms)))
+            .filter_map(|k| match k {
+                PropKey::Str(s) if !symbols => Some(JsValue::from_str_id(s)),
+                PropKey::Sym(s) if symbols => Some(JsValue::from_sym_id(s)),
+                _ => None,
+            })
+            .collect();
+        for &k in &keys {
+            heap.push_temp_root(k);
+        }
+        JsValue::from_arr_id(heap.alloc_array(keys))
+    });
+    heap.truncate_temp_roots(root_mark);
+    res
 }
 
 fn object_freeze(
