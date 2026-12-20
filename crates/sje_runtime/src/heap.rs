@@ -1754,6 +1754,9 @@ pub struct Heap {
     /// The first `state` of the `for-in` loop whose keys [`Heap::for_in_keys`] collected
     /// last. The `ForInHas` instruction reads it at the first key of the loop.
     pub for_in_initial_state: JsValue,
+    /// The `%ThrowTypeError%` function: the accessor of `Function.prototype.caller`,
+    /// `Function.prototype.arguments`, and `callee` of unmapped arguments objects.
+    pub(crate) throw_type_error: Option<NativeFnId>,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -2058,6 +2061,7 @@ impl Heap {
             for_in_no_index_shapes: [ShapeTable::EMPTY_SHAPE_ID; 4],
             for_in_no_index_shapes_next: 0,
             for_in_initial_state: JsValue::TRUE,
+            throw_type_error: None,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
@@ -4750,6 +4754,11 @@ impl Heap {
     /// resolving live forwarding bindings for ES module namespace objects.
     pub fn get_own_raw_value(&self, obj_id: ObjId, key: PropKey) -> Option<JsValue> {
         let obj = self.get_object(obj_id);
+        if obj.has_exotic()
+            && let Some(cell) = self.mapped_argument_cell(obj_id, key)
+        {
+            return Some(self.get_upvalue(cell));
+        }
         match key {
             PropKey::Str(s) => if let Some(dict) = obj.dict() {
                 dict.get(&s).copied()
@@ -5106,6 +5115,9 @@ impl Heap {
             if let Some(attrs) = &mut rare.attrs {
                 attrs.remove(&PropKey::Str(key));
             }
+        }
+        if self.get_object(obj_id).has_exotic() {
+            self.unmap_argument(obj_id, PropKey::Str(key));
         }
         self.bump_proto_set_version();
         true
@@ -5980,6 +5992,15 @@ impl Heap {
                                         worklist.push(JsValue::from_obj_id(ta.buffer));
                                     }
                                     ExoticObject::Date(_) | ExoticObject::Temporal(_) => {}
+                                    ExoticObject::MappedArguments(state) => {
+                                        for &uv in state.cells.iter().flatten() {
+                                            if marked.upvals.insert(uv.0)
+                                                && self.upvalue_live[uv.index()]
+                                            {
+                                                worklist.push(self.upvalues[uv.index()].value);
+                                            }
+                                        }
+                                    }
                                     ExoticObject::PrimitiveWrapper(prim) => {
                                         worklist.push(*prim);
                                     }

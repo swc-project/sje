@@ -1114,6 +1114,13 @@ struct FunctionBuilder<'a, B> {
     is_generator: bool,
     is_async: bool,
     uses_arguments: bool,
+    /// Whether the arguments object of this function is a mapped arguments object: the
+    /// function is non-strict, has a simple parameter list, and references `arguments`.
+    /// Its parameters are then in local cells, which the arguments object shares.
+    mapped_arguments: bool,
+    /// Whether the parameters are in local cells, so that the mapped arguments object of
+    /// this function can share them.
+    param_cells_for_arguments: bool,
     is_top_level: bool,
     code: Vec<Instr>,
     handlers: Vec<ExceptionHandler>,
@@ -1193,6 +1200,8 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_generator: false,
             is_async: false,
             uses_arguments: false,
+            mapped_arguments: false,
+            param_cells_for_arguments: false,
             is_top_level,
             code: Vec::with_capacity(24),
             handlers: Vec::new(),
@@ -1508,6 +1517,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_async: self.is_async,
             is_method: false,
             uses_arguments: self.uses_arguments,
+            mapped_arguments: self.mapped_arguments,
             strict: self.strict,
             num_regs: self.max_regs,
             num_local_cells: self.num_local_cells,
@@ -1532,6 +1542,7 @@ fn placeholder_proto() -> FunctionProto {
         is_async: false,
         is_method: false,
         uses_arguments: false,
+        mapped_arguments: false,
         strict: false,
         num_regs: 0,
         num_local_cells: 0,
@@ -1844,6 +1855,9 @@ struct ModuleCompiler<'a, 's, B> {
     /// Name nodes of function declarations already instantiated at the start of their
     /// block, which their statement only re-evaluates for Annex B.3.2.
     hoisted_block_fns: FxHashSet<NodeId>,
+    /// The indices of the function scopes whose code references the implicit `arguments`
+    /// object of the function. They are collected on first use.
+    arguments_fn_scopes: Option<FxHashSet<usize>>,
     /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
     is_eval: bool,
     /// Whether this compilation unit is eval code that keeps its `var` and function bindings
@@ -1913,6 +1927,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            arguments_fn_scopes: None,
             is_eval: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
@@ -1971,6 +1986,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_record: ModuleRecord::default(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            arguments_fn_scopes: None,
             is_eval: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
@@ -6713,6 +6729,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.begin_derived_ctor(fn_var);
         }
         self.capture_derived_ctor_this();
+        // ECMA-262 FunctionDeclarationInstantiation step 22: a non-strict function with a
+        // simple parameter list has a mapped arguments object.
+        let mapped_arguments =
+            !is_arrow && !self.cur().strict && !has_rest && self.has_simple_params(items);
+        if mapped_arguments {
+            self.cur_mut().mapped_arguments = true;
+            if let Some(first) = items.iter().next() {
+                let first = self.ast.get_node_in_sub_range(first);
+                if let FormalParameterItemData::FormalParameter(fp) =
+                    self.ast.formal_parameter_item_data(first)
+                    && let FormalParameterPatternData::BindingIdentifier(ident) =
+                        self.ast.formal_parameter_pattern_data(fp.pattern(self.ast))
+                    && self.function_references_arguments(ident.node_id().into_raw())
+                {
+                    self.cur_mut().param_cells_for_arguments = true;
+                }
+            }
+        }
 
         self.bind_formal_params(items, rest)?;
 
@@ -6805,10 +6839,70 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().emit(Instr::LoadUndef { dst: undef });
         self.cur_mut().emit(Instr::Return { val: undef });
 
+        // The fast path has no semantic model to find out before the parameters are bound
+        // whether the function references `arguments`, so its parameters are not in cells.
+        if self.is_fast() && mapped_arguments && arity > 0 && self.cur().uses_arguments {
+            return Err(CompileFailure::Bail);
+        }
+
         self.cur_mut().finish_this_binding();
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
+    }
+
+    /// Whether the formal parameters `items` are a simple parameter list: binding
+    /// identifiers without initializers (ECMA-262 IsSimpleParameterList). The rest
+    /// parameter is not in `items`.
+    fn has_simple_params(&self, items: SubRange<FormalParameterItem<B>>) -> bool {
+        items.iter().all(|id| {
+            let item = self.ast.get_node_in_sub_range(id);
+            matches!(
+                self.ast.formal_parameter_item_data(item),
+                FormalParameterItemData::FormalParameter(fp)
+                    if fp.initializer(self.ast).is_none()
+                        && matches!(
+                            self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)),
+                            FormalParameterPatternData::BindingIdentifier(_)
+                        )
+            )
+        })
+    }
+
+    /// Whether the function that declares the parameter `param` references its implicit
+    /// `arguments` object, directly or in a nested arrow function. Always `false` on the
+    /// fast path.
+    fn function_references_arguments(&mut self, param: NodeId) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return false;
+        };
+        let function_scope = |mut scope: swc_next_ecma_ast::ScopeId| loop {
+            let s = semantic.scope(scope);
+            if s.flags.arguments_barrier {
+                return Some(scope.index());
+            }
+            scope = s.parent?;
+        };
+        let Some(scope) = semantic
+            .symbol_of(param)
+            .and_then(|sym| function_scope(semantic.scope_of_symbol(sym)))
+        else {
+            return true;
+        };
+        let scopes = self.arguments_fn_scopes.get_or_insert_with(|| {
+            semantic
+                .iter_references()
+                .filter(|entry| {
+                    entry.reference.symbol.is_none()
+                        && raw_ast.get_utf8(entry.reference.name) == "arguments"
+                })
+                .filter_map(|entry| function_scope(entry.reference.scope))
+                .collect()
+        });
+        scopes.contains(&scope)
     }
 
     /// Returns whether `directives` contain a Use Strict Directive.
@@ -7406,7 +7500,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         return Err(CompileFailure::Bail);
                     }
                 }
-                let captured = self.is_captured(ident.node_id().into_raw());
+                let captured = self.cur().param_cells_for_arguments
+                    || self.is_captured(ident.node_id().into_raw());
                 if captured {
                     let slot = self.cur().num_local_cells;
                     self.cur_mut().num_local_cells += 1;

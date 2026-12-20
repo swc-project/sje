@@ -2810,8 +2810,9 @@ fn install_extended_function_and_json(heap: &mut Heap) {
         heap.function_has_instance = Some(has_instance);
     }
     // `caller` and `arguments` (ECMA-262 §10.2.4 AddRestrictedFunctionProperties) share
-    // one getter and setter function.
+    // one getter and setter function, `%ThrowTypeError%`.
     let restricted = heap.register_native_fn("", 0, function_restricted_property);
+    heap.throw_type_error = Some(restricted);
     let restricted = JsValue::from_native_fn_id(restricted);
     for name in ["caller", "arguments"] {
         let key = PropKey::Str(heap.intern(name));
@@ -2837,10 +2838,11 @@ fn install_extended_function_and_json(heap: &mut Heap) {
     }
 }
 
-/// The getter and setter of `Function.prototype.caller` and
-/// `Function.prototype.arguments`. They throw a TypeError like `%ThrowTypeError%`,
-/// except for a non-arrow sloppy mode function: SJE does not track callers, so the
-/// getter returns `null` and the setter does nothing for such a function.
+/// `%ThrowTypeError%`, the getter and setter of `Function.prototype.caller`,
+/// `Function.prototype.arguments`, and the `callee` property of unmapped arguments
+/// objects. It throws a TypeError, except for a non-arrow sloppy mode function
+/// `this`: SJE does not track callers, so the getter returns `null` and the setter
+/// does nothing for such a function.
 fn function_restricted_property(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
