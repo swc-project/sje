@@ -2057,6 +2057,18 @@ impl Heap {
                 }
                 if proto_needs_check
                     && let Some(pid) = first_proto
+                    && self.typed_array_index_in_chain(pid, key)
+                {
+                    return self.ordinary_set(
+                        invoker,
+                        JsValue::from_obj_id(pid),
+                        pkey,
+                        value,
+                        receiver,
+                    );
+                }
+                if proto_needs_check
+                    && let Some(pid) = first_proto
                     && let Some((_, attrs, _)) = self.lookup_prop_in_chain(pid, pkey)
                 {
                     match attrs.kind {
@@ -2091,8 +2103,13 @@ impl Heap {
             )
             && let Some(num) = crate::binary::canonical_numeric_index_string(self.get_str(key))
         {
-            self.typed_array_set_canonical_index(invoker, obj_id, num, value)?;
-            return Ok(true);
+            return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
+        }
+        if let PropKey::Str(key) = pkey
+            && let Some(pid) = self.get_object(obj_id).prototype
+            && self.typed_array_index_in_chain(pid, key)
+        {
+            return self.ordinary_set(invoker, JsValue::from_obj_id(obj_id), pkey, value, receiver);
         }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
         if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
@@ -2121,6 +2138,21 @@ impl Heap {
             }
             PropKey::Sym(sym) => self.set_object_symbol_prop(obj_id, sym, value),
         })
+    }
+
+    /// Returns whether the prototype chain that starts at `proto` holds a
+    /// `TypedArray` and `key` is a canonical numeric string. The exotic `[[Set]]` of
+    /// that `TypedArray` then handles a write of `key` that reaches it.
+    fn typed_array_index_in_chain(&self, proto: ObjId, key: StrId) -> bool {
+        let mut cur = Some(proto);
+        while let Some(pid) = cur {
+            let p = self.get_object(pid);
+            if matches!(p.exotic(), Some(crate::exotic::ExoticObject::TypedArray(_))) {
+                return crate::binary::canonical_numeric_index_string(self.get_str(key)).is_some();
+            }
+            cur = p.prototype;
+        }
+        false
     }
 
     /// Unified property write for string or symbol keys with accessor setter support.
@@ -2568,8 +2600,7 @@ impl Heap {
                 Some(crate::exotic::ExoticObject::TypedArray(_))
             )
         {
-            self.typed_array_set_elem(invoker, oid, idx as usize, value)?;
-            return Ok(true);
+            return self.typed_array_set_elem(invoker, oid, idx as usize, value);
         }
         if key.is_object_like() && !target.is_nullish() {
             let key = self.element_key_to_primitive(invoker, key, [target, value])?;
@@ -3178,7 +3209,7 @@ impl Heap {
 
 /// Parses a trimmed JavaScript numeric string per ECMA-262 `StringNumericLiteral`.
 pub fn parse_js_number_str(raw: &str) -> f64 {
-    let s = raw.trim();
+    let s = raw.trim_matches(crate::string_proto::is_js_whitespace);
     if s.is_empty() {
         return 0.0;
     }
@@ -3192,7 +3223,15 @@ pub fn parse_js_number_str(raw: &str) -> f64 {
         [b'0', b'x' | b'X', ..] => 16,
         [b'0', b'b' | b'B', ..] => 2,
         [b'0', b'o' | b'O', ..] => 8,
-        _ => return s.parse::<f64>().unwrap_or(f64::NAN),
+        _ => {
+            // `str::parse` also accepts `inf`, `infinity`, and `nan`, which are not
+            // a `StrDecimalLiteral`.
+            let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if !unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                return f64::NAN;
+            }
+            return s.parse::<f64>().unwrap_or(f64::NAN);
+        }
     };
     let digits = &s[2..];
     if !digits.chars().all(|c| c.is_digit(radix)) {

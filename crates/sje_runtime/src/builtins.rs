@@ -3078,15 +3078,18 @@ fn build_descriptor_obj(heap: &mut Heap, oid: sje_value::ObjId, pkey: PropKey) -
         let len = heap.typed_array_len_checked(oid)?;
         let idx = crate::binary::valid_integer_index(num, len)?;
         let val = heap.typed_array_get_elem(oid, idx);
+        // An element of a TypedArray on an immutable buffer is non-writable and
+        // non-configurable.
+        let mutable = JsValue::from_bool(!heap.typed_array_is_immutable(oid));
         let desc_obj = heap.alloc_object();
         let k_value = heap.intern("value");
         let k_writable = heap.intern("writable");
         let k_enum = heap.intern("enumerable");
         let k_conf = heap.intern("configurable");
         heap.set_object_prop(desc_obj, k_value, val);
-        heap.set_object_prop(desc_obj, k_writable, JsValue::TRUE);
+        heap.set_object_prop(desc_obj, k_writable, mutable);
         heap.set_object_prop(desc_obj, k_enum, JsValue::TRUE);
-        heap.set_object_prop(desc_obj, k_conf, JsValue::TRUE);
+        heap.set_object_prop(desc_obj, k_conf, mutable);
         return Some(JsValue::from_obj_id(desc_obj));
     }
     let attrs = heap.get_own_prop_attrs(oid, pkey)?;

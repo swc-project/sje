@@ -18,7 +18,7 @@ use std::{
 };
 
 use sje_compiler::{compile_module_source, compile_source};
-use sje_runtime::{Heap, JsError, JsInvoker, JsResult};
+use sje_runtime::{Heap, JsError, JsInvoker, JsResult, exotic::ExoticObject};
 use sje_value::JsValue;
 use sje_vm::Vm;
 
@@ -159,7 +159,8 @@ fn host_eval_script(
 }
 
 /// Detaches an `ArrayBuffer` with `ArrayBuffer.prototype.transfer`, which
-/// detaches its receiver.
+/// detaches its receiver. A detached buffer stays detached, because
+/// `DetachArrayBuffer` succeeds on it.
 fn host_detach_array_buffer(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -167,10 +168,15 @@ fn host_detach_array_buffer(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let buffer = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if buffer.as_obj_id().is_none() {
+    let Some(oid) = buffer.as_obj_id() else {
         return Err(JsError::type_error(
             "detachArrayBuffer requires an ArrayBuffer",
         ));
+    };
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object(oid).exotic()
+        && ab.detached
+    {
+        return Ok(JsValue::NULL);
     }
     let transfer = heap.intern("transfer");
     let transfer = heap.get_property(buffer, transfer)?;

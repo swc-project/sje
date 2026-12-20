@@ -4089,6 +4089,19 @@ impl Heap {
             return None;
         }
         let obj = self.get_object(obj_id);
+        if let PropKey::Str(s) = key
+            && matches!(obj.exotic(), Some(ExoticObject::TypedArray(_)))
+            && crate::binary::canonical_numeric_index_string(self.get_str(s)).is_some()
+        {
+            // An element of a TypedArray is a data property. It is non-writable and
+            // non-configurable when the buffer is immutable.
+            let mutable = !self.typed_array_is_immutable(obj_id);
+            return Some(PropAttrs {
+                kind: PropKind::Data { writable: mutable },
+                enumerable: true,
+                configurable: mutable,
+            });
+        }
         let mut attrs = obj
             .attrs()
             .and_then(|m| m.get(&key).copied())
@@ -4356,12 +4369,14 @@ impl Heap {
                     && num_idx < len as f64
                 {
                     let idx = num_idx as usize;
-                    if idx < len {
-                        return self.typed_array_set_elem(invoker, oid, idx, value);
+                    // An element of an immutable TypedArray is non-configurable, so
+                    // the definition fails.
+                    if idx < len && self.typed_array_set_elem(invoker, oid, idx, value)? {
+                        return Ok(());
                     }
                 }
                 return Err(crate::error::JsError::type_error(
-                    "Cannot define property on TypedArray: invalid index",
+                    "Cannot define property on TypedArray",
                 ));
             }
             return self.object_define_own_property(
@@ -4704,8 +4719,25 @@ impl Heap {
             let Some(len) = self.typed_array_len_checked(obj_id) else {
                 return Ok(false);
             };
-            if crate::binary::valid_integer_index(num, len).is_none() {
+            let Some(idx) = crate::binary::valid_integer_index(num, len) else {
                 return Ok(false);
+            };
+            if self.typed_array_is_immutable(obj_id) {
+                // The element is a non-configurable, non-writable data property, so
+                // `ValidateAndApplyPropertyDescriptor` accepts only a definition that
+                // changes nothing. `value` is compared without conversion.
+                if configurable == Some(true)
+                    || enumerable == Some(false)
+                    || is_accessor_desc
+                    || writable == Some(true)
+                {
+                    return Ok(false);
+                }
+                if let Some(val) = value {
+                    let current = self.typed_array_get_elem(obj_id, idx);
+                    return Ok(self.same_value(current, val));
+                }
+                return Ok(true);
             }
             if configurable == Some(false)
                 || enumerable == Some(false)

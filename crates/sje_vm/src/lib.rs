@@ -1407,6 +1407,21 @@ mod tests {
     }
 
     #[test]
+    fn decimal_number_strings() {
+        assert_eq!(run_js("Number('\\uFEFF1\\u3000')"), "1");
+
+        assert_eq!(run_js("Number('\\u{85}1')"), "NaN");
+
+        assert_eq!(run_js("Number('inf')"), "NaN");
+
+        assert_eq!(run_js("Number('-infinity')"), "NaN");
+
+        assert_eq!(run_js("Number('nan')"), "NaN");
+
+        assert_eq!(run_js("Number(' +.5e1 ')"), "5");
+    }
+
+    #[test]
     fn bigint_symbols_and_property_descriptors() {
         assert_eq!(
             run_js("const a = 123456789012345678901234567890n; (a * 2n + 10n).toString();"),
@@ -4680,6 +4695,16 @@ mod tests {
             "const b = new ArrayBuffer(4, {maxByteLength: 8}); new Uint8Array(b, 0, {valueOf() { b.resize(8); return 8 }}).length",
         );
         assert_eq!(result, "8");
+
+        let result = run_js(
+            "let reads = 0; const it = { [Symbol.iterator]() { return { get next() { reads++; let i = 0; return () => ({ done: i++ > 1, value: i }); } }; } }; [new Uint8Array(it).join(), reads].join('|')",
+        );
+        assert_eq!(result, "1,2|1");
+
+        let result = run_js(
+            "let reads = 0; const it = { [Symbol.iterator]() { return { get next() { reads++; let i = 0; return () => ({ done: i++ > 1, value: i }); } }; } }; [Uint8Array.from(it).join(), reads].join('|')",
+        );
+        assert_eq!(result, "1,2|1");
     }
 
     #[test]
@@ -5493,6 +5518,149 @@ mod tests {
             run_js("new SharedArrayBuffer(4).slice(1) instanceof SharedArrayBuffer"),
             "true"
         );
+    }
+
+    /// Runs `expr` with `u` bound to a `Uint8Array` `[1, 2]` on an immutable buffer.
+    fn run_immutable_u8(expr: &str) -> String {
+        run_js(&format!(
+            "const u = new Uint8Array(new Uint8Array([1, 2]).buffer.transferToImmutable()); {expr}"
+        ))
+    }
+
+    #[test]
+    fn immutable_array_buffers() {
+        let out = run_js(
+            "const b = new ArrayBuffer(2); const i = b.transferToImmutable(4); [b.detached, i.immutable, i.byteLength, i.resizable].join()",
+        );
+        assert_eq!(out, "true,true,4,false");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(8); const i = b.sliceToImmutable(2, 5); [b.detached, i.immutable, i.byteLength].join()",
+        );
+        assert_eq!(out, "false,true,3");
+
+        let out = run_js(
+            "const b = new ArrayBuffer(8, { maxByteLength: 8 }); const i = b.sliceToImmutable(6, { valueOf() { b.resize(2); return 1; } }); [i.immutable, i.byteLength].join()",
+        );
+        assert_eq!(out, "true,0");
+
+        assert_eq!(run_js("new ArrayBuffer(1).immutable"), "false");
+
+        assert_eq!(
+            run_js_err("new ArrayBuffer(1).transferToImmutable().transfer()"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("new ArrayBuffer(1).transferToImmutable().resize(0)"),
+            "TypeError"
+        );
+
+        let out = run_js(
+            "let n = 0; try { new ArrayBuffer(1).transferToImmutable().resize({ valueOf() { n++; return 0; } }); } catch (e) {} n",
+        );
+        assert_eq!(out, "0");
+
+        assert_eq!(
+            run_js_err("new DataView(new ArrayBuffer(1).transferToImmutable()).setUint8(0, 1)"),
+            "TypeError"
+        );
+
+        assert_eq!(run_immutable_u8("u[0] = 9; u[0]"), "1");
+
+        assert_eq!(
+            run_strict_err(
+                "const u = new Uint8Array(new ArrayBuffer(1).transferToImmutable()); u[0] = 9"
+            ),
+            "TypeError"
+        );
+
+        let out = run_immutable_u8(
+            "let n = 0; [Reflect.set(u, 0, { valueOf() { n++; return 3; } }), n].join()",
+        );
+        assert_eq!(out, "false,0");
+
+        let out = run_immutable_u8(
+            "const d = Object.getOwnPropertyDescriptor(u, 0); [d.value, d.writable, d.configurable].join()",
+        );
+        assert_eq!(out, "1,false,false");
+
+        let out = run_immutable_u8(
+            "[Reflect.defineProperty(u, 0, { value: 1 }), Reflect.defineProperty(u, 0, { value: 2 })].join()",
+        );
+        assert_eq!(out, "true,false");
+
+        assert_eq!(
+            run_immutable_u8("Object.isFrozen(Object.freeze(u))"),
+            "true"
+        );
+
+        assert_eq!(
+            run_immutable_u8("Object.isFrozen(Object.preventExtensions(u))"),
+            "true"
+        );
+
+        let out = run_immutable_u8(
+            "try { new Proxy(u, { get() { return 7; } })[0]; } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(
+            run_immutable_u8("new Proxy(u, { get() { return 1; } })[0]"),
+            "1"
+        );
+
+        let out = run_immutable_u8(
+            "try { Reflect.set(new Proxy(u, { set() { return true; } }), 0, 5); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_immutable_u8(
+            "try { Reflect.deleteProperty(new Proxy(u, { deleteProperty() { return true; } }), 0); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        assert_eq!(
+            run_immutable_u8("try { u.fill(0); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_immutable_u8("try { u.set([0]); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        assert_eq!(run_immutable_u8("u.slice().join()"), "1,2");
+
+        let out = run_immutable_u8(
+            "try { Uint8Array.from.call(function () { return u; }, [0]); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_immutable_u8("try { Atomics.store(u, 0, 0); } catch (e) { e.name; }");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
+    fn typed_array_inherited_set() {
+        let out = run_js(
+            "const t = new Uint8Array([5]); const r = Object.create(t); r[0] = 7; [t[0], r[0], Object.hasOwn(r, '0')].join()",
+        );
+        assert_eq!(out, "5,7,true");
+
+        let out = run_js(
+            "Object.defineProperty(Uint8Array.prototype, 0, { set() { throw 1; }, configurable: true }); const r = Object.create(new Uint8Array(1)); r[0] = 2; r[0]",
+        );
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("const r = Object.create(new Uint8Array(1)); r[5] = 2; Object.hasOwn(r, '5')");
+        assert_eq!(out, "false");
+
+        let out = run_strict_err(
+            "const r = Object.create(new Uint8Array(new ArrayBuffer(1).transferToImmutable())); r[0] = 2",
+        );
+        assert_eq!(out, "TypeError");
     }
 
     /// Runs `expr` and returns the name of the error it throws, or `none`.
@@ -7893,6 +8061,24 @@ mod tests {
 
     #[test]
     fn proxy_and_reflect() {
+        let out = run_js("const k = { toString() { return 'a'; } }; Reflect.get({ a: 1 }, k)");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const k = { toString() { return 'a'; } }; const o = {}; [Reflect.set(o, k, 2), o.a].join()",
+        );
+        assert_eq!(out, "true,2");
+
+        let out = run_js(
+            "const k = { toString() { return 'a'; } }; const o = {}; [Reflect.defineProperty(o, k, { value: 3 }), o.a].join()",
+        );
+        assert_eq!(out, "true,3");
+
+        let out = run_js(
+            "const k = { toString() { return 'a'; } }; Reflect.getOwnPropertyDescriptor({ a: 4 }, k).value",
+        );
+        assert_eq!(out, "4");
+
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
         );
