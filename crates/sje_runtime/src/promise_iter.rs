@@ -1382,6 +1382,10 @@ impl Heap {
                 }
                 idx += 1;
             }
+            if found.is_none() {
+                // An exhausted iterator stays done when the collection grows later.
+                idx = usize::MAX;
+            }
             found
         };
         if let Some(ExoticObject::MapIterator { index, .. }) = self.get_object_mut(oid).exotic_mut()
@@ -1421,6 +1425,10 @@ impl Heap {
                     break;
                 }
                 idx += 1;
+            }
+            if found.is_none() {
+                // An exhausted iterator stays done when the collection grows later.
+                idx = usize::MAX;
             }
             found
         };

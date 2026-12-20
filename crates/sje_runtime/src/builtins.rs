@@ -4544,26 +4544,20 @@ fn map_for_each(
 ) -> JsResult<JsValue> {
     let mid = require_map(this_val)?;
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries: Vec<(JsValue, JsValue)> = heap
-        .get_map(mid)
-        .entries
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    let root_mark = heap.temp_roots_mark();
-    for &(k, v) in &entries {
-        heap.push_temp_root(k);
-        heap.push_temp_root(v);
+    if !heap.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "Map.prototype.forEach callback is not a function",
+        ));
     }
-    let res = (|| -> JsResult<()> {
-        for (k, v) in entries {
-            invoker.invoke(heap, cb, JsValue::UNDEFINED, &[v, k, this_val])?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // The callback may delete and add entries; entries added during the loop are visited.
+    let mut pos = 0;
+    while let Some(&entry) = heap.get_map(mid).entries.get(pos) {
+        pos += 1;
+        if let Some((k, v)) = entry {
+            invoker.invoke(heap, cb, this_arg, &[v, k, this_val])?;
         }
-        Ok(())
-    })();
-    heap.truncate_temp_roots(root_mark);
-    res?;
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -4734,22 +4728,26 @@ fn set_for_each(
 ) -> JsResult<JsValue> {
     let sid = require_set(this_val)?;
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let items: Vec<JsValue> = heap
-        .get_set(sid)
-        .entries
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    let root_mark = heap.push_gc_roots(&items);
-    let res = (|| -> JsResult<()> {
-        for v in items {
-            invoker.invoke(heap, cb, JsValue::UNDEFINED, &[v, v, this_val])?;
+    if !heap.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "Set.prototype.forEach callback is not a function",
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // `idx` is an index into the spec's `[[SetData]]` list, so elements that the callback
+    // adds, also after `clear()`, are visited.
+    let mut idx: usize = 0;
+    loop {
+        let set = heap.get_set(sid);
+        let pos = idx.saturating_sub(set.cleared_slots);
+        let Some(&entry) = set.entries.get(pos) else {
+            break;
+        };
+        idx = set.cleared_slots + pos + 1;
+        if let Some(v) = entry {
+            invoker.invoke(heap, cb, this_arg, &[v, v, this_val])?;
         }
-        Ok(())
-    })();
-    heap.truncate_gc_roots(root_mark);
-    res?;
+    }
     Ok(JsValue::UNDEFINED)
 }
 

@@ -3224,6 +3224,37 @@ mod tests {
     }
 
     #[test]
+    fn map_and_set_for_each() {
+        let out = run_js(
+            "const s = new Set([1, 2]); const seen = []; s.forEach((v) => { seen.push(v); if (v === 1) { s.delete(2); s.add(3); s.add(2); } }); seen.join();",
+        );
+        assert_eq!(out, "1,3,2");
+
+        let out = run_js(
+            "const s = new Set([1]); const seen = []; s.forEach((v) => { seen.push(v); if (v === 1) { s.clear(); s.add(5); } }); seen.join();",
+        );
+        assert_eq!(out, "1,5");
+
+        let out = run_js(
+            "const m = new Map([[1, 'a'], [2, 'b']]); const seen = []; m.forEach((v, k) => { seen.push(k); if (k === 1) { m.delete(2); m.set(3, 'c'); } }); seen.join();",
+        );
+        assert_eq!(out, "1,3");
+
+        let out = run_js(
+            "const t = {}; let ok = false; new Map([[1, 1]]).forEach(function () { ok = this === t; }, t); ok;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("new Set([1]).forEach(1);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const s = new Set([1]); const it = s.values(); it.next(); it.next(); s.add(2); String(it.next().done);",
+        );
+        assert_eq!(out, "true");
+    }
+
+    #[test]
     fn regexp_proxy_reflect_and_weak_collections() {
         let out = run_js(
             "const re = /(?<year>\\d{4})-(?<month>\\d{2})/d; const m = re.exec('date: 2026-12!'); [m[0], m.groups.year, m.groups.month, m.index, m.indices[1].join('-')].join(',');",
