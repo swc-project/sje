@@ -1581,17 +1581,16 @@ unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        match heap.for_in_keys(vm, v(obj)) {
-            Ok((aid, false)) => {
-                // Only the array allocation can move the array views.
-                (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
-                JsValue::from_arr_id(aid).raw_bits()
-            }
-            res => {
-                (*ctx).refresh_views();
-                (*ctx).finish(res.map(|(aid, _)| JsValue::from_arr_id(aid)))
-            }
-        }
+        // Even without a proxy, enumeration can box a primitive or evaluate
+        // a deferred namespace. Either operation can move cached heap views.
+        let res = heap.for_in_keys(vm, v(obj));
+        (*ctx).refresh_views();
+        debug_assert_eq!(
+            (*ctx).fast_objects_ptr,
+            (*(*ctx).heap).fast_objects.as_ptr()
+        );
+        debug_assert_eq!((*ctx).fast_arrays_ptr, (*(*ctx).heap).fast_arrays.as_ptr());
+        (*ctx).finish(res.map(|(aid, _)| JsValue::from_arr_id(aid)))
     }
 }
 
