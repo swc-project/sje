@@ -2711,7 +2711,7 @@ unsafe extern "C" fn sje_rt_call_method_1(
             {
                 let recv = heap.get_object(oid);
                 if recv.shape_id == mru.recv_shape
-                    && recv.prototype == Some(mru.proto_oid)
+                    && recv.prototype == JsValue::from_obj_id(mru.proto_oid)
                     && recv.is_fast_shape()
                 {
                     let proto = heap.get_object(mru.proto_oid);
