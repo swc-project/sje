@@ -679,6 +679,9 @@ pub struct FunctionProto {
     pub is_async: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
+    /// Whether this function is strict mode code. A failed assignment in strict mode code
+    /// throws (ECMA-262 PutValue).
+    pub strict: bool,
     /// Total registers in this function's frame.
     pub num_regs: u16,
     /// Number of heap upvalue cells allocated when entering this function.

@@ -139,6 +139,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 uses_arguments: false,
+                strict: false,
                 num_regs: 4,
                 num_local_cells: 0,
                 captured_params: Vec::new(),

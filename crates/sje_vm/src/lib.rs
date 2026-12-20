@@ -83,6 +83,12 @@ mod tests {
         run_js(&format!("try {{ {src}; 'ok'; }} catch (e) {{ e.name; }}"))
     }
 
+    fn run_strict_err(src: &str) -> String {
+        run_js(&format!(
+            "'use strict';\ntry {{ {src}; 'ok'; }} catch (e) {{ e.name; }}"
+        ))
+    }
+
     fn run_js_gc(src: &str, gc_threshold: usize) -> (String, usize) {
         let module = compile_source(src, "test_gc.js").unwrap();
         let mut heap = Heap::new();
@@ -5898,6 +5904,56 @@ mod tests {
     }
 
     #[test]
+    fn failed_assignment() {
+        let out = run_strict_err("const o = Object.freeze({ x: 1 }); o.x = 2");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const o = Object.preventExtensions({}); o.y = 1");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const o = { get x() { return 1; } }; o.x = 2");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const o = Object.freeze({ x: 1 }); o['x'] = 2");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const a = Object.freeze([1]); a[0] = 2");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const a = Object.preventExtensions([1]); a[1] = 2");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const o = Object.freeze({ x: 1 }); o.x += 1");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("'abc'.length = 1");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("Symbol().x = 1");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("(1).x = 1");
+        assert_eq!(out, "ok");
+
+        let out =
+            run_js_err("const o = Object.freeze({ x: 1 }); o.x = 2; o.y = 3; 'abc'.length = 1");
+        assert_eq!(out, "ok");
+
+        let out = run_js_err(
+            "const o = Object.freeze({ x: 1 }); (function () { 'use strict'; o.x = 2; })()",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const a = [1, 2]; Object.freeze(a); a.length = -1");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "'use strict'; let v; Object.defineProperty(Number.prototype, 'x', { set(n) { v = typeof this; } }); (1).x = 2; v",
+        );
+        assert_eq!(out, "number");
+    }
+
+    #[test]
     fn integrity_levels() {
         let out = run_js(
             "const f = function () {}; [Object.isExtensible(f), Object.isExtensible(Math.max), Object.isSealed(f), Object.isFrozen(f)].join()",
@@ -6727,6 +6783,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 uses_arguments: false,
+                strict: false,
                 num_regs,
                 num_local_cells: 0,
                 captured_params: Vec::new(),
@@ -6755,6 +6812,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 uses_arguments: false,
+                strict: false,
                 num_regs: 3,
                 num_local_cells: 0,
                 captured_params: Vec::new(),
@@ -6786,6 +6844,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 uses_arguments: false,
+                strict: false,
                 num_regs: 1,
                 num_local_cells: 0,
                 captured_params: Vec::new(),
@@ -7561,6 +7620,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 uses_arguments: false,
+                strict: false,
                 num_regs,
                 num_local_cells: 0,
                 captured_params: Vec::new(),
