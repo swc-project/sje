@@ -4586,4 +4586,87 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
     }
+
+    #[test]
+    fn method1_mru_cache_and_invalidation() {
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(1, 2); const step = new Point(3, 4); for (let i = 0; i < 30; i++) p = p.add(step); return p.x + ':' + p.y; }\nrun();",
+        );
+        assert_eq!(vm, "91:122");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "const proto = { scale(k) { return this.x * k + this.y; } };\nfunction run() { const p = Object.create(proto); p.x = 3; p.y = 4; let sum = 0; for (let i = 0; i < 20; i++) sum += p.scale(i); return sum; }\nrun();",
+        );
+        assert_eq!(vm, "650");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function A(x, y) { this.x = x; this.y = y; }\nA.prototype.calc = function (k) { return this.x + this.y + k; };\nfunction B(x, y) { this.x = x; this.y = y; }\nB.prototype.calc = function (k) { return (this.x + this.y) * k; };\nfunction invoke(o, k) { return o.calc(k); }\nfunction run() { const a = new A(2, 3); const b = new B(2, 3); let s = 0; for (let i = 0; i < 6; i++) s += invoke(a, 4); const r = invoke(b, 4); return s + ':' + r; }\nrun();",
+        );
+        assert_eq!(vm, "54:20");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Box(x, y) { this.x = x; this.y = y; }\nBox.prototype.op = function (k) { return this.x + this.y + k; };\nfunction callOp(o, k) { return o.op(k); }\nfunction run() { const b = new Box(2, 3); let s = 0; for (let i = 0; i < 6; i++) s += callOp(b, 1); Object.setPrototypeOf(b, { op(k) { return this.x * k + this.y; } }); return s + ':' + callOp(b, 10); }\nrun();",
+        );
+        assert_eq!(vm, "36:23");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Box(x) { this.x = x; }\nBox.prototype.op = function (k) { return this.x + k; };\nfunction callOp(o, k) { return o.op(k); }\nfunction run() { const b = new Box(5); let s = 0; for (let i = 0; i < 6; i++) s += callOp(b, 2); Box.prototype.op = function (k) { return this.x * k; }; const r1 = callOp(b, 3); const r2 = callOp(b, 4); b.op = function (k) { return this.x - k; }; const r3 = callOp(b, 1); return [s, r1, r2, r3].join(','); }\nrun();",
+        );
+        assert_eq!(vm, "42,15,20,4");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Box(x) { this.x = x; }\nBox.prototype.op = function (k) { return this.x + k; };\nfunction callOp(o, k) { return o.op(k); }\nfunction run() { const b = new Box(5); let s = 0; for (let i = 0; i < 6; i++) s += callOp(b, 1); globalThis.gets = 0; Object.defineProperty(Box.prototype, 'op', { get() { globalThis.gets += 1; return function (k) { return this.x * k; }; }, configurable: true }); const r1 = callOp(b, 3); const r2 = callOp(b, 4); return [s, r1, r2, globalThis.gets].join(','); }\nrun();",
+        );
+        assert_eq!(vm, "36,15,20,2");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "class Vec2 { constructor(x, y) { this.x = x; this.y = y; } add(o) { return new Vec2(this.x + o.x, this.y + o.y); } }\nfunction run() { let v = new Vec2(1, 2); const d = new Vec2(3, 4); for (let i = 0; i < 15; i++) v = v.add(d); return v.x + ':' + v.y; }\nrun();",
+        );
+        assert_eq!(vm, "46:62");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) = run_native_aot_err(
+            "function Box(x) { this.x = x; }\nBox.prototype.op = function (k) { return this.x + k; };\nfunction callOp(o, k) { return o.op(k); }\nfunction run() { const b = new Box(5); for (let i = 0; i < 4; i++) callOp(b, 1); Box.prototype.op = 42; return callOp(b, 1); }\nrun();",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
+        let (vm, aot) = run_both_native(
+            "function Pair(x) { this.x = x; }\nPair.prototype.inc = function (k) { return this.x + k; };\nPair.prototype.mul = function (k) { return this.x * k; };\nPair.prototype.both = function (k) { return this.inc(k) + this.mul(k); };\nfunction run() { const a = new Pair(3); const b = new Pair(7); let s = 0; for (let i = 0; i < 10; i++) s += (i % 2 === 0 ? a : b).both(i); return s; }\nrun();",
+        );
+        assert_eq!(vm, "330");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function (o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction run() { let p = new Point(1, 2); const step = new Point(2, 3); for (let i = 0; i < 40; i++) p = p.add(step); return p.x + ':' + p.y; }\nrun();",
+            1,
+        );
+        assert_eq!(out, "81:122");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (err, unlinked) = run_native_aot_err(
+            "function Rec() {}\nRec.prototype.go = function (n) { return this.go(n + 1); };\nfunction run() { const r = new Rec(); return r.go(0); }\nrun();",
+        );
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "RangeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+    }
 }
