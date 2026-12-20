@@ -25,6 +25,10 @@ Keep a function handle for repeated calls. The context retains compiled
 scripts until it drops. Use `Host<T>` to share Rust state with an object.
 Enable the `serde` feature to convert JSON-compatible data with `Json<T>`.
 
+Use `Engine::context_with_limits` to set cooperative execution budgets or
+to request cancellation from another thread. The budgets apply to the whole
+context. Discard the context after termination.
+
 Use `register_async` to expose a Rust future as a JavaScript Promise.
 Drive the context with `await_promise` or `run_jobs` on a local executor.
 The context drops pending futures when it shuts down.
