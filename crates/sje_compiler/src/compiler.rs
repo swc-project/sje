@@ -10002,14 +10002,53 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.compile_expr_into(new_expr.callee(self.ast), callee_reg)?;
 
         let args = new_expr.arguments(self.ast);
+        let has_spread = args.iter().any(|id| {
+            matches!(
+                self.ast.argument_data(self.ast.get_node_in_sub_range(id)),
+                ArgumentData::SpreadElement(_)
+            )
+        });
+        if has_spread {
+            let arr_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::NewArray {
+                dst: arr_reg,
+                start: 0,
+                count: 0,
+            });
+            let tmp = self.cur_mut().alloc_reg();
+            for id in args.iter() {
+                let arg = self.ast.get_node_in_sub_range(id);
+                match self.ast.argument_data(arg) {
+                    ArgumentData::Expr(e) => {
+                        self.compile_expr_into(e, tmp)?;
+                        self.cur_mut().emit(Instr::ArrayPush {
+                            arr: arr_reg,
+                            val: tmp,
+                        });
+                    }
+                    ArgumentData::SpreadElement(sp) => {
+                        self.compile_expr_into(sp.argument(self.ast), tmp)?;
+                        self.cur_mut().emit(Instr::ArraySpread {
+                            arr: arr_reg,
+                            src: tmp,
+                        });
+                    }
+                }
+            }
+            self.cur_mut().emit(Instr::ConstructSpread {
+                dst,
+                callee: callee_reg,
+                args_arr: arr_reg,
+            });
+            self.cur_mut().next_reg = save;
+            return Ok(());
+        }
         let argc = args.len() as u16;
         let args_start = self.cur_mut().alloc_regs(argc);
         for (i, id) in args.iter().enumerate() {
             let arg = self.ast.get_node_in_sub_range(id);
             if let ArgumentData::Expr(e) = self.ast.argument_data(arg) {
                 self.compile_expr_into(e, args_start + i as u16)?;
-            } else if self.is_fast() {
-                return Err(CompileFailure::Bail);
             }
         }
         self.cur_mut().emit(Instr::Construct {

@@ -5519,6 +5519,21 @@ impl Vm {
                     None
                 })
             }
+            Instr::ConstructSpread {
+                dst,
+                callee,
+                args_arr,
+            } => {
+                let callee_val = self.regs[base + callee as usize];
+                let args = match self.regs[base + args_arr as usize].as_arr_id() {
+                    Some(aid) => heap.get_array(aid).elements.clone(),
+                    None => Vec::new(),
+                };
+                self.construct_value(heap, callee_val, &args).map(|v| {
+                    self.regs[base + dst as usize] = v;
+                    None
+                })
+            }
             Instr::Throw { val } => Err(JsError::Thrown(self.regs[base + val as usize])),
             Instr::GetIterator { dst, src, is_async } => {
                 let v = self.regs[base + src as usize];

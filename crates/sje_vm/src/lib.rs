@@ -8288,6 +8288,29 @@ mod tests {
     }
 
     #[test]
+    fn spread_arguments() {
+        let out = run_js("function C(...a) { this.a = a; }\nnew C(...[1, 2]).a.join();");
+        assert_eq!(out, "1,2");
+
+        let out = run_js("function C(...a) { this.a = a; }\nnew C(0, ...'ab', 3).a.join();");
+        assert_eq!(out, "0,a,b,3");
+
+        let out = run_js(
+            "class B { constructor(...a) { this.a = a; } }\nclass D extends B {}\nconst d = new D(...[4, 5]); [d.a.join(), d instanceof D].join();",
+        );
+        assert_eq!(out, "4,5,true");
+
+        let out = run_js("new Date(...[2020, 0, 2]).getDate();");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("new (() => {})(...[]);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("let n = 0; try { new 1(...[n++]); } catch {}\nn;");
+        assert_eq!(out, "1");
+    }
+
+    #[test]
     fn integrity_levels() {
         let out = run_js(
             "const f = function () {}; [Object.isExtensible(f), Object.isExtensible(Math.max), Object.isSealed(f), Object.isFrozen(f)].join()",
