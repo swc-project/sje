@@ -5092,10 +5092,12 @@ impl Vm {
             Instr::DeleteElem { dst, obj, key } => {
                 let target = self.regs[base + obj as usize];
                 let k = self.regs[base + key as usize];
-                heap.delete_element_invoker(self, target, k).map(|ok| {
-                    self.regs[base + dst as usize] = JsValue::from_bool(ok);
-                    None
-                })
+                let ok = heap.delete_element_invoker(self, target, k)?;
+                if !ok && self.prepared.module.functions[proto_id].strict {
+                    return Err(heap.failed_delete_error_val(k));
+                }
+                self.regs[base + dst as usize] = JsValue::from_bool(ok);
+                Ok(None)
             }
             Instr::ObjectKeys { dst, obj } => {
                 let target = self.regs[base + obj as usize];

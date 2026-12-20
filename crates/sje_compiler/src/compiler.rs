@@ -8251,6 +8251,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if self.is_fast() {
                             return Err(CompileFailure::Bail);
                         }
+                        let mut arg = arg;
+                        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(arg) {
+                            arg = p.expression(self.ast);
+                        }
                         if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg)
                             && self.is_super_member(mem)
                         {

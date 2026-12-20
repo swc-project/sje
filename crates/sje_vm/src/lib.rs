@@ -9051,6 +9051,71 @@ mod tests {
     }
 
     #[test]
+    fn delete_operator() {
+        let out =
+            run_js("[delete Object.prototype, delete 'abc'.length, delete [].length].join();");
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js(
+            "function f() {}\n[delete f.prototype, delete 'abc'[1], delete 'abc'[5]].join();",
+        );
+        assert_eq!(out, "false,false,true");
+
+        let out = run_js_err_name("delete null.x");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("async function f() {}\ndelete f.prototype");
+        assert_eq!(out, "ok");
+
+        let out = run_strict_err("function* g() {}\ndelete g.prototype");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("async function* g() {}\ndelete g.prototype");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("class C {}\ndelete C.prototype");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const o = { m() {} };\nif (!delete o.m.prototype) throw 0");
+        assert_eq!(out, "ok");
+
+        let out = run_js(
+            "const o = { m() {} };\no.m.prototype = 1; [delete o.m.prototype, o.m.hasOwnProperty('prototype')].join();",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_strict_err("const a = () => {};\nif (!delete a.prototype) throw 0");
+        assert_eq!(out, "ok");
+
+        let out = run_js("let n = 0; [delete (n++, n), n].join();");
+        assert_eq!(out, "true,1");
+
+        let out = run_js("const o = { x: 1 }; [delete (o.x), 'x' in o].join();");
+        assert_eq!(out, "true,false");
+
+        let out = run_strict_err("delete Object.prototype");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("delete [].length");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const k = 'length'; delete [][k]");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("delete 'abc'[1]");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("function f() {}\ndelete f.prototype");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const o = { x: 1 }; if (!delete o.x || 'x' in o) throw 0");
+        assert_eq!(out, "ok");
+
+        let out = run_strict_err("if (!delete 'abc'[5]) throw 0");
+        assert_eq!(out, "ok");
+    }
+
+    #[test]
     fn spread_arguments() {
         let out = run_js("function C(...a) { this.a = a; }\nnew C(...[1, 2]).a.join();");
         assert_eq!(out, "1,2");
