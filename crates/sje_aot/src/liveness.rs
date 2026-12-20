@@ -310,7 +310,8 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             key,
             idx,
         } => {
-            slice_insert(uses, state);
+            // `state` holds no heap value, so it needs no root. Its value before the
+            // first key is ignored.
             slice_insert(uses, obj);
             slice_insert(uses, key);
             slice_insert(uses, idx);

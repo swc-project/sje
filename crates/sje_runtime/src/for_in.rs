@@ -37,17 +37,17 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         target: JsValue,
     ) -> JsResult<(ArrId, bool)> {
-        let (keys, proxy) = match self.for_in_own_keys_fast(target) {
-            Some(keys) => (keys, false),
+        let (keys, state, proxy) = match self.for_in_own_keys_fast(target) {
+            Some((keys, state)) => (keys, state, false),
             None => {
                 let keys = self.for_in_keys_slow(invoker, target)?;
                 let proxy = target
                     .as_obj_id()
                     .is_some_and(|oid| self.for_in_chain_has_proxy(oid));
-                (keys, proxy)
+                (keys, self.for_in_initial_state_of(target, proxy), proxy)
             }
         };
-        self.for_in_initial_state = self.for_in_initial_state_of(target, proxy);
+        self.for_in_initial_state = state;
         Ok((self.alloc_array(keys), proxy))
     }
 
@@ -69,7 +69,12 @@ impl Heap {
         {
             return JsValue::TRUE;
         }
-        // The version is never `0`, so an integer state is truthy.
+        self.for_in_version_state()
+    }
+
+    /// Returns [`Heap::proto_set_version`] as a `for-in` loop state, or `true` if it
+    /// does not fit in an integer. The version is never `0`, so the state is truthy.
+    fn for_in_version_state(&self) -> JsValue {
         match i32::try_from(self.proto_set_version) {
             Ok(version) => JsValue::from_i32(version),
             Err(_) => JsValue::TRUE,
@@ -81,7 +86,7 @@ impl Heap {
     /// of the loop's `state` register. The value is falsy when the loop must skip `key`
     /// because its property was deleted after the keys were collected.
     ///
-    /// `state` is `undefined` at the first key. Then the check uses
+    /// At the first key (`idx` is `0`), the check ignores `state` and uses
     /// [`Heap::for_in_initial_state`], which [`Heap::for_in_keys`] chose for the loop:
     ///
     /// - Deleting a property of an object bumps [`Heap::proto_set_version`]. When
@@ -94,6 +99,7 @@ impl Heap {
     ///
     /// This check runs no JavaScript code. It returns `None` when the object that
     /// can own `key` is a `Proxy`: then [`Heap::for_in_has_proxy`] must check `key`.
+    #[inline(never)]
     pub fn for_in_has(
         &mut self,
         state: JsValue,
@@ -101,7 +107,7 @@ impl Heap {
         key: JsValue,
         idx: JsValue,
     ) -> Option<JsValue> {
-        let state = if state.is_undefined() {
+        let state = if idx == JsValue::from_i32(0) {
             self.for_in_initial_state
         } else {
             state
@@ -167,10 +173,18 @@ impl Heap {
         false
     }
 
+    /// Returns `true` if `idx` is not the first key and `state` shows that the key at
+    /// `idx` needs no check, the common case in which [`Heap::for_in_has`] keeps
+    /// `state`.
+    #[inline(always)]
+    pub fn for_in_key_is_current(&self, state: JsValue, target: JsValue, idx: JsValue) -> bool {
+        idx != JsValue::from_i32(0) && self.for_in_state_is_current(state, target, idx)
+    }
+
     /// Returns `true` if the `for-in` loop `state` from [`Heap::for_in_has`] shows
     /// that the key at index `idx` needs no check.
     #[inline(always)]
-    pub fn for_in_state_is_current(&self, state: JsValue, target: JsValue, idx: JsValue) -> bool {
+    fn for_in_state_is_current(&self, state: JsValue, target: JsValue, idx: JsValue) -> bool {
         match state.as_i32() {
             Some(FOR_IN_DENSE_ARRAY) => target.as_arr_id().is_some_and(|aid| {
                 idx.as_i32()
@@ -227,9 +241,9 @@ impl Heap {
     /// Returns the `for-in` keys of a plain object or array `target` when no object
     /// on its prototype chain has an enumerable string key, or `None` when the
     /// general algorithm must run.
-    fn for_in_own_keys_fast(&mut self, target: JsValue) -> Option<Vec<JsValue>> {
+    fn for_in_own_keys_fast(&mut self, target: JsValue) -> Option<(Vec<JsValue>, JsValue)> {
         if target.is_nullish() {
-            return Some(Vec::new());
+            return Some((Vec::new(), JsValue::TRUE));
         }
         if let Some(oid) = target.as_obj_id() {
             let obj = self.get_object(oid);
@@ -243,11 +257,14 @@ impl Heap {
             if exotic {
                 // `TypedArray` and `String` objects list their indices first.
                 let keys = self.object_own_keys_mut(oid);
-                return Some(keys.into_iter().map(JsValue::from_str_id).collect());
+                let keys = keys.into_iter().map(JsValue::from_str_id).collect();
+                return Some((keys, JsValue::TRUE));
             }
             let mut keys = self.ordinary_enumerable_keys(oid);
-            self.sort_index_keys_first(&mut keys);
-            return Some(keys);
+            if !self.shape_has_no_index_key(oid) {
+                self.sort_index_keys_first(&mut keys);
+            }
+            return Some((keys, self.for_in_version_state()));
         }
         let aid = target.as_arr_id()?;
         if !self.for_in_chain_is_empty(Some(self.protos.array_proto)) {
@@ -258,11 +275,10 @@ impl Heap {
         let extra = arr.extra_props;
         if extra.is_none() && !arr.elements.iter().any(|v| v.is_empty()) {
             // The common dense array: its keys are `"0"..len`.
-            return Some(
-                (0..len)
-                    .map(|i| JsValue::from_str_id(self.alloc_string(i.to_string())))
-                    .collect(),
-            );
+            let keys = (0..len)
+                .map(|i| JsValue::from_str_id(self.alloc_string(i.to_string())))
+                .collect();
+            return Some((keys, JsValue::from_i32(FOR_IN_DENSE_ARRAY)));
         }
         // Index properties in `extra` (accessors, holes, or changed attributes)
         // override the elements.
@@ -285,7 +301,7 @@ impl Heap {
             }
         }
         let Some(extra) = extra else {
-            return Some(keys);
+            return Some((keys, JsValue::TRUE));
         };
         let mut others = self.ordinary_enumerable_keys(extra);
         others.retain(|k| {
@@ -295,7 +311,7 @@ impl Heap {
         });
         self.sort_index_keys_first(&mut others);
         keys.extend(others);
-        Some(keys)
+        Some((keys, JsValue::TRUE))
     }
 
     /// Returns `true` if no object on the prototype chain that starts at `proto` has
@@ -417,6 +433,32 @@ impl Heap {
         })();
         self.truncate_temp_roots(root_mark);
         res
+    }
+
+    /// Returns `true` if the ordinary object `oid` is not in dictionary mode and its
+    /// shape has no array index key, so its keys need no sorting. Caches such shapes.
+    fn shape_has_no_index_key(&mut self, oid: ObjId) -> bool {
+        let obj = self.get_object(oid);
+        if obj.has_dict() {
+            return false;
+        }
+        let shape = obj.shape_id;
+        if self.for_in_no_index_shapes.contains(&shape) {
+            return true;
+        }
+        let has_index = self.shapes.get(shape).keys.iter().any(|&k| {
+            self.get_string(k)
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+        });
+        if has_index {
+            return false;
+        }
+        let slot = self.for_in_no_index_shapes_next;
+        self.for_in_no_index_shapes[slot] = shape;
+        self.for_in_no_index_shapes_next = (slot + 1) % self.for_in_no_index_shapes.len();
+        true
     }
 
     /// Returns the enumerable own string keys of the ordinary object `oid` in creation

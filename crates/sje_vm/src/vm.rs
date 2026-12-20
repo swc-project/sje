@@ -2663,14 +2663,10 @@ impl Vm {
                             }
                         }
                         OP_FOR_IN_HAS => {
-                            let mut state = regs[instr.a() as usize];
-                            if state.is_undefined() {
-                                state = heap.for_in_initial_state;
-                                regs[instr.a() as usize] = state;
-                            }
-                            let target = regs[instr.b() as usize];
+                            let state = regs[instr.a() as usize];
                             let idx = regs[instr.d() as usize];
-                            if !heap.for_in_state_is_current(state, target, idx) {
+                            let target = regs[instr.b() as usize];
+                            if !heap.for_in_key_is_current(state, target, idx) {
                                 let key = regs[instr.c() as usize];
                                 match heap.for_in_has(state, target, key, idx) {
                                     Some(next) => regs[instr.a() as usize] = next,

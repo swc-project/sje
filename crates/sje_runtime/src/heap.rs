@@ -1661,6 +1661,10 @@ pub struct Heap {
     /// time. A changed shape, version, or dictionary mode makes an entry stale.
     pub(crate) for_in_empty_protos: [(ObjId, u32, u64); 4],
     pub(crate) for_in_empty_protos_next: usize,
+    /// Shapes without array index keys that `for-in` statements found recently. A
+    /// shape never changes, so an entry stays valid.
+    pub(crate) for_in_no_index_shapes: [u32; 4],
+    pub(crate) for_in_no_index_shapes_next: usize,
     /// The first `state` of the `for-in` loop whose keys [`Heap::for_in_keys`] collected
     /// last. The `ForInHas` instruction reads it at the first key of the loop.
     pub for_in_initial_state: JsValue,
@@ -1955,6 +1959,9 @@ impl Heap {
             proto_set_version: 1,
             for_in_empty_protos: [(ObjId(0), 0, 0); 4],
             for_in_empty_protos_next: 0,
+            // The empty root shape has no keys, so it is a valid initial entry.
+            for_in_no_index_shapes: [ShapeTable::EMPTY_SHAPE_ID; 4],
+            for_in_no_index_shapes_next: 0,
             for_in_initial_state: JsValue::TRUE,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),

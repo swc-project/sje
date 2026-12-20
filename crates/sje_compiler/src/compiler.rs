@@ -5777,7 +5777,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst: keys_reg,
             obj: obj_reg,
         });
-        self.cur_mut().emit(Instr::LoadUndef { dst: has_reg });
         self.cur_mut().emit(Instr::LoadInt {
             dst: idx_reg,
             imm: 0,

@@ -447,9 +447,9 @@ pub enum Instr {
     /// Sets `state` to a falsy value when the `for-in` statement over `obj` must skip
     /// `key`, the key at index `idx` of the array from [`Instr::ObjectKeys`], because
     /// its property was deleted before the loop reached it, and to a truthy value
-    /// otherwise. `state` must be `undefined` before the first `ForInHas` of a loop,
-    /// which then takes the state that the loop's `ObjectKeys` chose; the loop keeps no
-    /// other value in it.
+    /// otherwise. The loop keeps no other value in `state`. At the first key (`idx` is
+    /// `0`), the instruction ignores `state` and takes the state that the loop's
+    /// `ObjectKeys` chose.
     ForInHas {
         state: u16,
         obj: u16,
