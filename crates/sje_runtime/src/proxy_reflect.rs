@@ -555,6 +555,7 @@ impl Heap {
             return Ok(self.get_own_prop_attrs_val(target, key));
         };
         if !self.is_proxy_obj(oid) {
+            self.module_namespace_evaluate(invoker, oid, Some(key))?;
             self.check_module_export_initialized(oid, key)?;
             return Ok(self.get_own_prop_attrs(oid, key));
         }
@@ -979,6 +980,7 @@ impl Heap {
                 self.truncate_temp_roots(root_mark);
                 return res;
             }
+            self.module_namespace_evaluate(invoker, recv_oid, Some(key))?;
             if let PropKey::Str(s) = key
                 && self.is_module_namespace(recv_oid)
             {
@@ -1886,6 +1888,7 @@ impl Heap {
         {
             return self.proxy_own_keys(invoker, oid);
         }
+        self.module_namespace_evaluate_val(invoker, target, None)?;
         self.ordinary_own_keys(target)
     }
 
@@ -2307,6 +2310,7 @@ impl Heap {
         if self.is_proxy_obj(oid) {
             return self.proxy_get_own_property_descriptor(invoker, oid, key);
         }
+        self.module_namespace_evaluate(invoker, oid, Some(key))?;
         if let PropKey::Str(k) = key
             && self.is_module_namespace(oid)
         {
@@ -2419,6 +2423,7 @@ impl Heap {
                     .is_undefined());
             }
             if self.is_module_namespace(oid) {
+                self.module_namespace_evaluate(invoker, oid, Some(PropKey::Str(key)))?;
                 return Ok(self.module_export_get(oid, key)?.is_some());
             }
             return Ok(self.has_own_object_prop(oid, key));
@@ -2574,6 +2579,7 @@ impl Heap {
             if let (Some(oid), PropKey::Str(s)) = (target.as_obj_id(), key)
                 && self.is_module_namespace(oid)
             {
+                self.module_namespace_evaluate(invoker, oid, Some(key))?;
                 return self.module_namespace_define_own_property(oid, s, &desc);
             }
             let is_accessor = get.is_some() || set.is_some();
@@ -3328,6 +3334,7 @@ fn reflect_own_keys(
     {
         heap.proxy_own_keys(invoker, oid)?
     } else {
+        heap.module_namespace_evaluate_val(invoker, target, None)?;
         heap.ordinary_own_keys(target)?
     };
     let vals: Vec<JsValue> = keys

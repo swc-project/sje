@@ -139,6 +139,7 @@ fn zip_keyed_with_roots(
     {
         heap.proxy_own_keys(invoker, oid)?
     } else {
+        heap.module_namespace_evaluate_val(invoker, iterables, None)?;
         heap.ordinary_own_keys(iterables)?
     };
     for &key in &all_keys {

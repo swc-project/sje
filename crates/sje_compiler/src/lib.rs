@@ -11,9 +11,9 @@ pub use compiler::{
 pub use ir::{
     CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
     FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
-    METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep,
-    ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
-    UpvalueDesc,
+    METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, MODULE_NAME_DEFERRED,
+    ModuleDep, ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord,
+    ReturnHandler, UpvalueDesc,
 };
 pub use serialize::{decode_module, encode_module};
 
@@ -93,11 +93,13 @@ mod tests {
     }
 
     /// Returns the module record of `src` as `(kind, export or import name, request or local
-    /// name, import name)` strings, where `*` is a namespace or all exports.
+    /// name, import name)` strings, where `*` is a namespace or all exports, and `defer *` is a
+    /// deferred namespace.
     fn module_record_entries(src: &str) -> Vec<String> {
         let module = compile_module_source(src, "m.mjs").unwrap();
         let name = |idx: u32| match idx {
             MODULE_NAME_ALL => "*",
+            MODULE_NAME_DEFERRED => "defer *",
             idx => module.strings[idx as usize].as_str(),
         };
         let record = &module.module_record;
@@ -160,6 +162,12 @@ mod tests {
 
         let entries = module_record_entries("import * as ns from 'x'; export { ns };");
         assert_eq!(entries, ["import * from x", "indirect * from x as ns"]);
+
+        let entries = module_record_entries("import defer * as ns from 'x'; export { ns };");
+        assert_eq!(
+            entries,
+            ["import defer * from x", "indirect defer * from x as ns"]
+        );
 
         let entries = module_record_entries("export { a as b } from 'x';");
         assert_eq!(entries, ["indirect a from x as b"]);

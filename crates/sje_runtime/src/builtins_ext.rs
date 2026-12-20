@@ -3395,6 +3395,7 @@ fn serialize_json_prop(
             let keys: Vec<String> = match replacer {
                 JsonReplacer::AllowList(list) => list.clone(),
                 _ => {
+                    heap.module_namespace_evaluate(invoker, oid, None)?;
                     let ks = if heap.is_proxy_obj(oid) {
                         heap.proxy_own_keys(invoker, oid)?
                             .into_iter()

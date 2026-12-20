@@ -1587,7 +1587,9 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             callee, args_arr, ..
         } => reg == callee || reg == args_arr,
 
-        Instr::DynamicImport { spec, opts, .. } | Instr::DynamicImportSource { spec, opts, .. } => {
+        Instr::DynamicImport { spec, opts, .. }
+        | Instr::DynamicImportSource { spec, opts, .. }
+        | Instr::DynamicImportDefer { spec, opts, .. } => {
             reg == spec || (opts != u16::MAX && reg == opts)
         }
         Instr::GetWithVar {
@@ -1726,6 +1728,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ImportModule { dst, .. }
         | Instr::DynamicImport { dst, .. }
         | Instr::DynamicImportSource { dst, .. }
+        | Instr::DynamicImportDefer { dst, .. }
         | Instr::LoadImportMeta { dst } => reg == dst,
         Instr::SetWithVar { handled, .. } => reg == handled,
         Instr::IterStep {
@@ -2095,7 +2098,9 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
             callee, args_arr, ..
         } => Some(reg_bit(callee, num_regs)? | reg_bit(args_arr, num_regs)?),
 
-        Instr::DynamicImport { spec, opts, .. } | Instr::DynamicImportSource { spec, opts, .. } => {
+        Instr::DynamicImport { spec, opts, .. }
+        | Instr::DynamicImportSource { spec, opts, .. }
+        | Instr::DynamicImportDefer { spec, opts, .. } => {
             let mut m = reg_bit(spec, num_regs)?;
             if opts != u16::MAX {
                 m |= reg_bit(opts, num_regs)?;
@@ -2249,6 +2254,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ImportModule { dst, .. }
         | Instr::DynamicImport { dst, .. }
         | Instr::DynamicImportSource { dst, .. }
+        | Instr::DynamicImportDefer { dst, .. }
         | Instr::LoadImportMeta { dst } => reg_bit(dst, num_regs),
 
         Instr::Inc { reg } | Instr::Dec { reg } => reg_bit(reg, num_regs),

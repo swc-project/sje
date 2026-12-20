@@ -2609,6 +2609,7 @@ fn object_keys(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    heap.module_namespace_evaluate_val(invoker, target, None)?;
     let root_mark = heap.temp_roots_mark();
     let res = (|| -> JsResult<Vec<JsValue>> {
         if let Some(oid) = target.as_obj_id() {
@@ -2661,6 +2662,7 @@ fn object_values(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    heap.module_namespace_evaluate_val(invoker, target, None)?;
     let root_mark = heap.temp_roots_mark();
     let res = (|| -> JsResult<Vec<JsValue>> {
         let mut vals = Vec::new();
@@ -2751,6 +2753,7 @@ fn object_entries(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    heap.module_namespace_evaluate_val(invoker, target, None)?;
     let root_mark = heap.temp_roots_mark();
     let res = (|| -> JsResult<Vec<JsValue>> {
         let mut pairs = Vec::new();
@@ -2861,6 +2864,7 @@ fn object_assign(
     }
     for &src in args.iter().skip(1) {
         if let Some(src_oid) = src.as_obj_id() {
+            heap.module_namespace_evaluate(invoker, src_oid, None)?;
             let keys = heap.object_own_keys_mut(src_oid);
             for k in keys {
                 let v = heap.get_prop_key_invoker(invoker, src, PropKey::Str(k))?;
@@ -3126,6 +3130,7 @@ fn object_get_own_property_descriptor(
     if let Some(oid) = target.as_obj_id()
         && !heap.is_proxy_obj(oid)
     {
+        heap.module_namespace_evaluate(invoker, oid, Some(pkey))?;
         heap.check_module_export_initialized(oid, pkey)?;
         return Ok(build_descriptor_obj(heap, oid, pkey).unwrap_or(JsValue::UNDEFINED));
     }
@@ -3134,11 +3139,12 @@ fn object_get_own_property_descriptor(
 
 fn object_get_own_property_descriptors(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    heap.module_namespace_evaluate_val(invoker, target, None)?;
     let result = heap.alloc_object();
     if let Some(oid) = target.as_obj_id() {
         if heap.is_module_namespace(oid) {
@@ -3160,11 +3166,12 @@ fn object_get_own_property_descriptors(
 
 fn object_get_own_property_names(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    heap.module_namespace_evaluate_val(invoker, target, None)?;
     let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
         heap.object_own_all_keys_mut(oid)
             .into_iter()
@@ -3186,11 +3193,12 @@ fn object_get_own_property_names(
 
 fn object_get_own_property_symbols(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    heap.module_namespace_evaluate_val(invoker, target, None)?;
     let syms: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
         heap.object_own_symbols(oid)
             .into_iter()

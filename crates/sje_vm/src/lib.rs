@@ -7037,6 +7037,92 @@ mod tests {
     }
 
     #[test]
+    fn deferred_namespaces() {
+        let d = (
+            "d.mjs",
+            "globalThis.log = (globalThis.log || '') + 'd'; export const x = 1; export function then() {}",
+        );
+        let thrower = ("t.mjs", "throw new Error('boom'); export const x = 1;");
+        let tla = ("tla.mjs", "globalThis.log = 'a'; await 0;");
+        let d2 = (
+            "d2.mjs",
+            "import './tla.mjs'; globalThis.log += 'b'; export const x = 1;",
+        );
+
+        let out = run_esm(
+            "import defer * as ns from './d.mjs'; const before = String(globalThis.log); const x = ns.x; export default [before, x, globalThis.log].join();",
+            &[d],
+        );
+        assert_eq!(out, "undefined,1,d");
+
+        let out = run_esm(
+            "import defer * as ns from './d.mjs'; const tag = ns[Symbol.toStringTag]; const then = ns.then; export default [tag, then, String(globalThis.log)].join();",
+            &[d],
+        );
+        assert_eq!(out, "Deferred Module,,undefined");
+
+        let out = run_esm(
+            "import defer * as ns from './d.mjs'; const keys = Reflect.ownKeys(ns).map(String); export default [keys, globalThis.log].join();",
+            &[d],
+        );
+        assert_eq!(out, "then,x,Symbol(Symbol.toStringTag),d");
+
+        let out = run_esm(
+            "import defer * as ns from './d.mjs'; for (const k in ns) {} export default globalThis.log;",
+            &[d],
+        );
+        assert_eq!(out, "d");
+
+        let out = run_esm(
+            "import defer * as ns from './d.mjs'; const r = 'x' in Object.create(ns); export default [r, globalThis.log].join();",
+            &[d],
+        );
+        assert_eq!(out, "true,d");
+
+        let out = run_esm(
+            "import defer * as a from './d.mjs'; import defer * as b from './d.mjs'; import * as c from './d.mjs'; export default [a === b, a === c].join();",
+            &[d],
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_esm(
+            "import defer * as ns from './entry.mjs'; let r; try { ns.x; } catch (e) { r = e.name; } export let x = 1; export default r;",
+            &[],
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_esm(
+            "import defer * as ns from './t.mjs'; const r = []; for (const i of [0, 1]) { try { ns.x; } catch (e) { r.push(e.message); } } export default r.join();",
+            &[thrower],
+        );
+        assert_eq!(out, "boom,boom");
+
+        let out = run_esm(
+            "import defer * as ns from './d2.mjs'; const before = globalThis.log; ns.x; export default [before, globalThis.log].join();",
+            &[d2, tla],
+        );
+        assert_eq!(out, "a,ab");
+
+        let out = run_esm(
+            "const ns = await import.defer('./d.mjs'); const before = String(globalThis.log); ns.x; export default [before, globalThis.log].join();",
+            &[d],
+        );
+        assert_eq!(out, "undefined,d");
+
+        let out = run_esm(
+            "import { ns } from './re.mjs'; const before = String(globalThis.log); export default [before, ns[Symbol.toStringTag], ns.x, globalThis.log].join();",
+            &[
+                (
+                    "re.mjs",
+                    "import defer * as ns from './d.mjs'; export { ns };",
+                ),
+                d,
+            ],
+        );
+        assert_eq!(out, "undefined,Deferred Module,1,d");
+    }
+
+    #[test]
     fn es_modules() {
         let out = run_esm(
             "import def, { a, b as renamed } from './math.mjs'; import * as ns from './math.mjs'; export default [def, a, renamed, ns.a, Object.prototype.toString.call(ns)].join(',');",

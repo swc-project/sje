@@ -846,17 +846,38 @@ fn vm_define_own_prop_fast(heap: &mut Heap, obj: JsValue, key: StrId, val: JsVal
     }
 }
 
+/// A static module dependency of a module before linking.
+struct ModuleDepSpec {
+    spec: String,
+    is_json: bool,
+    is_defer: bool,
+}
+
+/// A module request of a module: the key of the requested module, and whether the request is
+/// in the defer phase (`import defer`).
+type ModuleRequest = (String, bool);
+
 struct LinkedModule {
     key: String,
     ns: ObjId,
     init_proto: u32,
-    deps: Vec<String>,
+    deps: Vec<ModuleRequest>,
 }
 
 enum ModuleEvalState {
-    Linked { imports: HashMap<String, ObjId> },
-    Instantiated { eval_fn: JsValue, deps: Vec<String> },
-    Evaluating { eval_fn: JsValue },
+    Linked {
+        imports: HashMap<String, ObjId>,
+    },
+    /// A linked module whose environment is initialized. `has_tla` is whether its body
+    /// contains a top-level `await` (ECMA-262 [[HasTLA]]).
+    Instantiated {
+        eval_fn: JsValue,
+        deps: Vec<ModuleRequest>,
+        has_tla: bool,
+    },
+    Evaluating {
+        eval_fn: JsValue,
+    },
     Evaluated,
     Failed(JsError),
 }
@@ -872,6 +893,8 @@ pub struct Vm {
     rare_frames: Vec<FrameRareData>,
     module_cache: HashMap<String, ObjId>,
     module_key_by_ns: HashMap<ObjId, String>,
+    /// The deferred namespace object of each module key that has one.
+    deferred_namespaces: HashMap<String, ObjId>,
     module_meta: HashMap<String, ObjId>,
     virtual_modules: MemoryLoader,
     module_loader: Box<dyn ModuleLoader>,
@@ -907,6 +930,7 @@ impl Vm {
             rare_frames: Vec::new(),
             module_cache: HashMap::new(),
             module_key_by_ns: HashMap::new(),
+            deferred_namespaces: HashMap::new(),
             module_meta: HashMap::new(),
             virtual_modules: MemoryLoader::default(),
             module_loader: Box::new(loader),
@@ -1071,16 +1095,15 @@ impl Vm {
             self.evaluate_module_by_key(heap, &key)?;
             return Ok(ns);
         }
-        let root_deps: Vec<(String, bool)> = self
+        let root_deps: Vec<ModuleDepSpec> = self
             .prepared
             .module
             .module_deps
             .iter()
-            .map(|d| {
-                (
-                    self.prepared.module.strings[d.spec as usize].clone(),
-                    d.is_json,
-                )
+            .map(|d| ModuleDepSpec {
+                spec: self.prepared.module.strings[d.spec as usize].clone(),
+                is_json: d.is_json,
+                is_defer: d.is_defer,
             })
             .collect();
         heap.check_execution()?;
@@ -1150,6 +1173,7 @@ impl Vm {
         for (key, ns) in entries {
             self.module_cache.remove(key);
             self.module_key_by_ns.remove(ns);
+            self.deferred_namespaces.remove(key);
             self.module_states.remove(key);
             self.module_records.remove(key);
         }
@@ -1165,8 +1189,24 @@ impl Vm {
 
     /// Sets the exports of the namespace object of each newly linked module from the
     /// resolved exports of the module graph.
-    fn init_module_namespaces(&self, heap: &mut Heap, newly_cached: &[(String, ObjId)]) {
+    fn init_module_namespaces(&mut self, heap: &mut Heap, newly_cached: &[(String, ObjId)]) {
         for (key, ns) in newly_cached {
+            // Create the deferred namespace objects that the exports name first.
+            let deferred: Vec<String> = self
+                .module_records
+                .namespace_exports(key)
+                .into_iter()
+                .filter_map(|(_, target)| match target {
+                    ExportTarget::Namespace {
+                        module,
+                        deferred: true,
+                    } => Some(module.to_owned()),
+                    _ => None,
+                })
+                .collect();
+            for module in deferred {
+                self.deferred_namespace(heap, &module);
+            }
             let exports = self
                 .module_records
                 .namespace_exports(key)
@@ -1177,9 +1217,14 @@ impl Vm {
                             module: *self.module_cache.get(module)?,
                             name: heap.intern(name),
                         },
-                        ExportTarget::Namespace(module) => {
-                            ModuleBinding::Namespace(*self.module_cache.get(module)?)
-                        }
+                        ExportTarget::Namespace {
+                            module,
+                            deferred: false,
+                        } => ModuleBinding::Namespace(*self.module_cache.get(module)?),
+                        ExportTarget::Namespace {
+                            module,
+                            deferred: true,
+                        } => ModuleBinding::Namespace(*self.deferred_namespaces.get(module)?),
                     };
                     Some((heap.intern(name), binding))
                 })
@@ -1188,23 +1233,37 @@ impl Vm {
         }
     }
 
+    /// Returns the deferred namespace object of the module `key` (ECMA-262 GetModuleNamespace
+    /// with the phase `defer`), and creates it on the first call. Returns `None` when the
+    /// module is not loaded.
+    fn deferred_namespace(&mut self, heap: &mut Heap, key: &str) -> Option<ObjId> {
+        if let Some(&ns) = self.deferred_namespaces.get(key) {
+            return Some(ns);
+        }
+        let eager = *self.module_cache.get(key)?;
+        let ns = heap.alloc_deferred_module_namespace(eager);
+        self.deferred_namespaces.insert(key.to_owned(), ns);
+        Some(ns)
+    }
+
     fn link_module_deps(
         &mut self,
         heap: &mut Heap,
         referrer: &str,
-        deps: &[(String, bool)],
+        deps: &[ModuleDepSpec],
         linked: &mut Vec<LinkedModule>,
         newly_cached: &mut Vec<(String, ObjId)>,
-    ) -> JsResult<Vec<String>> {
+    ) -> JsResult<Vec<ModuleRequest>> {
         let mut dep_keys = Vec::with_capacity(deps.len());
         let mut imports = HashMap::with_capacity(deps.len());
         let mut requests = HashMap::with_capacity(deps.len());
-        for (spec, is_json) in deps {
-            let dep_key = self.resolve_module_key(spec, Some(referrer))?;
-            let ns = self.link_module_recursive(heap, &dep_key, *is_json, linked, newly_cached)?;
-            imports.insert(spec.clone(), ns);
-            requests.insert(spec.clone(), dep_key.clone());
-            dep_keys.push(dep_key);
+        for dep in deps {
+            let dep_key = self.resolve_module_key(&dep.spec, Some(referrer))?;
+            let ns =
+                self.link_module_recursive(heap, &dep_key, dep.is_json, linked, newly_cached)?;
+            imports.insert(dep.spec.clone(), ns);
+            requests.insert(dep.spec.clone(), dep_key.clone());
+            dep_keys.push((dep_key, dep.is_defer));
         }
         self.module_records.set_requests(referrer, requests);
         self.module_states
@@ -1262,10 +1321,14 @@ impl Vm {
                 return Ok(ns);
             }
         };
-        let deps: Vec<(String, bool)> = compiled
+        let deps: Vec<ModuleDepSpec> = compiled
             .module_deps
             .iter()
-            .map(|d| (compiled.strings[d.spec as usize].clone(), d.is_json))
+            .map(|d| ModuleDepSpec {
+                spec: compiled.strings[d.spec as usize].clone(),
+                is_json: d.is_json,
+                is_defer: d.is_defer,
+            })
             .collect();
         self.module_records.insert(
             key,
@@ -1290,18 +1353,31 @@ impl Vm {
         newly_cached: &[(String, ObjId)],
         root_key: &str,
     ) -> JsResult<()> {
-        // Phase 1b: Instantiate every newly linked module before evaluating any body.
+        self.instantiate_modules(heap, linked, newly_cached)?;
+        // Phase 2: Evaluate module bodies in DFS post-order (dependencies before dependents).
+        self.evaluate_module_by_key(heap, root_key)
+    }
+
+    /// Phase 1b: Instantiates every newly linked module before evaluating any body.
+    fn instantiate_modules(
+        &mut self,
+        heap: &mut Heap,
+        linked: &[LinkedModule],
+        newly_cached: &[(String, ObjId)],
+    ) -> JsResult<()> {
         for m in linked {
             self.module_stack.push(m.key.clone());
             let init_res = self.call_module_proto(heap, m.init_proto, m.ns);
             self.module_stack.pop();
             match init_res {
                 Ok(eval_fn) => {
+                    let has_tla = self.has_top_level_await(heap, eval_fn);
                     self.module_states.insert(
                         m.key.clone(),
                         ModuleEvalState::Instantiated {
                             eval_fn,
                             deps: m.deps.clone(),
+                            has_tla,
                         },
                     );
                 }
@@ -1311,9 +1387,102 @@ impl Vm {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Phase 2: Evaluate module bodies in DFS post-order (dependencies before dependents).
-        self.evaluate_module_by_key(heap, root_key)
+    /// Returns whether the module body function `eval_fn` contains a top-level `await`.
+    fn has_top_level_await(&self, heap: &Heap, eval_fn: JsValue) -> bool {
+        let Some(fid) = eval_fn.as_func_id() else {
+            return false;
+        };
+        let proto_id = heap.get_closure(fid).proto_id as usize;
+        self.prepared.module.functions[proto_id]
+            .code
+            .iter()
+            .any(|instr| matches!(instr, Instr::Await { .. }))
+    }
+
+    /// ECMA-262 GatherAsynchronousTransitiveDependencies: appends to `out` the modules with
+    /// a top-level `await` that the module `key` depends on and that are not evaluated or
+    /// evaluating, in post order. The search stops at each such module.
+    fn gather_async_deps(&self, key: &str, seen: &mut Vec<String>, out: &mut Vec<String>) {
+        if seen.iter().any(|k| k == key) {
+            return;
+        }
+        seen.push(key.to_owned());
+        let Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) = self.module_states.get(key)
+        else {
+            return;
+        };
+        if *has_tla {
+            if !out.iter().any(|k| k == key) {
+                out.push(key.to_owned());
+            }
+            return;
+        }
+        for (dep, _) in deps {
+            self.gather_async_deps(dep, seen, out);
+        }
+    }
+
+    /// ECMA-262 ReadyForSyncExecution: returns whether the module `key` and its dependencies
+    /// can be evaluated synchronously. A module that is evaluating, or that has a top-level
+    /// `await` and is not evaluated, cannot.
+    fn ready_for_sync_execution(&self, key: &str, seen: &mut Vec<String>) -> bool {
+        if seen.iter().any(|k| k == key) {
+            return true;
+        }
+        seen.push(key.to_owned());
+        match self.module_states.get(key) {
+            Some(ModuleEvalState::Evaluating { .. }) => false,
+            Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) => {
+                !*has_tla
+                    && deps
+                        .iter()
+                        .all(|(dep, _)| self.ready_for_sync_execution(dep, seen))
+            }
+            Some(
+                ModuleEvalState::Linked { .. }
+                | ModuleEvalState::Evaluated
+                | ModuleEvalState::Failed(_),
+            )
+            | None => true,
+        }
+    }
+
+    /// ECMA-262 EvaluateModuleSync for the module with namespace object `ns`: evaluates the
+    /// module for an access to its deferred namespace object.
+    fn evaluate_module_sync_by_ns(&mut self, heap: &mut Heap, ns: ObjId) -> JsResult<()> {
+        let Some(key) = self.module_key_by_ns.get(&ns).cloned() else {
+            return Ok(());
+        };
+        if !self.ready_for_sync_execution(&key, &mut Vec::new()) {
+            return Err(JsError::type_error(format!(
+                "Cannot evaluate the deferred module '{key}' synchronously, because it or one of its dependencies is evaluating or uses top-level await"
+            )));
+        }
+        self.evaluate_module_by_key(heap, &key)
+    }
+
+    /// Returns the modules that the module requests `deps` make evaluate, in order
+    /// (ECMA-262 InnerModuleEvaluation step 11). A request in the defer phase evaluates
+    /// only the asynchronous dependencies of the requested module.
+    fn evaluation_list(&self, deps: &[ModuleRequest]) -> Vec<String> {
+        let mut list: Vec<String> = Vec::with_capacity(deps.len());
+        for (dep, is_defer) in deps {
+            if *is_defer {
+                let mut gathered = Vec::new();
+                self.gather_async_deps(dep, &mut Vec::new(), &mut gathered);
+                for module in gathered {
+                    if !list.contains(&module) {
+                        list.push(module);
+                    }
+                }
+            } else if !list.contains(dep) {
+                list.push(dep.clone());
+            }
+        }
+        list
     }
 
     fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
@@ -1326,7 +1495,9 @@ impl Vm {
             )
             | None => return Ok(()),
             Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
-            Some(ModuleEvalState::Instantiated { eval_fn, deps }) => (*eval_fn, deps.clone()),
+            Some(ModuleEvalState::Instantiated { eval_fn, deps, .. }) => {
+                (*eval_fn, self.evaluation_list(deps))
+            }
         };
 
         // Keep `eval_fn` rooted while dependencies evaluate and block cyclic re-entry.
@@ -1360,10 +1531,41 @@ impl Vm {
     }
 
     fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
+        let (key, ns) = self.load_and_link_module(heap, spec, is_json)?;
+        self.evaluate_module_by_key(heap, &key)?;
+        Ok(ns)
+    }
+
+    /// Loads the module that `spec` names for `import.defer()` (ECMA-262 ContinueDynamicImport
+    /// with the phase `defer`). Evaluates only the asynchronous dependencies of the module, and
+    /// returns its deferred namespace object.
+    fn load_module_deferred(
+        &mut self,
+        heap: &mut Heap,
+        spec: &str,
+        is_json: bool,
+    ) -> JsResult<ObjId> {
+        let (key, _) = self.load_and_link_module(heap, spec, is_json)?;
+        let mut gathered = Vec::new();
+        self.gather_async_deps(&key, &mut Vec::new(), &mut gathered);
+        for module in gathered {
+            self.evaluate_module_by_key(heap, &module)?;
+        }
+        self.deferred_namespace(heap, &key)
+            .ok_or_else(|| JsError::error(format!("Unlinked module '{spec}'")))
+    }
+
+    /// Loads, links, and instantiates the module that `spec` names and its dependencies, and
+    /// returns its key and namespace object. Does not evaluate any module.
+    fn load_and_link_module(
+        &mut self,
+        heap: &mut Heap,
+        spec: &str,
+        is_json: bool,
+    ) -> JsResult<(String, ObjId)> {
         let key = self.resolve_module_key(spec, self.current_module_key())?;
         if let Some(&ns) = self.module_cache.get(&key) {
-            self.evaluate_module_by_key(heap, &key)?;
-            return Ok(ns);
+            return Ok((key, ns));
         }
         let mut newly_cached = Vec::new();
         let mut linked = Vec::new();
@@ -1380,10 +1582,8 @@ impl Vm {
             return Err(err);
         }
         self.init_module_namespaces(heap, &newly_cached);
-        if !linked.is_empty() {
-            self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
-        }
-        Ok(ns)
+        self.instantiate_modules(heap, &linked, &newly_cached)?;
+        Ok((key, ns))
     }
 
     /// Loads the module that `spec` names for a source phase import, and returns the error of
@@ -5652,7 +5852,12 @@ impl Vm {
                     None
                 })
             }
-            Instr::ImportModule { dst, spec, .. } => {
+            Instr::ImportModule {
+                dst,
+                spec,
+                is_defer,
+                ..
+            } => {
                 // Use the namespace selected during linking, even if the host
                 // or filesystem would resolve the same name differently now.
                 let spec = &self.prepared.module.strings[spec as usize];
@@ -5662,13 +5867,22 @@ impl Vm {
                 else {
                     return Err(JsError::error("Static import outside module linking"));
                 };
-                let ns = imports
+                let ns = *imports
                     .get(spec)
                     .ok_or_else(|| JsError::error(format!("Unlinked import '{spec}'")))?;
-                self.regs[base + dst as usize] = JsValue::from_obj_id(*ns);
+                let ns = if is_defer {
+                    let key = self.module_key_by_ns.get(&ns).cloned();
+                    key.and_then(|key| self.deferred_namespace(heap, &key))
+                        .unwrap_or(ns)
+                } else {
+                    ns
+                };
+                self.regs[base + dst as usize] = JsValue::from_obj_id(ns);
                 Ok(None)
             }
-            Instr::DynamicImport { dst, spec, opts } => {
+            Instr::DynamicImport { dst, spec, opts }
+            | Instr::DynamicImportDefer { dst, spec, opts } => {
+                let is_defer = matches!(instr, Instr::DynamicImportDefer { .. });
                 let spec_val = self.regs[base + spec as usize];
                 let is_json = if opts != u16::MAX {
                     let opts_val = self.regs[base + opts as usize];
@@ -5695,8 +5909,15 @@ impl Vm {
                     .map(|spec_sid| heap.get_str(spec_sid).to_owned());
                 let pid = heap.alloc_promise();
                 self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
+                let load = |vm: &mut Self, heap: &mut Heap, spec: &str| {
+                    if is_defer {
+                        vm.load_module_deferred(heap, spec, is_json)
+                    } else {
+                        vm.load_module(heap, spec, is_json)
+                    }
+                };
                 match spec_res {
-                    Ok(spec_str) => match self.load_module(heap, &spec_str, is_json) {
+                    Ok(spec_str) => match load(self, heap, &spec_str) {
                         Ok(ns) => heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns)),
                         Err(e) => {
                             let ev = error_to_js_value(heap, e);
@@ -5914,6 +6135,7 @@ impl Vm {
             self.regs_top
                 + self.frames.len() * 4
                 + self.module_cache.len()
+                + self.deferred_namespaces.len()
                 + self.module_meta.len()
                 + self.module_states.len(),
         );
@@ -5935,6 +6157,9 @@ impl Vm {
             }
         }
         for &oid in self.module_cache.values() {
+            roots.push(JsValue::from_obj_id(oid));
+        }
+        for &oid in self.deferred_namespaces.values() {
             roots.push(JsValue::from_obj_id(oid));
         }
         for &oid in self.module_meta.values() {
@@ -6235,6 +6460,10 @@ impl JsInvoker for Vm {
         let entry_proto = self.append_module(module, heap);
         let global_this = JsValue::from_obj_id(heap.global_obj);
         self.call_proto(heap, entry_proto, None, global_this, &[], None)
+    }
+
+    fn evaluate_module_sync(&mut self, heap: &mut Heap, ns: ObjId) -> JsResult<()> {
+        self.evaluate_module_sync_by_ns(heap, ns)
     }
 
     fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {

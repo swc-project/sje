@@ -1386,10 +1386,13 @@ impl Heap {
             }
             if let PropKey::Str(key) = pkey
                 && obj.has_exotic()
-                && let Some(val) = self.module_export_get(oid, key)?
             {
-                return Ok(val);
+                self.module_namespace_evaluate(invoker, oid, Some(pkey))?;
+                if let Some(val) = self.module_export_get(oid, key)? {
+                    return Ok(val);
+                }
             }
+            let obj = self.get_object(oid);
             let next = obj.prototype;
             if obj.has_exotic()
                 && let Some(val) = self.string_wrapper_index_value(oid, pkey)
@@ -1491,6 +1494,7 @@ impl Heap {
                     .map(|i| PropKey::Str(self.intern(&i.to_string())))
                     .collect()
             } else {
+                self.module_namespace_evaluate_val(invoker, src_val, None)?;
                 self.ordinary_own_keys(src_val)?
             };
             for &key in &keys {
@@ -2709,6 +2713,7 @@ impl Heap {
                 };
                 return Ok(crate::binary::valid_integer_index(num, len).is_some());
             }
+            self.module_namespace_evaluate_chain(invoker, oid, key_id)?;
             return Ok(self.has_object_prop(oid, key_id));
         }
         if let Some(aid) = target.as_arr_id() {
@@ -2839,6 +2844,7 @@ impl Heap {
             let pkey = self.to_prop_key(key);
             return self.proxy_delete(invoker, oid, pkey);
         }
+        self.module_namespace_evaluate_key(invoker, target, key)?;
         Ok(self.delete_element(target, key))
     }
 

@@ -110,7 +110,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
             w.write_u32(module.module_deps.len() as u32);
             for &dep in &module.module_deps {
                 w.write_packed_u64(
-                    (dep.spec as u64) | (u64::from(dep.is_json) << 32),
+                    (dep.spec as u64) | (u64::from(module_dep_flags(dep)) << 32),
                     MODULE_DEP_BYTES,
                 );
             }
@@ -184,6 +184,21 @@ fn max_encoded_len(module: &CompiledModule) -> usize {
         mul(record.star_exports.len(), MODULE_STAR_EXPORT_BYTES),
     );
     len
+}
+
+/// Flag bit of a module dependency and of `ImportModule`: the import has
+/// `with { type: "json" }`.
+const IMPORT_JSON_BIT: u8 = 1;
+/// Flag bit of a module dependency and of `ImportModule`: the import is in the defer phase.
+const IMPORT_DEFER_BIT: u8 = 2;
+
+/// Returns the flag byte of a static import with these attributes.
+fn import_flags(is_json: bool, is_defer: bool) -> u8 {
+    (if is_json { IMPORT_JSON_BIT } else { 0 }) | (if is_defer { IMPORT_DEFER_BIT } else { 0 })
+}
+
+fn module_dep_flags(dep: ModuleDep) -> u8 {
+    import_flags(dep.is_json, dep.is_defer)
 }
 
 fn encode_module_record(w: &mut BufWriter<'_>, record: &ModuleRecord) {
@@ -542,7 +557,8 @@ fn decode_template_sites_and_deps(cur: &mut Reader<'_>) -> Result<TemplateSitesA
 
     let module_deps = decode_table::<MODULE_DEP_BYTES, _>(cur, |b| ModuleDep {
         spec: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        is_json: b[4] != 0,
+        is_json: b[4] & IMPORT_JSON_BIT != 0,
+        is_defer: b[4] & IMPORT_DEFER_BIT != 0,
     })?;
 
     Ok((template_sites, module_deps))
@@ -808,12 +824,13 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 12] = [
+const HIGH_OPCODES: [u8; 13] = [
     180, 181, // Global declarations and `delete` of global bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
     200, // Property key conversion before evaluating an assigned value.
     210, // Source phase `import()`.
+    211, // Defer phase `import()`.
     230, // `for-in` key checks.
     250, // `new` with spread arguments.
 ];
@@ -886,7 +903,7 @@ macro_rules! dispatch_op_shape {
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
-            | 116 | 118 | 193 | 210 | 250 => $u16x3,
+            | 116 | 118 | 193 | 210 | 211 | 250 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 => $u32_u16,
             50 | 51 | 52 => $u16x2_u32,
@@ -935,7 +952,7 @@ macro_rules! dispatch_le_decode_shape {
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 | 193 | 210 | 250 => $payload6,
+            | 111 | 115 | 116 | 118 | 193 | 210 | 211 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             50 | 51 | 52 | 66 | 69 | 70 | 117 | 194 | 230 => $payload8,
             110 => $u16_u32_u16,
@@ -1406,6 +1423,9 @@ const _: () = {
             Instr::DynamicImportSource { dst, spec, opts } => {
                 check_u16x3(&instr, 210, dst, spec, opts)
             }
+            Instr::DynamicImportDefer { dst, spec, opts } => {
+                check_u16x3(&instr, 211, dst, spec, opts)
+            }
             Instr::LoadImportMeta { dst } => check_u16(&instr, 106, dst),
             Instr::ExportBinding { name, val } => check_u32_u16(&instr, 107, name, val),
             Instr::ExportStar { ns } => check_u16(&instr, 108, ns),
@@ -1767,6 +1787,7 @@ const _: () = {
             dst: 0,
             spec: 0,
             is_json: false,
+            is_defer: false,
         },
         Instr::DynamicImport {
             dst: 0,
@@ -1845,6 +1866,11 @@ const _: () = {
         Instr::ThrowReferenceError { msg: 0 },
         Instr::ToElemKey { obj: 0, key: 0 },
         Instr::DynamicImportSource {
+            dst: 0,
+            spec: 0,
+            opts: 0,
+        },
+        Instr::DynamicImportDefer {
             dst: 0,
             spec: 0,
             opts: 0,
@@ -2241,11 +2267,15 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
                 dst: a,
                 spec,
                 is_json,
+                is_defer,
             } => {
                 write_le_u64(
                     dst,
                     0,
-                    104u64 | ((a as u64) << 8) | ((spec as u64) << 24) | (u64::from(is_json) << 56),
+                    104u64
+                        | ((a as u64) << 8)
+                        | ((spec as u64) << 24)
+                        | (u64::from(import_flags(is_json, is_defer)) << 56),
                 );
                 8
             }
@@ -2525,7 +2555,8 @@ unsafe fn decode_rare_instr_into(
             Instr::ImportModule {
                 dst: read_u16_at(buf, 1),
                 spec: read_u32_at(buf, 3),
-                is_json: buf[7] != 0,
+                is_json: buf[7] & IMPORT_JSON_BIT != 0,
+                is_defer: buf[7] & IMPORT_DEFER_BIT != 0,
             },
             nz!(8),
         ),
@@ -3683,6 +3714,7 @@ mod tests {
                 dst: 1,
                 spec: 811,
                 is_json: true,
+                is_defer: true,
             },
             Instr::DynamicImport {
                 dst: 1,
@@ -3690,6 +3722,11 @@ mod tests {
                 opts: 3,
             },
             Instr::DynamicImportSource {
+                dst: 1,
+                spec: 2,
+                opts: 3,
+            },
+            Instr::DynamicImportDefer {
                 dst: 1,
                 spec: 2,
                 opts: 3,
@@ -3847,10 +3884,12 @@ mod tests {
                 ModuleDep {
                     spec: 1,
                     is_json: false,
+                    is_defer: false,
                 },
                 ModuleDep {
                     spec: 2,
                     is_json: true,
+                    is_defer: true,
                 },
             ],
         };
@@ -4560,6 +4599,7 @@ mod tests {
             dst: 1,
             spec: 811,
             is_json: true,
+            is_defer: false,
         };
         let res = decode_tail(instr);
         assert_eq!(res, (Ok(instr), 0, Err(DecodeErr::Eof)));
@@ -4926,6 +4966,7 @@ mod tests {
             module_deps: vec![ModuleDep {
                 spec: 0,
                 is_json: true,
+                is_defer: false,
             }],
         });
     }
@@ -4994,6 +5035,7 @@ mod tests {
             dst: 0x1234,
             spec: 0x5678_9abc,
             is_json: true,
+            is_defer: false,
         });
         assert_eq!(b8_imp, vec![104, 0x34, 0x12, 0xbc, 0x9a, 0x78, 0x56, 1]);
 
@@ -5309,6 +5351,7 @@ mod tests {
         with_deps_only.module_deps = vec![ModuleDep {
             spec: 0x1234_5678,
             is_json: true,
+            is_defer: false,
         }];
         assert_module_roundtrip(&with_deps_only);
 
@@ -5478,6 +5521,7 @@ mod tests {
                 dst: 1,
                 spec: 2,
                 is_json: true,
+                is_defer: false,
             },
         );
         assert_truncations_eof(
@@ -5486,6 +5530,7 @@ mod tests {
                 dst: 1,
                 spec: 2,
                 is_json: true,
+                is_defer: false,
             },
         );
 
@@ -5973,6 +6018,7 @@ mod tests {
             module_deps: vec![ModuleDep {
                 spec: 1,
                 is_json: true,
+                is_defer: false,
             }],
         };
         let encoded = encode_module(&rich);
@@ -6014,7 +6060,7 @@ mod tests {
             vec![93, 1, 0, 2, 0, 0, 0, 3, 0, 0xfe], // GetWithVar has_lexical=0xfe
             vec![95, 4, 0, 0x02],             // Dispose is_async=0x02
             vec![98, 5, 0, 6, 0, 0x77],       // GetIterator is_async=0x77
-            vec![104, 7, 0, 8, 0, 0, 0, 0xff], // ImportModule is_json=0xff
+            vec![104, 7, 0, 8, 0, 0, 0, 0xfd], // ImportModule is_json=1, is_defer=0
         ]
         .concat();
         bytes.extend_from_slice(&5u32.to_le_bytes()); // code_len
@@ -6066,6 +6112,7 @@ mod tests {
                     dst: 7,
                     spec: 8,
                     is_json: true,
+                    is_defer: false,
                 },
             ]
         );
@@ -6074,6 +6121,7 @@ mod tests {
             vec![ModuleDep {
                 spec: 0,
                 is_json: true,
+                is_defer: false,
             }]
         );
 
