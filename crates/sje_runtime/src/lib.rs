@@ -44,7 +44,7 @@ pub use heap::{
     PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
-pub use module_namespace::{ModuleBinding, ModuleNamespaceState};
+pub use module_namespace::{DeferredNamespace, ModuleBinding, ModuleNamespaceState};
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::{MethodKind, ProxyState};
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};

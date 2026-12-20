@@ -186,6 +186,8 @@ impl Heap {
                 self.temp_roots.truncate(root_len);
                 return res;
             }
+            // The invariant check reads `[[GetOwnProperty]]` of the target.
+            self.module_namespace_evaluate(invoker, toid, Some(key))?;
             return self.validate_ordinary_get_invariant(toid, key, trap_result);
         }
         if let Some(aid) = target.as_arr_id() {
@@ -565,6 +567,7 @@ impl Heap {
             return Ok(self.get_own_prop_attrs_val(target, key));
         };
         if !self.is_proxy_obj(oid) {
+            self.module_namespace_evaluate(invoker, oid, Some(key))?;
             self.check_module_export_initialized(oid, key)?;
             return Ok(self.get_own_prop_attrs(oid, key));
         }
@@ -987,6 +990,7 @@ impl Heap {
                 self.truncate_temp_roots(root_mark);
                 return res;
             }
+            self.module_namespace_evaluate(invoker, recv_oid, Some(key))?;
             if let PropKey::Str(s) = key
                 && self.is_module_namespace(recv_oid)
             {
@@ -1317,12 +1321,15 @@ impl Heap {
                 }
                 return Ok(out);
             }
-            self.ordinary_own_keys(target)
+            self.own_property_keys_val(invoker, target)
         })();
         self.truncate_temp_roots(root_mark);
         res
     }
 
+    /// Returns the own property keys of the non-`Proxy` value `target`, without the
+    /// evaluation of a deferred namespace object. Use [`Heap::own_property_keys_val`] for
+    /// `[[OwnPropertyKeys]]` of a value from JavaScript code.
     pub fn ordinary_own_keys(&mut self, target: JsValue) -> JsResult<Vec<PropKey>> {
         let mut keys = Vec::new();
         if let Some(oid) = target.as_obj_id() {
@@ -1882,7 +1889,10 @@ impl Heap {
             && desc.value.is_none_or(|v| self.same_value(v, current))
     }
 
-    /// Runs `[[OwnPropertyKeys]]` on the object `target`.
+    /// Runs `[[OwnPropertyKeys]]` on the object `target`: the `ownKeys` trap of a
+    /// `Proxy`, and the evaluation of the module of a deferred namespace object. Callers
+    /// that list the keys of a value from JavaScript code use it, so that no caller skips
+    /// these steps.
     pub(crate) fn own_property_keys_val(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -1893,6 +1903,7 @@ impl Heap {
         {
             return self.proxy_own_keys(invoker, oid);
         }
+        self.module_namespace_evaluate_val(invoker, target, None)?;
         self.ordinary_own_keys(target)
     }
 
@@ -2314,6 +2325,7 @@ impl Heap {
         if self.is_proxy_obj(oid) {
             return self.proxy_get_own_property_descriptor(invoker, oid, key);
         }
+        self.module_namespace_evaluate(invoker, oid, Some(key))?;
         if let PropKey::Str(k) = key
             && self.is_module_namespace(oid)
         {
@@ -2427,6 +2439,7 @@ impl Heap {
                     .is_undefined());
             }
             if self.is_module_namespace(oid) {
+                self.module_namespace_evaluate(invoker, oid, Some(PropKey::Str(key)))?;
                 return Ok(self.module_export_get(oid, key)?.is_some());
             }
             return Ok(self.has_own_object_prop(oid, key));
@@ -2582,6 +2595,7 @@ impl Heap {
             if let (Some(oid), PropKey::Str(s)) = (target.as_obj_id(), key)
                 && self.is_module_namespace(oid)
             {
+                self.module_namespace_evaluate(invoker, oid, Some(key))?;
                 return self.module_namespace_define_own_property(oid, s, &desc);
             }
             let is_accessor = get.is_some() || set.is_some();
@@ -3335,13 +3349,7 @@ fn reflect_own_keys(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "ownKeys")?;
-    let keys = if let Some(oid) = target.as_obj_id()
-        && heap.is_proxy_obj(oid)
-    {
-        heap.proxy_own_keys(invoker, oid)?
-    } else {
-        heap.ordinary_own_keys(target)?
-    };
+    let keys = heap.own_property_keys_val(invoker, target)?;
     let vals: Vec<JsValue> = keys
         .into_iter()
         .map(|k| match k {

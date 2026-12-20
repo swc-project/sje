@@ -40,6 +40,7 @@ impl Heap {
         if let Some(oid) = target.as_obj_id()
             && self.is_module_namespace(oid)
         {
+            self.module_namespace_evaluate(invoker, oid, None)?;
             // Reading the descriptor of an export in its temporal dead zone throws.
             self.check_module_exports_initialized(oid)?;
         }
