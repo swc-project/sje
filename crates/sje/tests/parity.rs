@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use object::{Object, ObjectSymbol, SymbolKind};
 use sje_compiler::compile_source;
 use sje_runtime::Heap;
 use sje_vm::Vm;
@@ -225,12 +226,16 @@ fn compare(lib: &Path, name: &str, source: &str, stdout: &str, error: Option<&st
     assert_eq!(script(&dir, "main.sjec", "vm"), vm, "serialized VM");
 
     // The linker removes unused code. A VM-only executable has no native entry.
-    let symbols = checked(&dir, Command::new("nm").args(["-g", "main"]));
-    assert!(
-        symbols
-            .lines()
-            .any(|line| line.ends_with(" T sje_fn_0") || line.ends_with(" T _sje_fn_0"))
-    );
+    // Read the symbol table directly. A full debug symbol listing can exceed
+    // the output limit that protects the script runner.
+    let binary = fs::read(dir.join("main")).unwrap();
+    let file = object::File::parse(binary.as_slice()).unwrap();
+    assert!(file.symbols().any(|symbol| {
+        symbol.is_global()
+            && symbol.is_definition()
+            && symbol.kind() == SymbolKind::Text
+            && matches!(symbol.name(), Ok("sje_fn_0" | "_sje_fn_0"))
+    }));
     assert_eq!(
         run(&dir, &mut Command::new(dir.join("main"))),
         vm,
