@@ -7892,6 +7892,27 @@ mod tests {
 
         let out = run_js("const o = { x: 1 }; [delete (o.x), 'x' in o].join();");
         assert_eq!(out, "true,false");
+
+        let out = run_strict_err("delete Object.prototype");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("delete [].length");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const k = 'length'; delete [][k]");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("delete 'abc'[1]");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("function f() {}\ndelete f.prototype");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const o = { x: 1 }; if (!delete o.x || 'x' in o) throw 0");
+        assert_eq!(out, "ok");
+
+        let out = run_strict_err("if (!delete 'abc'[5]) throw 0");
+        assert_eq!(out, "ok");
     }
 
     #[test]

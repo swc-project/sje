@@ -2577,7 +2577,11 @@ impl HelperTable {
                 &[ptr_ty, i64t, i64t, i64t],
                 Some(i64t),
             ),
-            Helper::DeleteElem => ("sje_rt_delete_elem", &[ptr_ty, i64t, i64t], Some(i64t)),
+            Helper::DeleteElem => (
+                "sje_rt_delete_elem",
+                &[ptr_ty, i64t, i64t, i32t],
+                Some(i64t),
+            ),
             Helper::ObjectKeys => ("sje_rt_object_keys", &[ptr_ty, i64t], Some(i64t)),
             Helper::SetProto => ("sje_rt_set_proto", &[ptr_ty, i64t, i64t], None),
             Helper::ToPropKey => ("sje_rt_to_prop_key", &[ptr_ty, i64t], Some(i64t)),
@@ -8467,9 +8471,12 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::DeleteElem)?;
                 let o = b.use_var(vars[obj as usize]);
                 let k = b.use_var(vars[key as usize]);
+                let strict = b.ins().iconst(types::I32, i64::from(proto.strict));
                 roots.spill(&mut b);
-                let call = b.ins().call(h, &[ctx_val, o, k]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let call = b.ins().call(h, &[ctx_val, o, k, strict]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::ObjectKeys { dst, obj } => {
                 let h = refs.helper(b.func, Helper::ObjectKeys)?;

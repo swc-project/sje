@@ -1417,13 +1417,19 @@ unsafe extern "C" fn sje_rt_define_data_prop(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64) -> u64 {
+unsafe extern "C" fn sje_rt_delete_elem(
+    ctx: *mut AotContext,
+    obj: u64,
+    key: u64,
+    strict: u32,
+) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = heap
-            .delete_element_invoker(vm, v(obj), v(key))
-            .map(JsValue::from_bool);
+        let res = match heap.delete_element_invoker(vm, v(obj), v(key)) {
+            Ok(false) if strict != 0 => Err(heap.failed_delete_error_val(v(key))),
+            res => res.map(JsValue::from_bool),
+        };
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }

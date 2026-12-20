@@ -1937,7 +1937,15 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub fn failed_assignment_error(&self, key: PropKey) -> JsError {
-        let name = match key {
+        JsError::type_error(format!(
+            "Cannot assign to property '{}'",
+            self.prop_key_display(key)
+        ))
+    }
+
+    /// Returns the property key `key` as text for an error message.
+    fn prop_key_display(&self, key: PropKey) -> String {
+        match key {
             PropKey::Str(s) => self.get_str(s).to_owned(),
             PropKey::Sym(sym) => {
                 let d = self
@@ -1947,8 +1955,22 @@ impl Heap {
                     .unwrap_or("");
                 format!("Symbol({d})")
             }
-        };
-        JsError::type_error(format!("Cannot assign to property '{name}'"))
+        }
+    }
+
+    /// The `TypeError` for a `delete` of the property key value `key` that
+    /// `[[Delete]]` rejects in strict mode code (ECMA-262 `delete` operator).
+    #[cold]
+    #[inline(never)]
+    pub fn failed_delete_error_val(&mut self, key: JsValue) -> JsError {
+        if key.is_object_like() {
+            return JsError::type_error("Cannot delete property");
+        }
+        let pkey = self.to_prop_key(key);
+        JsError::type_error(format!(
+            "Cannot delete property '{}'",
+            self.prop_key_display(pkey)
+        ))
     }
 
     /// [`Self::failed_assignment_error`] for the property key value `key` of a computed
