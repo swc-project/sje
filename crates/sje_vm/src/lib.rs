@@ -769,6 +769,10 @@ mod tests {
         );
         assert_eq!(result, "3");
 
+        let result =
+            run_js("(function () { return arguments.length; }).apply(null, { length: -1 })");
+        assert_eq!(result, "0");
+
         let result = run_js("(function (a) { return a; }).apply(null, null)");
         assert_eq!(result, "undefined");
 
