@@ -2242,17 +2242,6 @@ impl Heap {
         } else {
             return Ok(false);
         };
-        // `new String(s)`, `new Number(n)`, and `new Boolean(b)` return the primitive,
-        // because the runtime has no wrapper objects. A write that would create an own
-        // property on such a wrapper succeeds, so it is ignored instead of rejected. A
-        // symbol or a bigint cannot come from `new`, so the write fails as specified.
-        if (target.is_string() || target.is_number() || target.is_bool())
-            && self
-                .lookup_prop_in_chain(proto, pkey)
-                .is_none_or(|(_, attrs, _)| matches!(attrs.kind, PropKind::Data { writable: true }))
-        {
-            return Ok(true);
-        }
         self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, target)
     }
 

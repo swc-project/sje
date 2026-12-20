@@ -6220,7 +6220,13 @@ mod tests {
         assert_eq!(out, "TypeError");
 
         let out = run_strict_err("(1).x = 1");
+        assert_eq!(out, "TypeError");
+
+        let out = run_strict_err("const s = new String('ab'); s.x = 1; if (s.x !== 1) throw 0");
         assert_eq!(out, "ok");
+
+        let out = run_strict_err("new String('ab')[0] = 'c'");
+        assert_eq!(out, "TypeError");
 
         let out =
             run_js_err("const o = Object.freeze({ x: 1 }); o.x = 2; o.y = 3; 'abc'.length = 1");
