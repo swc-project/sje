@@ -2981,38 +2981,37 @@ impl Heap {
         true
     }
 
-    /// Evaluates `lhs instanceof rhs` with `Symbol.hasInstance` support.
+    /// Evaluates `lhs instanceof rhs` (ECMA-262 `InstanceofOperator`).
     pub fn instance_of_invoker(
         &mut self,
         invoker: &mut dyn JsInvoker,
         lhs: JsValue,
         rhs: JsValue,
     ) -> JsResult<bool> {
-        let mut rhs = rhs;
-        loop {
-            if !rhs.is_callable() && !rhs.is_object() {
+        if !rhs.is_object_like() {
+            return Err(JsError::type_error(
+                "Right-hand side of 'instanceof' is not an object",
+            ));
+        }
+        let has_inst_sym = self.well_known_symbols.has_instance;
+        let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
+        if has_inst.is_nullish() {
+            if !self.is_callable_val(rhs) {
                 return Err(JsError::type_error(
                     "Right-hand side of 'instanceof' is not callable",
                 ));
             }
-            let has_inst_sym = self.well_known_symbols.has_instance;
-            let has_inst = self.get_prop_key_invoker(invoker, rhs, PropKey::Sym(has_inst_sym))?;
-            if !has_inst.is_nullish() {
-                if !self.is_callable_val(has_inst) {
-                    return Err(JsError::type_error("@@hasInstance is not a function"));
-                }
-                let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
-                return Ok(self.to_boolean(res));
+        } else if self.function_has_instance.is_none()
+            || has_inst.as_native_fn_id() != self.function_has_instance
+        {
+            if !self.is_callable_val(has_inst) {
+                return Err(JsError::type_error("@@hasInstance is not a function"));
             }
-            if let Some(oid) = rhs.as_obj_id()
-                && let Some(crate::exotic::ExoticObject::BoundFunction(bf)) =
-                    self.get_object(oid).exotic()
-            {
-                rhs = bf.target;
-                continue;
-            }
-            return self.ordinary_has_instance(invoker, lhs, rhs);
+            let res = invoker.invoke(self, has_inst, rhs, &[lhs])?;
+            return Ok(self.to_boolean(res));
         }
+        // `%Function.prototype%[@@hasInstance]` runs `OrdinaryHasInstance`.
+        self.ordinary_has_instance(invoker, lhs, rhs)
     }
 
     /// Disposes a `using` resource by invoking its `[Symbol.dispose]` (or `[Symbol.asyncDispose]`) method.
@@ -3052,28 +3051,26 @@ impl Heap {
         self.ordinary_has_instance(&mut crate::heap::NoopInvoker, lhs, rhs)
     }
 
-    /// Runs `OrdinaryHasInstance(rhs, lhs)`. The prototype chain walk runs the
-    /// `getPrototypeOf` trap of a Proxy on the chain.
-    fn ordinary_has_instance(
+    /// Runs `OrdinaryHasInstance(rhs, lhs)` (ECMA-262 §7.3.21). The prototype
+    /// chain walk runs the `getPrototypeOf` trap of a Proxy on the chain.
+    pub(crate) fn ordinary_has_instance(
         &mut self,
         invoker: &mut dyn JsInvoker,
         lhs: JsValue,
         rhs: JsValue,
     ) -> JsResult<bool> {
-        if !rhs.is_callable() && !rhs.is_object() {
-            return Err(JsError::type_error(
-                "Right-hand side of 'instanceof' is not callable",
-            ));
-        }
-        if !lhs.is_object_like() {
+        if !self.is_callable_val(rhs) {
             return Ok(false);
         }
-        let mut rhs = rhs;
-        while let Some(oid) = rhs.as_obj_id()
+        if let Some(oid) = rhs.as_obj_id()
             && let Some(crate::exotic::ExoticObject::BoundFunction(bf)) =
                 self.get_object(oid).exotic()
         {
-            rhs = bf.target;
+            let target = bf.target;
+            return self.instance_of_invoker(invoker, lhs, target);
+        }
+        if !lhs.is_object_like() {
+            return Ok(false);
         }
         // A closure without a built-in `prototype` property (a method or an async
         // function) can still have an ordinary `prototype` property.
@@ -3088,29 +3085,20 @@ impl Heap {
                     ));
                 }
                 // A function or a proxy can be in the chain of another function.
-                Some(value) => Some(value),
-                None => Some(JsValue::from_obj_id(self.closure_prototype(fid))),
+                Some(value) => value,
+                None => JsValue::from_obj_id(self.closure_prototype(fid)),
             }
         } else {
-            let p = self.get_property(rhs, self.well_known.prototype)?;
-            p.as_obj_id().map(JsValue::from_obj_id)
-        };
-        let Some(target_proto) = target_proto else {
-            // Handle built-in constructors (Array, Map, Set, Error)
-            if let Some(nid) = rhs.as_native_fn_id() {
-                let name = self.get_str(self.native_fn(nid).name);
-                return Ok(match name {
-                    "Array" => lhs.is_array(),
-                    "Map" => lhs.is_map(),
-                    "Set" => lhs.is_set(),
-                    "Error" | "TypeError" | "ReferenceError" | "RangeError" | "SyntaxError" => {
-                        lhs.is_error()
-                    }
-                    "Object" => lhs.is_object_like(),
-                    _ => false,
-                });
+            let root_mark = self.push_gc_root(lhs);
+            let p = self.get_property_invoker(invoker, rhs, self.well_known.prototype);
+            self.truncate_gc_roots(root_mark);
+            let p = p?;
+            if !p.is_object_like() {
+                return Err(JsError::type_error(
+                    "Function has non-object prototype in instanceof check",
+                ));
             }
-            return Ok(false);
+            p
         };
 
         // The chain of a function can hold other functions and proxies before it

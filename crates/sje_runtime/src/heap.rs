@@ -1697,6 +1697,9 @@ pub struct Heap {
     pub protos: BuiltinPrototypes,
     /// The abstract `Iterator` constructor, which only subclasses can construct.
     pub iterator_ctor: Option<ObjId>,
+    /// The intrinsic `%Function.prototype%[@@hasInstance]`, which `instanceof`
+    /// evaluates without a native call.
+    pub function_has_instance: Option<NativeFnId>,
     /// The intrinsic `%Promise%` constructor.
     pub promise_ctor: Option<ObjId>,
     /// Native getter installed as the intrinsic `%Promise%[@@species]` accessor.
@@ -2033,6 +2036,7 @@ impl Heap {
             },
             object_ctor: None,
             iterator_ctor: None,
+            function_has_instance: None,
             promise_ctor: None,
             promise_species_getter: None,
             promise_then_fn: None,
