@@ -344,14 +344,23 @@ fn format_date_part(local: f64) -> Option<String> {
 }
 
 /// `TimeString(tv)` followed by `TimeZoneString(tv)` (ECMA-262 §21.4.4.41.1, §21.4.4.41.3):
-/// `HH:mm:ss GMT±HHmm`.
+/// `HH:mm:ss GMT±HHmm (zone name)`.
 fn format_time_part(ms: f64, local: f64) -> Option<String> {
     let (.., hh, mm, ss, _) = decompose_ms(local)?;
     let offset_min = ((local - ms) / 60_000.0) as i64;
     let sign = if offset_min < 0 { '-' } else { '+' };
     let offset_min = offset_min.unsigned_abs();
+    let zone = TimeZone::system();
+    let info = Timestamp::from_millisecond(ms as i64)
+        .ok()
+        .map(|instant| zone.to_offset_info(instant));
+    let name = match info.as_ref().map(|info| info.abbreviation()) {
+        None | Some("UTC") => "Coordinated Universal Time",
+        Some("KST") => "Korean Standard Time",
+        Some(name) => name,
+    };
     Some(format!(
-        "{hh:02}:{mm:02}:{ss:02} GMT{sign}{:02}{:02}",
+        "{hh:02}:{mm:02}:{ss:02} GMT{sign}{:02}{:02} ({name})",
         offset_min / 60,
         offset_min % 60
     ))
@@ -1505,6 +1514,20 @@ fn format_js_exp(n: f64, digits: usize) -> String {
         };
         return format!("{sign}0{frac}e+0");
     }
+    let (kept, exp) = rounded_significand(x, digits);
+    let (head, tail) = kept.split_at(1);
+    let frac = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(".{tail}")
+    };
+    let exp_sign = if exp < 0 { "-" } else { "+" };
+    format!("{sign}{head}{frac}e{exp_sign}{}", exp.abs())
+}
+
+/// Returns the leading digit and `digits` fractional digits, with the
+/// exponent after rounding ties toward the larger magnitude.
+fn rounded_significand(x: f64, digits: usize) -> (String, i32) {
     // 800 digits hold the exact decimal expansion of any `f64`, so the first
     // dropped digit decides the rounding.
     let exact = format!("{x:.800e}");
@@ -1518,14 +1541,7 @@ fn format_js_exp(n: f64, digits: usize) -> String {
         exp += 1;
     }
     let kept = String::from_utf8(kept).expect("ASCII digits");
-    let (head, tail) = kept.split_at(1);
-    let frac = if tail.is_empty() {
-        String::new()
-    } else {
-        format!(".{tail}")
-    };
-    let exp_sign = if exp < 0 { "-" } else { "+" };
-    format!("{sign}{head}{frac}e{exp_sign}{}", exp.abs())
+    (kept, exp)
 }
 
 /// Adds one unit in the last place to the ASCII decimal digits `digits`. Returns
@@ -1651,15 +1667,7 @@ fn number_to_precision(
         }
     } else {
         let sign = if n < 0.0 { "-" } else { "" };
-        let sci = format!("{:.*e}", p - 1, n.abs());
-        let (mant, exp_str) = sci.split_once('e').unwrap();
-        let exp: i32 = exp_str.parse().unwrap();
-        let mut digits = String::with_capacity(p);
-        for b in mant.bytes() {
-            if b != b'.' {
-                digits.push(b as char);
-            }
-        }
+        let (digits, exp) = rounded_significand(n.abs(), p - 1);
         if exp < -6 || exp >= p as i32 {
             let exp_sign = if exp >= 0 { "+" } else { "-" };
             let exp_abs = exp.unsigned_abs();

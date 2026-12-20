@@ -5510,13 +5510,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init
-                                && self.cold.as_deref().is_some_and(|c| {
-                                    !c.tdz_bindings.is_empty()
-                                        && c.tdz_bindings.contains(&ident.node_id().into_raw())
-                                })
+                                && (reuse_var
+                                    || self.cold.as_deref().is_some_and(|c| {
+                                        c.tdz_bindings.contains(&ident.node_id().into_raw())
+                                    }))
                             {
-                                // `r` holds the uninitialized sentinel, which the initializer
-                                // can read, so compile it into a temporary register.
+                                // The initializer can observe the previous value of a hoisted
+                                // variable or the TDZ sentinel until evaluation completes.
                                 let save = self.cur().next_reg;
                                 let tmp = self.cur_mut().alloc_reg();
                                 self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
@@ -8928,6 +8928,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(arg) {
                             arg = p.expression(self.ast);
                         }
+                        let chain =
+                            if let ExprData::ChainExpression(chain) = self.ast.expr_data(arg) {
+                                arg = chain.expression(self.ast);
+                                true
+                            } else {
+                                false
+                            };
                         if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg)
                             && self.is_super_member(mem)
                         {
@@ -8946,7 +8953,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             let save = self.cur().next_reg;
                             let obj_reg = self.cur_mut().alloc_reg();
                             let key_reg = self.cur_mut().alloc_reg();
-                            self.compile_expr_into(mem.object(self.ast), obj_reg)?;
+                            let mut short_jumps = Vec::new();
+                            if chain {
+                                self.compile_chain_step(
+                                    mem.object(self.ast),
+                                    obj_reg,
+                                    &mut short_jumps,
+                                )?;
+                                if mem.optional(self.ast) {
+                                    short_jumps.push(self.cur_mut().emit(Instr::JumpIfNullish {
+                                        val: obj_reg,
+                                        target: 0,
+                                    }));
+                                }
+                            } else {
+                                self.compile_expr_into(mem.object(self.ast), obj_reg)?;
+                            }
                             if mem.computed(self.ast) {
                                 self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
                             } else if let Some(name) =
@@ -8964,6 +8986,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 obj: obj_reg,
                                 key: key_reg,
                             });
+                            self.finish_chain(short_jumps, Instr::LoadTrue { dst });
                             self.cur_mut().next_reg = save;
                         } else if let ExprData::IdentifierReference(ident) = self.ast.expr_data(arg)
                         {
@@ -8997,7 +9020,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 self.emit_delete_declarative_var(dst, name);
                             }
                         } else {
-                            self.compile_expr_into(arg, dst)?;
+                            if chain {
+                                self.compile_chain_root(arg, dst)?;
+                            } else {
+                                self.compile_expr_into(arg, dst)?;
+                            }
                             self.cur_mut().emit(Instr::LoadTrue { dst });
                         }
                         Ok(())
@@ -10553,17 +10580,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_chain_root(&mut self, expr: Expr<B>, dst: u16) -> CompileResult {
         let mut short_jumps = Vec::new();
         self.compile_chain_step(expr, dst, &mut short_jumps)?;
+        self.finish_chain(short_jumps, Instr::LoadUndef { dst });
+        Ok(())
+    }
+
+    fn finish_chain(&mut self, short_jumps: Vec<usize>, short_result: Instr) {
         if !short_jumps.is_empty() {
             let jump_end = self.cur_mut().emit(Instr::Jump { target: 0 });
-            let undef_pc = self.cur().current_pc();
+            let short_pc = self.cur().current_pc();
             for jp in short_jumps {
-                self.cur_mut().patch_jump(jp, undef_pc);
+                self.cur_mut().patch_jump(jp, short_pc);
             }
-            self.cur_mut().emit(Instr::LoadUndef { dst });
+            self.cur_mut().emit(short_result);
             let end_pc = self.cur().current_pc();
             self.cur_mut().patch_jump(jump_end, end_pc);
         }
-        Ok(())
     }
 
     fn compile_chain_step(

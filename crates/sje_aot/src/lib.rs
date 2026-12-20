@@ -1198,6 +1198,30 @@ mod tests {
     }
 
     #[test]
+    fn for_in_heap_views() {
+        let src =
+            "function read(s, o) { for (const k in s) o.x += 1; return o.x; } read('ab', {x: 40});";
+        let module = compile_source(src, "for_in.js").unwrap();
+        let engine = AotEngine::compile(&module).unwrap();
+        assert_all_native(&module, &engine);
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.gc_threshold = usize::MAX;
+        let capacity = heap.fast_objects.capacity();
+        // Leave one slot for the object literal. Boxing the string then grows the slab.
+        while heap.fast_objects.len() + 1 < capacity {
+            heap.alloc_object();
+        }
+        let result = engine.execute(&mut vm, &mut heap).unwrap();
+        assert!(heap.fast_objects.capacity() > capacity);
+        assert_eq!(result, JsValue::from_i32(42));
+
+        let (vm, aot) = run_both_all_native(src);
+        assert_eq!(vm, "42");
+        assert_eq!(aot, vm);
+    }
+
+    #[test]
     fn for_in_parity() {
         let (vm, aot) = run_both_all_native(
             "function keys(o) { const ks = []; for (const k in o) ks.push(k); return ks.join(); }\nfunction F() { this.a = 1; } F.prototype.b = 2;\n[keys(new F()), keys([1, 2]), keys('ab')].join('|');",
@@ -1933,6 +1957,19 @@ mod tests {
                 &module.functions[1]
             ));
         })
+    }
+
+    #[test]
+    fn pure_i32_loop_headers() {
+        let (vm, aot) = run_both_pure_i32(
+            "function f(i, n) { while (i < n) i++; return i; } [f(0, 5), f(3, 10), f(7, 2)].join()",
+        );
+        assert_eq!(vm, "5,10,7");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both_pure_i32("function f(i) { while (i < 5) i++; return i; } f(0)");
+        assert_eq!(vm, "5");
+        assert_eq!(aot, vm);
     }
 
     #[test]

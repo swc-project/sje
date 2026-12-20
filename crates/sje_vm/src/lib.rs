@@ -353,6 +353,39 @@ mod tests {
     }
 
     #[test]
+    fn math_argument_conversion() {
+        let out = run_js("Math.abs({valueOf() { return -2; }})");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("Math.floor({valueOf() { throw new RangeError(); }})");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Math.max(NaN, Symbol())");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Math.min(new Date(5), new Date(2))");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("Math.pow(1n, 2n)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Math.atan2(new Date(0), 1)");
+        assert_eq!(out, "0");
+
+        let out = run_js("Math.imul(new Date(3), 2)");
+        assert_eq!(out, "6");
+
+        let out = run_js("Math.clz32(new Date(1))");
+        assert_eq!(out, "31");
+
+        let out = run_js("Math.fround({valueOf() { return 1.5; }})");
+        assert_eq!(out, "1.5");
+
+        let out = run_js("Math.sign(new Date(-3))");
+        assert_eq!(out, "-1");
+    }
+
+    #[test]
     fn math_hypot() {
         let result = run_js("Math.abs(Math.hypot(1e308, 1e308) / 1e308 - Math.SQRT2) < 1e-15");
         assert_eq!(result, "true");
@@ -1622,6 +1655,29 @@ mod tests {
 
     #[test]
     fn decimal_number_strings() {
+        assert_eq!(run_js("isNaN({ valueOf() { return 5; } })"), "false");
+
+        assert_eq!(run_js("isFinite(new Date(0))"), "true");
+
+        assert_eq!(
+            run_js("parseFloat({ toString() { return '1.5x'; } })"),
+            "1.5"
+        );
+
+        assert_eq!(
+            run_js("try { isNaN(Symbol()); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("try { isFinite(1n); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        let out =
+            run_js("try { Number.parseFloat({ toString() { throw 42; } }); } catch (e) { e; }");
+        assert_eq!(out, "42");
+
         assert_eq!(run_js("Number('\\uFEFF1\\u3000')"), "1");
 
         assert_eq!(run_js("Number('\\u{85}1')"), "NaN");
@@ -2451,6 +2507,21 @@ mod tests {
 
         let out = run_js("function f(){function g(){return x} let x; return g()} f()");
         assert_eq!(out, "undefined");
+    }
+
+    #[test]
+    fn var_initializers() {
+        let out = run_js("function f(x) { var x = {...x, b: 2}; return x.a; } f({a: 1})");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(s) { var s = `${s}b`; return s; } f('a')");
+        assert_eq!(out, "ab");
+
+        let out = run_js("function f(x) { var x = {a: x}; return x.a; } f(5)");
+        assert_eq!(out, "5");
+
+        let out = run_js("function f(x) { var x = [...x, 2]; return x.join(); } f([1])");
+        assert_eq!(out, "1,2");
     }
 
     #[test]
@@ -4916,6 +4987,9 @@ mod tests {
 
     #[test]
     fn date_formatting() {
+        let result = run_js("Date.parse(new Date(0).toString())");
+        assert_eq!(result, "0");
+
         let result = run_js("new Date(-62198755200000).toUTCString()");
         assert_eq!(result, "Fri, 01 Jan -0001 00:00:00 GMT");
 
@@ -4923,8 +4997,9 @@ mod tests {
             run_js("/^Thu Jan 01 1970$|^Wed Dec 31 1969$/.test(new Date(0).toDateString())");
         assert_eq!(result, "true");
 
-        let result =
-            run_js("/^\\d\\d:\\d\\d:\\d\\d GMT[+-]\\d{4}$/.test(new Date(0).toTimeString())");
+        let result = run_js(
+            "/^\\d\\d:\\d\\d:\\d\\d GMT[+-]\\d{4} \\([^)]+\\)$/.test(new Date(0).toTimeString())",
+        );
         assert_eq!(result, "true");
 
         let result = run_js("new Date(NaN).toString()");
@@ -9865,6 +9940,21 @@ mod tests {
 
     #[test]
     fn delete_operator() {
+        let out = run_js("const o = {x: 1}; [delete o?.x, 'x' in o].join()");
+        assert_eq!(out, "true,false");
+
+        let out = run_js("let i = 0; [delete (null)?.[i++], i].join()");
+        assert_eq!(out, "true,0");
+
+        let out = run_js("const o = {a: {x: 1}}; delete o?.a.x; 'x' in o.a");
+        assert_eq!(out, "false");
+
+        let out = run_js("delete (null)?.a.x");
+        assert_eq!(out, "true");
+
+        let out = run_js("delete Object.freeze({x: 1})?.x");
+        assert_eq!(out, "false");
+
         let out =
             run_js("[delete Object.prototype, delete 'abc'.length, delete [].length].join();");
         assert_eq!(out, "false,false,false");
@@ -10464,6 +10554,14 @@ mod tests {
 
     #[test]
     fn number_fixed_and_exponential_format() {
+        assert_eq!(run_js("(25).toPrecision(1)"), "3e+1");
+
+        assert_eq!(run_js("(-1.25).toPrecision(2)"), "-1.3");
+
+        assert_eq!(run_js("(9.99).toPrecision(2)"), "10");
+
+        assert_eq!(run_js("(1.005).toPrecision(3)"), "1.00");
+
         let out = run_js("(0.5).toFixed(0);");
         assert_eq!(out, "1");
 
