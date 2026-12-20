@@ -4762,6 +4762,7 @@ impl Vm {
                     prototype_writable: true,
                     bound_this,
                     is_arrow: child.is_arrow,
+                    is_constructor: !child.is_arrow && !child.is_generator && !child.is_async,
                     extra_props: None,
                     home_object,
                     super_ctor: None,
@@ -5914,6 +5915,7 @@ impl Vm {
 
 fn alloc_arguments_obj(heap: &mut Heap, args: &[JsValue]) -> ObjId {
     let obj = heap.alloc_object();
+    heap.mark_arguments_object(obj);
     for (i, &v) in args.iter().enumerate() {
         let k = heap.intern(&i.to_string());
         heap.set_object_prop(obj, k, v);

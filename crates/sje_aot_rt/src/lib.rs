@@ -1509,6 +1509,7 @@ unsafe extern "C" fn sje_rt_make_closure(
         let name = vm.prepared().str_ids()[child.name_str as usize];
         let arity = child.length;
         let is_arrow = child.is_arrow;
+        let is_constructor = !is_arrow && !child.is_generator && !child.is_async;
         let bound_this = if is_arrow { Some(v(this_val)) } else { None };
         let fid = (*ctx).heap().alloc_closure(JsClosure {
             proto_id,
@@ -1521,6 +1522,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             prototype_writable: true,
             bound_this,
             is_arrow,
+            is_constructor,
             extra_props: None,
             home_object: None,
             super_ctor: None,

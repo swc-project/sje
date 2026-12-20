@@ -282,6 +282,16 @@ mod tests {
 
         let reason = stop("const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, i)");
         assert_eq!(reason, TerminationReason::HeapBytes);
+
+        let limits = ExecutionLimits {
+            heap_bytes: Some(40_000),
+            ..Default::default()
+        };
+        let (mut vm, mut heap) = limited_vm(
+            "const a = Array(2000).fill(0); Array.from(a).length",
+            limits,
+        );
+        assert_eq!(vm.run(&mut heap).unwrap().as_i32(), Some(2000));
     }
 
     #[test]
@@ -7336,6 +7346,101 @@ mod tests {
     }
 
     #[test]
+    fn array_prototype_properties() {
+        let out = run_js("delete Array.prototype.every; [typeof [].every, 'every' in []].join();");
+        assert_eq!(out, "undefined,false");
+
+        let out = run_js(
+            "Object.defineProperty(Array.prototype, 'map', { get() { return () => 'g'; } }); [1].map();",
+        );
+        assert_eq!(out, "g");
+
+        let out = run_js(
+            "const u = Array.prototype[Symbol.unscopables]; [Object.getPrototypeOf(u), Object.keys(u).length, u.flat, u.toSorted].join();",
+        );
+        assert_eq!(out, ",16,true,true");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables); [d.writable, d.enumerable, d.configurable].join();",
+        );
+        assert_eq!(out, "false,false,true");
+    }
+
+    #[test]
+    fn array_from_and_of() {
+        let out = run_js(
+            "function C() { this.c = 1; } const r = Array.from.call(C, [1, 2]); [r instanceof C, r.length, r[1]].join();",
+        );
+        assert_eq!(out, "true,2,2");
+
+        let out = run_js(
+            "function C(n) { this.n = n; } const r = Array.from.call(C, { length: 2, 0: 'a' }); [r.n, r.length, r[0]].join();",
+        );
+        assert_eq!(out, "2,2,a");
+
+        let out = run_js(
+            "function C(n) { this.n = n; } const r = Array.of.call(C, 'x'); [r instanceof C, r.n, r.length, r[0]].join();",
+        );
+        assert_eq!(out, "true,1,1,x");
+
+        let out = run_js(
+            "const r = Array.from({ length: 2 }); [r.length, 0 in r, Array.isArray(Array.of.call(undefined, 1))].join();",
+        );
+        assert_eq!(out, "2,true,true");
+
+        let out = run_js(
+            "const log = []; function* g() { log.push('next'); yield 1; log.push('next'); yield 2; } Array.from(g(), (v) => log.push('map')); log.join();",
+        );
+        assert_eq!(out, "next,map,next,map");
+
+        let out = run_js(
+            "let closed = false; const it = { [Symbol.iterator]() { return { next: () => ({ value: 1, done: false }), return() { closed = true; return {}; } }; } }; try { Array.from(it, () => { throw 1; }); } catch {} closed;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "[Array.of.call(async function () {}, 1).length, Array.isArray(Array.from.call(function* () {}, [1]))].join();",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js(
+            "let called = false; function C() { called = true; } let name = ''; try { Array.from.call(C, { [Symbol.iterator]: 1 }); } catch (e) { name = e.name; } [name, called].join();",
+        );
+        assert_eq!(out, "TypeError,false");
+
+        let out = run_js_with_temp_root_gc(
+            "const g = (v) => { for (let j = 0; j < 64; j++) String(j); return 'x'.repeat(2) + v; }; [Array.from([1, , 3], g), Array.from({ length: 2, 0: 'a' }, g), Array.from(new Set(['s']), g)].join('|');",
+        );
+        assert_eq!(out, "xx1,xxundefined,xx3|xxa,xxundefined|xxs");
+
+        let out = run_js_err_name("Array.from([], null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Array.from(null);");
+        assert_eq!(out, "TypeError");
+    }
+
+    #[test]
+    fn object_to_string_builtin_tags() {
+        let out = run_js("Object.prototype.toString.call(Math);");
+        assert_eq!(out, "[object Math]");
+
+        let out = run_js("Object.prototype.toString.call(JSON);");
+        assert_eq!(out, "[object JSON]");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Math, Symbol.toStringTag); [d.writable, d.enumerable, d.configurable].join();",
+        );
+        assert_eq!(out, "false,false,true");
+
+        let out = run_js("Object.prototype.toString.call((function () { return arguments; })(1));");
+        assert_eq!(out, "[object Arguments]");
+
+        let out = run_js("Object.prototype.toString.call({ length: 0 });");
+        assert_eq!(out, "[object Object]");
+    }
+
+    #[test]
     fn vm_proto_transition_and_global_ic_invalidation() {
         let out = run_js(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction step(p, d) { return p.add(d); }\nconst d = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 5; i++) p = step(p, d);\nPoint.prototype.add = function(o) { return new Point(this.x + o.x * 10, this.y + o.y * 10); };\np = step(p, d);\np.add = function(o) { return new Point(this.x - o.x, this.y - o.y); };\nconst q = step(p, d);\n[p.x, p.y, q.x, q.y].join(',');",
@@ -8012,6 +8117,7 @@ mod tests {
                 prototype_writable: true,
                 bound_this: None,
                 is_arrow: false,
+                is_constructor: true,
                 extra_props: None,
                 home_object: None,
                 super_ctor: None,

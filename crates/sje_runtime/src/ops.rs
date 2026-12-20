@@ -432,6 +432,11 @@ impl Heap {
         self.get_object(oid).is_error
     }
 
+    /// Marks `oid` as an arguments object.
+    pub fn mark_arguments_object(&mut self, oid: sje_value::ObjId) {
+        self.get_object_mut(oid).is_arguments = true;
+    }
+
     /// Returns `true` if `oid` is an error object (with `[[ErrorData]]` or
     /// inheriting from `Error.prototype`).
     pub fn is_error_object(&self, oid: sje_value::ObjId) -> bool {
@@ -1701,9 +1706,6 @@ impl Heap {
             {
                 return self.get_object_prop_invoker(invoker, extra, receiver, pkey, None);
             }
-            if let Some(&method) = self.array_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
-            }
             if let Some(idx) = crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
             {
                 let elems = &self.get_array(aid).elements;
@@ -2654,7 +2656,7 @@ impl Heap {
             return Ok(self.has_object_prop(oid, key_id));
         }
         if let Some(aid) = target.as_arr_id() {
-            if key_id == self.well_known.length || self.array_methods.contains_key(&key_id) {
+            if key_id == self.well_known.length {
                 return Ok(true);
             }
             if let Some(extra) = self.get_array(aid).extra_props
