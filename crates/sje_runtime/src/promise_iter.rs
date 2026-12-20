@@ -1215,6 +1215,8 @@ impl Heap {
         // or overridden Iterator.prototype.next.
         if let Some(aid) = iterable.as_arr_id()
             && self.array_iterates_by_default(aid)
+            // A hole reads through the prototype chain below.
+            && !self.get_array(aid).elements.iter().any(|v| v.is_empty())
         {
             return Ok(self.get_array(aid).elements.clone());
         }

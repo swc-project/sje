@@ -9366,7 +9366,12 @@ fn emit_get_elem_inline(
     let val = b
         .ins()
         .load(types::I64, MachMemFlags::trusted(), elem_addr, 0);
-    b.ins().jump(merge_blk, &[val.into()]);
+    // A hole has no own property, so the helper reads it through the prototype chain.
+    let is_hole = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, val, JsValue::EMPTY.raw_bits() as i64);
+    b.ins()
+        .brif(is_hole, slow_blk, &[], merge_blk, &[val.into()]);
 
     b.switch_to_block(slow_blk);
     roots.spill(b);

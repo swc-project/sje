@@ -3205,9 +3205,8 @@ impl Heap {
             ));
         }
         self.charge_array_growth(len.saturating_sub(self.get_array(id).elements.len()))?;
-        self.get_array_mut(id)
-            .elements
-            .resize(len, JsValue::UNDEFINED);
+        // New slots have no own index property, so they start as holes.
+        self.get_array_mut(id).elements.resize(len, JsValue::EMPTY);
         self.sync_array_view(id);
         Ok(())
     }
@@ -4267,7 +4266,7 @@ impl Heap {
                 }
                 let elems = &mut arr.elements;
                 if idx >= elems.len() {
-                    elems.resize(idx + 1, JsValue::UNDEFINED);
+                    elems.resize(idx + 1, JsValue::EMPTY);
                 }
                 elems[idx] = value;
                 self.sync_array_view(aid);

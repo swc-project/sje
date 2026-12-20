@@ -9860,6 +9860,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !has_spread && elements.len() <= 32 {
             let count = elements.len() as u16;
             let start = self.cur_mut().alloc_regs(count);
+            let mut has_elision = false;
             for (i, id) in elements.iter().enumerate() {
                 let el = self.ast.get_node_in_sub_range(id);
                 match el {
@@ -9869,6 +9870,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     }
                     None => {
+                        has_elision = true;
                         self.cur_mut().emit(Instr::LoadUndef {
                             dst: start + i as u16,
                         });
@@ -9876,6 +9878,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             self.cur_mut().emit(Instr::NewArray { dst, start, count });
+            if has_elision {
+                // An elision leaves a hole: the array has no own property at that index.
+                let index = self.cur_mut().alloc_reg();
+                let deleted = self.cur_mut().alloc_reg();
+                for (i, id) in elements.iter().enumerate() {
+                    if self.ast.get_node_in_sub_range(id).is_none() {
+                        self.cur_mut().emit(Instr::LoadInt {
+                            dst: index,
+                            imm: i as i32,
+                        });
+                        self.cur_mut().emit(Instr::DeleteElem {
+                            dst: deleted,
+                            obj: dst,
+                            key: index,
+                        });
+                    }
+                }
+            }
         } else {
             self.cur_mut().emit(Instr::NewArray {
                 dst,
@@ -9898,8 +9918,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     },
                     None => {
-                        self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
-                        self.cur_mut().emit(Instr::ArrayPush { arr: dst, val: tmp });
+                        // An elision only increases `length`, which leaves a hole.
+                        let length = self.intern_str("length");
+                        let ic = self.cur_mut().alloc_ic();
+                        self.cur_mut().emit(Instr::GetProp {
+                            dst: tmp,
+                            obj: dst,
+                            key: length,
+                            ic,
+                        });
+                        self.cur_mut().emit(Instr::Inc { reg: tmp });
+                        let ic = self.cur_mut().alloc_ic();
+                        self.cur_mut().emit(Instr::SetProp {
+                            obj: dst,
+                            key: length,
+                            val: tmp,
+                            ic,
+                        });
                     }
                 }
             }
