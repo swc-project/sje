@@ -514,7 +514,7 @@ impl Heap {
 
     /// Moves the array index keys of `keys` to the front in ascending order and keeps
     /// the order of the other keys (ECMA-262 10.1.11.1 `OrdinaryOwnPropertyKeys`).
-    fn sort_index_keys_first<K: Copy + KeyStr>(&self, keys: &mut [K]) {
+    pub(crate) fn sort_index_keys_first<K: Copy + KeyStr>(&self, keys: &mut [K]) {
         let index = |k: K| parse_canonical_array_index(self.get_str(k.str_id()));
         let mut last_index = None;
         let mut seen_other = false;
@@ -541,7 +541,7 @@ impl Heap {
 }
 
 /// A key that [`Heap::sort_index_keys_first`] sorts.
-trait KeyStr {
+pub(crate) trait KeyStr {
     fn str_id(self) -> StrId;
 }
 

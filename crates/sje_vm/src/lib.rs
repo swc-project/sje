@@ -6769,6 +6769,35 @@ mod tests {
     }
 
     #[test]
+    fn json_reviver_and_proxies() {
+        let out = run_js(
+            "JSON.stringify(JSON.parse('[1, 2]', function (k, v) { if (k === '0') Object.defineProperty(this, '1', { configurable: false }); return v === 2 ? 22 : v; }));",
+        );
+        assert_eq!(out, "[1,2]");
+
+        let out = run_js_err_name(
+            "JSON.parse('[0, [1]]', function (k, v) { if (k === '0') this[1] = new Proxy([], { get(t, p) { if (p === 'length') throw new SyntaxError(); return t[p]; } }); return v; });",
+        );
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_js(
+            "JSON.stringify(JSON.parse('{\"a\": 1, \"b\": 2}', function (k, v) { return k === 'a' ? undefined : v; }));",
+        );
+        assert_eq!(out, "{\"b\":2}");
+
+        let out = run_js("JSON.stringify(new Proxy([0, 1], {}));");
+        assert_eq!(out, "[0,1]");
+
+        let out = run_js("JSON.stringify({ a: 1, b: 2 }, new Proxy(['b'], {}));");
+        assert_eq!(out, "{\"b\":2}");
+
+        let out = run_js(
+            "JSON.stringify(new Proxy(Object.defineProperty({ a: 1 }, 'h', { value: 2 }), {}));",
+        );
+        assert_eq!(out, "{\"a\":1}");
+    }
+
+    #[test]
     fn json_unicode_escapes() {
         let result = run_js("JSON.parse('\"\\\\uD83D\\\\uDE00\"') === '😀'");
         assert_eq!(result, "true");
@@ -8174,6 +8203,18 @@ mod tests {
 
     #[test]
     fn object_own_property_reflection() {
+        let out =
+            run_js("const o = { z: 1, a: 2, 1: 3 }; o[0] = 4; o['-1'] = 5; Object.keys(o).join();");
+        assert_eq!(out, "0,1,z,a,-1");
+
+        let out = run_js("JSON.stringify({ b: 1, 4294967295: 2, 7: 3 });");
+        assert_eq!(out, "{\"7\":3,\"b\":1,\"4294967295\":2}");
+
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 80; i++) o['k' + i] = i; o[5] = 0; delete o.k0; Reflect.ownKeys(o)[0];",
+        );
+        assert_eq!(out, "5");
+
         let out = run_js(
             "const o = Object.assign('ab', { x: 1 }); [typeof o, o.valueOf(), o.x].join(',');",
         );
@@ -8412,6 +8453,42 @@ mod tests {
 
         let out = run_js("Reflect.getOwnPropertyDescriptor(Reflect, Symbol.toStringTag).writable;");
         assert_eq!(out, "false");
+
+        let out =
+            run_js("Reflect.ownKeys(new Proxy(new Proxy({ a: 1, b: 2 }, {}), {})).join(',');");
+        assert_eq!(out, "a,b");
+
+        let out = run_js("Object.getOwnPropertyNames(new Proxy({ a: 1 }, {})).join(',');");
+        assert_eq!(out, "a");
+
+        let out =
+            run_js("Object.getOwnPropertySymbols(new Proxy({ [Symbol.iterator]: 1 }, {})).length;");
+        assert_eq!(out, "1");
+
+        let out = run_js("Object.getOwnPropertyNames('ab').join(',');");
+        assert_eq!(out, "0,1,length");
+
+        let out = run_js_err_name("Object.getOwnPropertyNames(null);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("JSON.stringify({ ...new Proxy({ a: 1 }, {}) });");
+        assert_eq!(out, "{\"a\":1}");
+
+        let out = run_js("JSON.stringify({ ...[1, 2] });");
+        assert_eq!(out, "{\"0\":1,\"1\":2}");
+
+        let out = run_js_err_name("Proxy({}, {});");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const r = Proxy.revocable({}, {}); r.revoke(); typeof new Proxy(r.proxy, r.proxy);",
+        );
+        assert_eq!(out, "object");
+
+        let out = run_js(
+            "const { revoke } = Proxy.revocable({}, {}); [revoke.length, JSON.stringify(revoke.name), Object.getOwnPropertyNames(revoke).join(',')].join('|');",
+        );
+        assert_eq!(out, "0|\"\"|length,name");
 
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
@@ -10169,6 +10246,54 @@ mod tests {
             "Object.prototype.hasOwnProperty.call(null, { toString() { throw new RangeError(); } });",
         );
         assert_eq!(out, "RangeError");
+    }
+
+    #[test]
+    fn number_fixed_and_exponential_format() {
+        let out = run_js("(0.5).toFixed(0);");
+        assert_eq!(out, "1");
+
+        let out = run_js("(2.5).toFixed(0);");
+        assert_eq!(out, "3");
+
+        let out = run_js("(1.25).toFixed(1);");
+        assert_eq!(out, "1.3");
+
+        let out = run_js("(1.005).toFixed(2);");
+        assert_eq!(out, "1.00");
+
+        let out = run_js("(-0).toFixed(1);");
+        assert_eq!(out, "0.0");
+
+        let out = run_js("(-1.5).toFixed(0);");
+        assert_eq!(out, "-2");
+
+        let out = run_js("(1e21).toFixed(2);");
+        assert_eq!(out, "1e+21");
+
+        let out = run_js("NaN.toFixed(1);");
+        assert_eq!(out, "NaN");
+
+        let out = run_js_err_name("NaN.toFixed(Infinity);");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("(1).toFixed(Symbol());");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("(25).toExponential(0);");
+        assert_eq!(out, "3e+1");
+
+        let out = run_js("(-0).toExponential();");
+        assert_eq!(out, "0e+0");
+
+        let out = run_js("(-0).toExponential(1);");
+        assert_eq!(out, "0.0e+0");
+
+        let out = run_js("(0.00015).toExponential(1);");
+        assert_eq!(out, "1.5e-4");
+
+        let out = run_js_err_name("NaN.toExponential({ valueOf() { throw new SyntaxError(); } });");
+        assert_eq!(out, "SyntaxError");
     }
 
     #[test]

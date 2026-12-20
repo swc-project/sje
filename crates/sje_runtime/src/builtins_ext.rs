@@ -1469,33 +1469,129 @@ fn number_to_exponential(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let n = h.this_number_value(t, "Number.prototype.toExponential")?;
+    let fd = a.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let digits = h.to_number_checked(inv, fd)?;
     if !n.is_finite() {
         return Ok(JsValue::from_str_id(
             h.alloc_string(h.value_to_string(JsValue::from_f64(n))),
         ));
     }
-    let formatted = if let Some(&fd) = a.first()
-        && !fd.is_undefined()
-    {
-        let digits = h.to_number_checked(inv, fd)?.trunc() as i32;
-        if !(0..=100).contains(&digits) {
-            return Err(JsError::range_error(
-                "toExponential() argument must be between 0 and 100",
-            ));
-        }
-        format_js_exp(n, digits as usize)
-    } else {
+    let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(JsError::range_error(
+            "toExponential() argument must be between 0 and 100",
+        ));
+    }
+    let formatted = if fd.is_undefined() {
         format_js_exp_auto(n)
+    } else {
+        format_js_exp(n, digits as usize)
     };
     Ok(JsValue::from_str_id(h.alloc_string(formatted)))
 }
 
+/// Formats the finite `n` with `digits` digits after the decimal point in
+/// exponential notation for `Number.prototype.toExponential`. A tie rounds to the
+/// larger magnitude, as ECMA-262 specifies.
 fn format_js_exp(n: f64, digits: usize) -> String {
-    let raw = format!("{n:.digits$e}");
-    normalize_exp_sign(raw)
+    let sign = if n < 0.0 { "-" } else { "" };
+    let x = n.abs();
+    if x == 0.0 {
+        let zeros = "0".repeat(digits);
+        let frac = if digits == 0 {
+            String::new()
+        } else {
+            format!(".{zeros}")
+        };
+        return format!("{sign}0{frac}e+0");
+    }
+    // 800 digits hold the exact decimal expansion of any `f64`, so the first
+    // dropped digit decides the rounding.
+    let exact = format!("{x:.800e}");
+    let (mant, exp) = exact.split_once('e').expect("exponential format");
+    let mut exp: i32 = exp.parse().expect("exponent");
+    let all: Vec<u8> = mant.bytes().filter(|&b| b != b'.').collect();
+    let mut kept = all[..=digits].to_vec();
+    if all[digits + 1] >= b'5' && round_up_decimal(&mut kept) {
+        kept.insert(0, b'1');
+        kept.pop();
+        exp += 1;
+    }
+    let kept = String::from_utf8(kept).expect("ASCII digits");
+    let (head, tail) = kept.split_at(1);
+    let frac = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(".{tail}")
+    };
+    let exp_sign = if exp < 0 { "-" } else { "+" };
+    format!("{sign}{head}{frac}e{exp_sign}{}", exp.abs())
+}
+
+/// Adds one unit in the last place to the ASCII decimal digits `digits`. Returns
+/// `true` when the carry leaves the first digit, which leaves all digits `0`.
+fn round_up_decimal(digits: &mut [u8]) -> bool {
+    for d in digits.iter_mut().rev() {
+        if *d == b'9' {
+            *d = b'0';
+        } else if d.is_ascii_digit() {
+            *d += 1;
+            return false;
+        }
+    }
+    true
+}
+
+/// Formats the finite `n`, whose magnitude is below 10^21, with `digits` digits
+/// after the decimal point for `Number.prototype.toFixed`. A tie rounds to the
+/// larger magnitude, as ECMA-262 specifies.
+pub(crate) fn format_js_fixed(n: f64, digits: usize) -> String {
+    let sign = if n < 0.0 { "-" } else { "" };
+    let x = n.abs();
+    if !is_fixed_tie(x, digits) {
+        return format!("{sign}{x:.digits$}");
+    }
+    // Rust rounds a tie to even. A tie has exactly `digits + 1` fraction digits,
+    // so this string is exact; round its last digit `5` up.
+    let exact = format!("{x:.*}", digits + 1);
+    let mut kept = exact.as_bytes()[..exact.len() - 1].to_vec();
+    if kept.last() == Some(&b'.') {
+        kept.pop();
+    }
+    let carry = round_up_decimal(&mut kept);
+    let kept = String::from_utf8(kept).expect("ASCII digits");
+    if carry {
+        format!("{sign}1{kept}")
+    } else {
+        format!("{sign}{kept}")
+    }
+}
+
+/// Returns whether the positive finite `x` lies exactly halfway between two
+/// multiples of 10^-`digits`: `x * 10^digits * 2` is an odd integer.
+fn is_fixed_tie(x: f64, digits: usize) -> bool {
+    let bits = x.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1 << 52) - 1);
+    let (mut m, mut e) = if biased == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1 << 52), biased - 1075)
+    };
+    if m == 0 {
+        return false;
+    }
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e += tz as i32;
+    // x * 10^d * 2 = m * 5^d * 2^(d + e + 1) with an odd m, which is an odd
+    // integer exactly when d + e + 1 is 0.
+    m & 1 == 1 && e == -(digits as i32 + 1)
 }
 
 fn format_js_exp_auto(n: f64) -> String {
+    // `-0` formats as `0e+0`.
+    let n = if n == 0.0 { 0.0 } else { n };
     let raw = format!("{n:e}");
     normalize_exp_sign(raw)
 }
@@ -3138,59 +3234,56 @@ fn internalize_json_property(
     let val = heap.get_property_invoker(invoker, holder, name)?;
     let root_mark = heap.push_gc_root(val);
     let result = (|| -> JsResult<JsValue> {
-        if let Some(aid) = val.as_arr_id() {
+        if val.is_object_like() && crate::array_proto::is_array(heap, val)? {
             let child_nodes = match snapshot {
-                Some(JsonParseNode::Array(orig_aid, children)) if *orig_aid == aid => {
+                Some(JsonParseNode::Array(orig_aid, children))
+                    if val.as_arr_id() == Some(*orig_aid) =>
+                {
                     Some(children.as_slice())
                 }
                 _ => None,
             };
-            let len = heap.get_array(aid).elements.len();
+            let len = crate::array_proto::length_of_array_like(heap, invoker, val)?;
             for i in 0..len {
                 let k = heap.intern(&i.to_string());
                 let elem_mark = heap.push_gc_root(JsValue::from_str_id(k));
-                let step = (|| -> JsResult<()> {
-                    let child_snap = child_nodes.and_then(|c| c.get(i));
-                    let new_el = internalize_json_property(
-                        heap, invoker, text, val, k, reviver, child_snap,
-                    )?;
-                    heap.push_gc_root(new_el);
-                    if new_el.is_undefined() {
-                        heap.delete_element(val, JsValue::from_i32(i as i32));
-                    } else {
-                        heap.set_element_invoker(
-                            invoker,
-                            val,
-                            JsValue::from_i32(i as i32),
-                            new_el,
-                        )?;
-                    }
-                    Ok(())
-                })();
+                let child_snap =
+                    child_nodes.and_then(|c| usize::try_from(i).ok().and_then(|i| c.get(i)));
+                let step =
+                    internalize_json_element(heap, invoker, text, val, k, reviver, child_snap);
                 heap.truncate_gc_roots(elem_mark);
                 step?;
             }
-        } else if let Some(oid) = val.as_obj_id() {
+        } else if val.is_object_like() {
             let child_nodes = match snapshot {
-                Some(JsonParseNode::Object(orig_oid, children)) if *orig_oid == oid => {
+                Some(JsonParseNode::Object(orig_oid, children))
+                    if val.as_obj_id() == Some(*orig_oid) =>
+                {
                     Some(children)
                 }
                 _ => None,
             };
-            heap.module_namespace_evaluate(invoker, oid, None)?;
-            let keys = heap.object_own_keys(oid);
-            for &k in &keys {
-                heap.push_gc_root(JsValue::from_str_id(k));
-            }
-            for k in keys {
-                let child_snap = child_nodes.and_then(|c| c.get(&k));
-                let new_el =
-                    internalize_json_property(heap, invoker, text, val, k, reviver, child_snap)?;
-                if new_el.is_undefined() {
-                    heap.delete_object_prop(oid, k);
-                } else {
-                    heap.set_object_prop(oid, k, new_el);
+            // EnumerableOwnProperties(val, key)
+            let keys = heap.own_property_keys_val(invoker, val)?;
+            let mut names = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let PropKey::Str(k) = key {
+                    heap.push_gc_root(JsValue::from_str_id(k));
+                    names.push(k);
                 }
+            }
+            let mut enumerable = Vec::with_capacity(names.len());
+            for k in names {
+                if heap
+                    .get_own_prop_attrs_invoker(invoker, val, PropKey::Str(k))?
+                    .is_some_and(|a| a.enumerable)
+                {
+                    enumerable.push(k);
+                }
+            }
+            for k in enumerable {
+                let child_snap = child_nodes.and_then(|c| c.get(&k));
+                internalize_json_element(heap, invoker, text, val, k, reviver, child_snap)?;
             }
         }
         let ctx = heap.alloc_object();
@@ -3212,6 +3305,37 @@ fn internalize_json_property(
     result
 }
 
+/// Revives the property `key` of the object `val` and stores the result, as the
+/// loop bodies of ECMA-262 InternalizeJSONProperty do: `undefined` deletes the
+/// property, and any other value is defined with `CreateDataProperty`. A failed
+/// delete or define is ignored, but an abrupt completion propagates.
+fn internalize_json_element(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    text: &str,
+    val: JsValue,
+    key: sje_value::StrId,
+    reviver: JsValue,
+    snapshot: Option<&JsonParseNode>,
+) -> JsResult<()> {
+    let new_el = internalize_json_property(heap, invoker, text, val, key, reviver, snapshot)?;
+    let root_mark = heap.push_gc_root(new_el);
+    let res = if new_el.is_undefined() {
+        heap.delete_element_invoker(invoker, val, JsValue::from_str_id(key))
+    } else {
+        let desc = crate::proxy_reflect::PropertyDescriptor {
+            value: Some(new_el),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Default::default()
+        };
+        heap.define_own_property_with_descriptor(invoker, val, PropKey::Str(key), desc)
+    };
+    heap.truncate_gc_roots(root_mark);
+    res.map(drop)
+}
+
 enum JsonReplacer {
     None,
     Func(JsValue),
@@ -3231,11 +3355,11 @@ pub fn json_stringify_full(
 
     let replacer = if heap.is_callable_val(repl_arg) {
         JsonReplacer::Func(repl_arg)
-    } else if let Some(aid) = repl_arg.as_arr_id() {
+    } else if repl_arg.is_object_like() && crate::array_proto::is_array(heap, repl_arg)? {
         let mut list = Vec::new();
         // Read each entry when it is processed: the conversion of a wrapper entry
         // can run JavaScript code that changes later entries.
-        let len = heap.get_array(aid).elements.len();
+        let len = crate::array_proto::length_of_array_like(heap, invoker, repl_arg)?;
         for i in 0..len {
             let e = heap.get_element_invoker(invoker, repl_arg, JsValue::from_number(i as f64))?;
             let is_wrapper = heap
@@ -3382,12 +3506,12 @@ fn serialize_json_prop(
         }
         stack.push(raw_id);
 
-        let result = if let Some(aid) = val.as_arr_id() {
-            let len = heap.get_array(aid).elements.len();
+        let result = if crate::array_proto::is_array(heap, val)? {
+            let len = crate::array_proto::length_of_array_like(heap, invoker, val)?;
             if len == 0 {
                 Ok(Some("[]".to_owned()))
             } else {
-                let mut items = Vec::with_capacity(len);
+                let mut items = Vec::new();
                 for i in 0..len {
                     let raw_elem =
                         heap.get_element_invoker(invoker, val, JsValue::from_number(i as f64))?;
@@ -3429,13 +3553,21 @@ fn serialize_json_prop(
                 _ => {
                     heap.module_namespace_evaluate(invoker, oid, None)?;
                     let ks = if heap.is_proxy_obj(oid) {
-                        heap.proxy_own_keys(invoker, oid)?
-                            .into_iter()
-                            .filter_map(|k| match k {
-                                crate::heap::PropKey::Str(s) => Some(s),
-                                _ => None,
-                            })
-                            .collect()
+                        // EnumerableOwnProperties(val, key)
+                        let mut ks = Vec::new();
+                        for k in heap.proxy_own_keys(invoker, oid)? {
+                            let PropKey::Str(s) = k else {
+                                continue;
+                            };
+                            heap.push_gc_root(JsValue::from_str_id(s));
+                            if heap
+                                .get_own_prop_attrs_invoker(invoker, val, k)?
+                                .is_some_and(|a| a.enumerable)
+                            {
+                                ks.push(s);
+                            }
+                        }
+                        ks
                     } else {
                         heap.object_own_keys_mut(oid)
                     };

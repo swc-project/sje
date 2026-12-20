@@ -1501,22 +1501,24 @@ fn number_is_safe_integer(
 
 fn number_to_fixed(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let n = heap.this_number_value(this_val, "Number.prototype.toFixed")?;
-    let digits = args
-        .first()
-        .copied()
-        .map(|v| heap.to_int32_val(v))
-        .unwrap_or(0);
-    if !(0..=100).contains(&digits) {
+    let fd = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let digits = heap.to_number_checked(invoker, fd)?;
+    let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+    if !(0.0..=100.0).contains(&digits) {
         return Err(JsError::range_error(
             "toFixed() digits argument must be between 0 and 100",
         ));
     }
-    let s = format!("{n:.*}", digits as usize);
+    if !n.is_finite() || n.abs() >= 1e21 {
+        let s = heap.value_to_string(JsValue::from_f64(n));
+        return Ok(JsValue::from_str_id(heap.alloc_string(s)));
+    }
+    let s = crate::builtins_ext::format_js_fixed(n, digits as usize);
     Ok(JsValue::from_str_id(heap.alloc_string(s)))
 }
 
@@ -2987,12 +2989,6 @@ fn object_has_own(
     Ok(JsValue::from_bool(res?.is_some()))
 }
 
-/// Returns whether `val` is a closure or native function, whose own properties the
-/// `Object` reflection built-ins read through the generic exotic-object paths.
-fn is_function_value(val: JsValue) -> bool {
-    val.is_function() || val.is_native_fn()
-}
-
 fn object_define_property(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -3246,25 +3242,7 @@ fn object_get_own_property_names(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    heap.module_namespace_evaluate_val(invoker, target, None)?;
-    let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-        heap.object_own_all_keys_mut(oid)
-            .into_iter()
-            .map(JsValue::from_str_id)
-            .collect()
-    } else if target.is_array() || is_function_value(target) {
-        heap.ordinary_own_keys(target)?
-            .into_iter()
-            .filter_map(|k| match k {
-                PropKey::Str(s) => Some(JsValue::from_str_id(s)),
-                PropKey::Sym(_) => None,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(JsValue::from_arr_id(heap.alloc_array(keys)))
+    get_own_property_keys(heap, invoker, args, false)
 }
 
 fn object_get_own_property_symbols(
@@ -3273,17 +3251,36 @@ fn object_get_own_property_symbols(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    heap.module_namespace_evaluate_val(invoker, target, None)?;
-    let syms: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-        heap.object_own_symbols(oid)
+    get_own_property_keys(heap, invoker, args, true)
+}
+
+/// Implements ECMA-262 `GetOwnPropertyKeys`: returns the own string keys of
+/// `ToObject(args[0])`, or its own symbol keys when `symbols` is `true`.
+fn get_own_property_keys(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    symbols: bool,
+) -> JsResult<JsValue> {
+    let target = heap.to_object(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(target);
+    let res = heap.own_property_keys_val(invoker, target).map(|keys| {
+        let keys: Vec<JsValue> = keys
             .into_iter()
-            .map(JsValue::from_sym_id)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(JsValue::from_arr_id(heap.alloc_array(syms)))
+            .filter_map(|k| match k {
+                PropKey::Str(s) if !symbols => Some(JsValue::from_str_id(s)),
+                PropKey::Sym(s) if symbols => Some(JsValue::from_sym_id(s)),
+                _ => None,
+            })
+            .collect();
+        for &k in &keys {
+            heap.push_temp_root(k);
+        }
+        JsValue::from_arr_id(heap.alloc_array(keys))
+    });
+    heap.truncate_temp_roots(root_mark);
+    res
 }
 
 fn object_freeze(
