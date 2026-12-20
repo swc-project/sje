@@ -6651,6 +6651,25 @@ mod tests {
     }
 
     #[test]
+    fn array_from() {
+        let result = run_js_err_name("Array.from(null)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Array.from()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("Array.from([], 1)");
+        assert_eq!(result, "TypeError");
+
+        let result =
+            run_js("Array.from([1], function(x) { return x + this.offset }, {offset:2})[0]");
+        assert_eq!(result, "3");
+
+        let result = run_js("Array.from({length:1}, function() { return this.x }, {x:4})[0]");
+        assert_eq!(result, "4");
+    }
+
+    #[test]
     fn array_prototype_generic_receivers() {
         let out = run_js("Array.prototype.join.call({ length: 2, 0: 'a', 1: 'b' });");
         assert_eq!(out, "a,b");
