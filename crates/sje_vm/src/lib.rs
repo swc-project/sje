@@ -5200,6 +5200,72 @@ mod tests {
     }
 
     #[test]
+    fn proxy_invariants() {
+        let result = run_js_err_name(
+            "Reflect.getPrototypeOf(new Proxy(Object.freeze({}), {getPrototypeOf() { return null }}))",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "Reflect.setPrototypeOf(new Proxy(Object.freeze({}), {setPrototypeOf() { return true }}), null)",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "Reflect.setPrototypeOf(new Proxy(Object.freeze({}), {setPrototypeOf() { return true }}), Object.prototype)",
+        );
+        assert_eq!(result, "true");
+
+        let result =
+            run_js_err_name("'x' in new Proxy(Object.freeze({x:1}), {has() { return false }})");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "delete new Proxy(Object.preventExtensions({x:1}), {deleteProperty() { return true }}).x",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "Reflect.set(new Proxy(Object.freeze({x:1}), {set() { return true }}), 'x', 2)",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "Reflect.set(new Proxy(Object.freeze({x:NaN}), {set() { return true }}), 'x', NaN)",
+        );
+        assert_eq!(result, "true");
+
+        let result =
+            run_js_err_name("Reflect.ownKeys(new Proxy({}, {ownKeys() { return ['x', 'x'] }}))");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "Reflect.ownKeys(new Proxy(Object.freeze({x:1}), {ownKeys() { return [] }}))",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "Reflect.ownKeys(new Proxy(Object.preventExtensions({}), {ownKeys() { return ['x'] }}))",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "Reflect.getOwnPropertyDescriptor(new Proxy(Object.freeze({x:1}), {getOwnPropertyDescriptor() {}}), 'x')",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "Reflect.defineProperty(new Proxy(Object.freeze({x:1}), {defineProperty() { return true }}), 'x', {value:2})",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "Reflect.defineProperty(new Proxy(Object.freeze({x:1}), {defineProperty() { return true }}), 'x', {value:1})",
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn proxy_and_reflect() {
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
@@ -5932,7 +5998,7 @@ mod tests {
         assert_eq!(out, "2");
 
         let out = run_js_with_temp_root_gc(
-            "const t = { x: 0 }; const p = new Proxy(t, { getOwnPropertyDescriptor() { return { value: 0, get writable() { for (let i = 0; i < 64; i++) { const junk = {}; } return true; } }; } }); Reflect.set(p, 'x', 3);\nt.x;",
+            "const t = { x: 0 }; const p = new Proxy(t, { getOwnPropertyDescriptor() { return { value: 0, configurable: true, get writable() { for (let i = 0; i < 64; i++) { const junk = {}; } return true; } }; } }); Reflect.set(p, 'x', 3);\nt.x;",
         );
         assert_eq!(out, "3");
 
@@ -5942,7 +6008,7 @@ mod tests {
         assert_eq!(out, "boom");
 
         let out = run_js_with_temp_root_gc(
-            "const p = new Proxy({}, { ownKeys() { return { get [Symbol.iterator]() { for (let i = 0; i < 64; i++) { const junk = {}; } return function* () { yield 'a'; yield 'b'; }; } }; } });\nReflect.ownKeys(p).join(',');",
+            "const p = new Proxy({}, { ownKeys() { return { get length() { for (let i = 0; i < 64; i++) { const junk = {}; } return 2; }, 0: 'a', 1: 'b' }; } });\nReflect.ownKeys(p).join(',');",
         );
         assert_eq!(out, "a,b");
 
