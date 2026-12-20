@@ -2606,6 +2606,10 @@ mod tests {
         );
         assert_eq!(out, "2");
 
+        let out =
+            run_js("var o = { f() { return this; } }; var r; with (o) { r = f?.(); }\nr === o;");
+        assert_eq!(out, "true");
+
         let out = run_js_err_name("with ({}) { (function (a = (b = 1), b) {})(); }");
         assert_eq!(out, "ReferenceError");
 

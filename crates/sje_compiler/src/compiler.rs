@@ -9787,7 +9787,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             key: key_reg,
                         });
                     }
-                } else {
+                } else if !self.compile_with_callee(callee, callee_reg, this_reg) {
                     self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
                     self.compile_chain_step(callee, callee_reg, short_jumps)?;
                 }
