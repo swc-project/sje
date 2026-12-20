@@ -62,6 +62,12 @@ pub trait JsInvoker {
         self.eval_source(heap, source)
     }
 
+    /// Evaluates the original heap string, including any unpaired surrogates.
+    fn indirect_eval_string(&mut self, heap: &mut Heap, sid: StrId) -> JsResult<JsValue> {
+        let code = heap.get_str(sid).to_owned();
+        self.indirect_eval(heap, &code)
+    }
+
     /// Evaluates the module whose namespace object is `ns` synchronously, for an access to a
     /// deferred namespace object of the module (ECMA-262 EvaluateModuleSync).
     fn evaluate_module_sync(&mut self, _heap: &mut Heap, _ns: ObjId) -> JsResult<()> {
@@ -2226,7 +2232,8 @@ impl Heap {
         sid
     }
 
-    pub(crate) fn unpaired_units(&self, sid: StrId) -> Option<&[u16]> {
+    /// Returns the exact UTF-16 units when a string has unpaired surrogates.
+    pub fn unpaired_units(&self, sid: StrId) -> Option<&[u16]> {
         self.unpaired_strings.get(&sid).map(Rc::as_ref)
     }
 

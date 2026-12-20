@@ -747,6 +747,12 @@ pub enum Instr {
         pattern: u32,
         flags: u32,
     } = 103,
+    /// RegExp literal whose pattern references an exact UTF-16 constant.
+    NewRegExpUtf16 {
+        dst: u16,
+        pattern: u32,
+        flags: u32,
+    } = 240,
     // ES Modules
     /// Loads the namespace object of the module that the static import `spec` names, or
     /// its deferred namespace object when `is_defer` is true (`import defer * as ns`).

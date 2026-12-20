@@ -859,7 +859,7 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 14] = [
+const HIGH_OPCODES: [u8; 15] = [
     180, 181, // Global declarations and `delete` of global bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
@@ -868,6 +868,7 @@ const HIGH_OPCODES: [u8; 14] = [
     211, // Defer phase `import()`.
     220, // `super()` in an arrow function.
     230, // `for-in` key checks.
+    240, // RegExp literal with an exact UTF-16 pattern.
     250, // `new` with spread arguments.
 ];
 
@@ -949,7 +950,7 @@ macro_rules! dispatch_op_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
             _ => $invalid,
         }
     };
@@ -996,7 +997,7 @@ macro_rules! dispatch_le_decode_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
             _ => $invalid,
         }
     }};
@@ -1462,6 +1463,7 @@ const _: () = {
             Instr::Yield { dst, val } => check_u16x2(&instr, 101, dst, val),
             Instr::Await { dst, val } => check_u16x2(&instr, 102, dst, val),
             Instr::NewRegExp { .. } => check_rare(instr, 103),
+            Instr::NewRegExpUtf16 { .. } => check_rare(instr, 240),
             Instr::ImportModule { .. } => check_rare(instr, 104),
             Instr::DynamicImport { dst, spec, opts } => check_u16x3(&instr, 105, dst, spec, opts),
             Instr::DynamicImportSource { dst, spec, opts } => {
@@ -1934,6 +1936,11 @@ const _: () = {
             key: 0,
             idx: 0,
         },
+        Instr::NewRegExpUtf16 {
+            dst: 0,
+            pattern: 0,
+            flags: 0,
+        },
         Instr::ConstructSpread {
             dst: 0,
             callee: 0,
@@ -2297,12 +2304,18 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
                 dst: a,
                 pattern,
                 flags,
+            }
+            | Instr::NewRegExpUtf16 {
+                dst: a,
+                pattern,
+                flags,
             } => {
-                write_le_u64(
-                    dst,
-                    0,
-                    103u64 | ((a as u64) << 8) | ((pattern as u64) << 24),
-                );
+                let op = if matches!(instr, Instr::NewRegExpUtf16 { .. }) {
+                    240
+                } else {
+                    103
+                };
+                write_le_u64(dst, 0, op | ((a as u64) << 8) | ((pattern as u64) << 24));
                 write_le_u32(dst, 7, flags);
                 11
             }
@@ -2583,6 +2596,14 @@ unsafe fn decode_rare_instr_into(
         ),
         103 => (
             Instr::NewRegExp {
+                dst: read_u16_at(buf, 1),
+                pattern: read_u32_at(buf, 3),
+                flags: read_u32_at(buf, 7),
+            },
+            nz!(11),
+        ),
+        240 => (
+            Instr::NewRegExpUtf16 {
                 dst: read_u16_at(buf, 1),
                 pattern: read_u32_at(buf, 3),
                 flags: read_u32_at(buf, 7),

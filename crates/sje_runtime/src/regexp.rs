@@ -234,6 +234,7 @@ struct ClassStrings {
 #[derive(Clone, Debug)]
 pub struct CompiledRegExp {
     pub source: String,
+    unpaired_source: Option<Box<[u16]>>,
     pub flags: RegExpFlags,
     root: Node,
     pub num_captures: usize,
@@ -542,8 +543,12 @@ impl ReplaceOutput {
 
 impl CompiledRegExp {
     pub fn compile(pattern: &str, flags_str: &str) -> JsResult<Self> {
+        Self::compile_pattern(pattern, None, flags_str)
+    }
+
+    fn compile_pattern(pattern: &str, raw: Option<&[u16]>, flags_str: &str) -> JsResult<Self> {
         let flags = RegExpFlags::parse(flags_str)?;
-        let mut parser = Parser::new(pattern, flags);
+        let mut parser = Parser::new(pattern, raw, flags);
         let root = parser.parse_alt()?;
         if parser.pos < parser.units.len() {
             return Err(JsError::syntax_error("Unmatched ')' in regular expression"));
@@ -554,6 +559,7 @@ impl CompiledRegExp {
             None
         };
         Ok(Self {
+            unpaired_source: raw.map(Into::into),
             source: if pattern.is_empty() {
                 "(?:)".to_owned()
             } else {
@@ -781,11 +787,14 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(pattern: &str, flags: RegExpFlags) -> Self {
-        let units: Vec<u32> = if flags.unicode || flags.unicode_sets {
-            pattern.chars().map(u32::from).collect()
-        } else {
-            pattern.encode_utf16().map(u32::from).collect()
+    fn new(pattern: &str, raw: Option<&[u16]>, flags: RegExpFlags) -> Self {
+        let units: Vec<u32> = match (raw, flags.unicode || flags.unicode_sets) {
+            (None, true) => pattern.chars().map(u32::from).collect(),
+            (None, false) => pattern.encode_utf16().map(u32::from).collect(),
+            (Some(raw), false) => raw.iter().copied().map(u32::from).collect(),
+            (Some(raw), true) => char::decode_utf16(raw.iter().copied())
+                .map(|r| r.map_or_else(|err| u32::from(err.unpaired_surrogate()), u32::from))
+                .collect(),
         };
         let (total_captures, has_named_groups) = scan_capture_groups(&units, flags.unicode_sets);
         Self {
@@ -3413,6 +3422,16 @@ impl Heap {
         Ok(self.alloc_regexp_compiled(compiled))
     }
 
+    /// Allocates a RegExp from a literal body that may contain lone surrogates.
+    pub fn alloc_regexp_literal(&mut self, pattern: StrId, flags: &str) -> JsResult<ObjId> {
+        let compiled = CompiledRegExp::compile_pattern(
+            self.get_str(pattern),
+            self.unpaired_units(pattern),
+            flags,
+        )?;
+        Ok(self.alloc_regexp_compiled(Arc::new(compiled)))
+    }
+
     /// Allocates a `RegExp` object wrapping an already-compiled pattern.
     pub fn alloc_regexp_compiled(&mut self, compiled: Arc<CompiledRegExp>) -> ObjId {
         let proto = self.protos.regexp_proto;
@@ -4051,6 +4070,10 @@ fn regexp_get_source(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     if let Some(re) = heap.as_regexp(this_val) {
+        // A literal body already escapes slashes and line terminators.
+        if let Some(units) = &re.unpaired_source {
+            return Ok(JsValue::from_str_id(heap.alloc_utf16(units)));
+        }
         let escaped = escape_regexp_pattern(&re.source);
         return Ok(JsValue::from_str_id(heap.alloc_string(escaped)));
     }

@@ -7,7 +7,8 @@ pub mod optimizer;
 pub mod serialize;
 
 pub use compiler::{
-    CompileError, compile_direct_eval_source, compile_module_source, compile_source,
+    CompileError, compile_direct_eval_source, compile_eval_utf16, compile_module_source,
+    compile_source,
 };
 pub use ir::{
     CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
@@ -85,6 +86,12 @@ mod tests {
         let mut invalid = decoded;
         invalid.strings[index as usize] = "zzzz".to_owned();
         assert!(decode_module(&encode_module(&invalid)).is_err());
+
+        let source = [u16::from(b'/'), 0xd800, u16::from(b'/')];
+        let re = compile_eval_utf16(&source, "eval.js", &DirectEvalContext::default()).unwrap();
+        let decoded = decode_module(&encode_module(&re)).unwrap();
+        assert_eq!(decoded.functions[0].code, re.functions[0].code);
+        assert_eq!(decoded.constants, re.constants);
 
         let tpl_src = "function tag(s) { return s; }\ntag`a\\nb${1}c`;\n{ using r = null; }";
         let tpl_mod = compile_source(tpl_src, "tpl.js").unwrap();

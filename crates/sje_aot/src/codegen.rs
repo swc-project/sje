@@ -486,6 +486,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::Yield { .. }
             | Instr::Await { .. }
             | Instr::NewRegExp { .. }
+            | Instr::NewRegExpUtf16 { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
             | Instr::DynamicImportSource { .. }
@@ -8932,6 +8933,7 @@ fn lower_function(
             | Instr::Yield { .. }
             | Instr::Await { .. }
             | Instr::NewRegExp { .. }
+            | Instr::NewRegExpUtf16 { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
             | Instr::DynamicImportSource { .. }

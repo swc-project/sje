@@ -4621,6 +4621,18 @@ mod tests {
 
     #[test]
     fn regexp_matching_and_string_methods() {
+        let out = run_js(r"(0,eval)('/' + '\udc00' + '/').source === '\udc00'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"eval('/' + '\ud800' + '/').source === '\ud800'");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"eval('/a\\' + '\ud800' + '/').test('a\ud800')");
+        assert_eq!(out, "true");
+
+        let out = run_js(r"'use strict'; eval('/�' + '\ud800' + '/u').test('�\ud800')");
+        assert_eq!(out, "true");
+
         let out = run_js(r"'😀'.match(/./)[0] === '\ud83d'");
         assert_eq!(out, "true");
 

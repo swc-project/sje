@@ -6223,6 +6223,19 @@ impl Vm {
                     }
                 }
             }
+            Instr::NewRegExpUtf16 {
+                dst,
+                pattern,
+                flags,
+            } => {
+                let pat = self.prepared.consts[pattern as usize]
+                    .as_str_id()
+                    .ok_or_else(|| JsError::syntax_error("Invalid RegExp pattern constant"))?;
+                let flg = &self.prepared.module.strings[flags as usize];
+                let oid = heap.alloc_regexp_literal(pat, flg)?;
+                self.regs[base + dst as usize] = JsValue::from_obj_id(oid);
+                Ok(None)
+            }
             Instr::NewRegExp {
                 dst,
                 pattern,
@@ -6886,6 +6899,10 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
             *proto_id += fn_off;
         }
+        Instr::NewRegExpUtf16 { pattern, flags, .. } => {
+            *pattern += const_off;
+            *flags += str_off;
+        }
         Instr::NewRegExp { pattern, flags, .. } => {
             *pattern += str_off;
             *flags += str_off;
@@ -6932,11 +6949,23 @@ impl Vm {
         let Some(sid) = arg.as_str_id() else {
             return Ok(arg);
         };
-        let source = heap.get_str(sid).to_owned();
         let ctx = DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]));
+        self.eval_string(heap, sid, &ctx, this_val)
+    }
+
+    fn eval_string(
+        &mut self,
+        heap: &mut Heap,
+        sid: StrId,
+        ctx: &DirectEvalContext,
+        this_val: JsValue,
+    ) -> JsResult<JsValue> {
         heap.check_execution()?;
-        let module = compile_direct_eval_source(&source, "<eval>", &ctx)
-            .map_err(|e| JsError::syntax_error(e.message))?;
+        let module = match heap.unpaired_units(sid) {
+            Some(units) => sje_compiler::compile_eval_utf16(units, "<eval>", ctx),
+            None => compile_direct_eval_source(heap.get_str(sid), "<eval>", ctx),
+        }
+        .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_module(module, heap);
         self.call_proto(heap, entry_proto, None, this_val, &[], None)
     }
@@ -6959,6 +6988,11 @@ impl JsInvoker for Vm {
 
     fn evaluate_module_sync(&mut self, heap: &mut Heap, ns: ObjId) -> JsResult<()> {
         self.evaluate_module_sync_by_ns(heap, ns)
+    }
+
+    fn indirect_eval_string(&mut self, heap: &mut Heap, sid: StrId) -> JsResult<JsValue> {
+        let global_this = JsValue::from_obj_id(heap.global_obj);
+        self.eval_string(heap, sid, &DirectEvalContext::default(), global_this)
     }
 
     fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {

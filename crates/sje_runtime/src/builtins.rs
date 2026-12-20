@@ -557,8 +557,7 @@ fn global_eval(
     let Some(sid) = arg.as_str_id() else {
         return Ok(arg);
     };
-    let code = heap.get_str(sid).to_owned();
-    invoker.indirect_eval(heap, &code)
+    invoker.indirect_eval_string(heap, sid)
 }
 
 fn builtin_function_ctor(
