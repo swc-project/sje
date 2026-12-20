@@ -6578,6 +6578,20 @@ mod tests {
     }
 
     #[test]
+    fn object_to_string_builtin_tags() {
+        let out = run_js("Object.prototype.toString.call(Math);");
+        assert_eq!(out, "[object Math]");
+
+        let out = run_js("Object.prototype.toString.call(JSON);");
+        assert_eq!(out, "[object JSON]");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Math, Symbol.toStringTag); [d.writable, d.enumerable, d.configurable].join();",
+        );
+        assert_eq!(out, "false,false,true");
+    }
+
+    #[test]
     fn vm_proto_transition_and_global_ic_invalidation() {
         let out = run_js(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nfunction step(p, d) { return p.add(d); }\nconst d = new Point(1, 2);\nlet p = new Point(0, 0);\nfor (let i = 0; i < 5; i++) p = step(p, d);\nPoint.prototype.add = function(o) { return new Point(this.x + o.x * 10, this.y + o.y * 10); };\np = step(p, d);\np.add = function(o) { return new Point(this.x - o.x, this.y - o.y); };\nconst q = step(p, d);\n[p.x, p.y, q.x, q.y].join(',');",

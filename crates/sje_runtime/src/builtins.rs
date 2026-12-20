@@ -190,6 +190,7 @@ fn install_math(heap: &mut Heap) {
             ("random", 0, math_random),
         ],
     );
+    crate::temporal::define_to_string_tag(heap, obj, "Math");
 
     heap.set_global("Math", JsValue::from_obj_id(obj));
 }
@@ -427,6 +428,7 @@ fn install_json(heap: &mut Heap) {
     let obj = heap.alloc_object();
     install_method_on_obj(heap, obj, "parse", 1, builtin_json_parse);
     install_method_on_obj(heap, obj, "stringify", 3, builtin_json_stringify);
+    crate::temporal::define_to_string_tag(heap, obj, "JSON");
     heap.set_global("JSON", JsValue::from_obj_id(obj));
 }
 
