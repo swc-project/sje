@@ -6101,6 +6101,19 @@ mod tests {
 
         let out = run_js_err_name("let a = []; a[2 ** 31] = 1;");
         assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "const a = [1]; a.x = 2; [a.hasOwnProperty('0'), a.hasOwnProperty(0), a.hasOwnProperty('length'), a.hasOwnProperty('x')].join()",
+        );
+        assert_eq!(out, "true,true,true,true");
+
+        let out = run_js("const a = [1]; [a.hasOwnProperty('1'), a.hasOwnProperty('push')].join()");
+        assert_eq!(out, "false,false");
+
+        let out = run_js(
+            "const s = Symbol('s'); const a = []; a[s] = 1; Object.prototype.hasOwnProperty.call(a, s)",
+        );
+        assert_eq!(out, "true");
     }
 
     #[test]
