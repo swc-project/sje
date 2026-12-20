@@ -52,7 +52,7 @@ pub fn install_builtins(heap: &mut Heap) {
     install_set(heap);
     install_date_and_performance(heap);
     install_function_methods(heap);
-    install_disposable_stacks(heap);
+    crate::disposable::install_disposable_stacks(heap);
     crate::promise_iter::install_promise_and_iter_builtins(heap);
     crate::regexp::install_regexp_builtins(heap);
     crate::proxy_reflect::install_proxy_and_reflect(heap);
@@ -547,51 +547,6 @@ fn install_function_methods(heap: &mut Heap) {
     heap.set_global("Function", JsValue::from_obj_id(fn_ctor_obj));
 }
 
-fn install_disposable_stacks(heap: &mut Heap) {
-    let proto = heap.alloc_object();
-    heap.install_methods(
-        proto,
-        &[
-            ("use", 1, disposable_stack_use),
-            ("adopt", 2, disposable_stack_adopt),
-            ("defer", 1, disposable_stack_defer),
-            ("dispose", 0, disposable_stack_dispose),
-            ("move", 0, disposable_stack_move),
-        ],
-    );
-    let dispose_sym = heap.well_known_symbols.dispose;
-    let k_dispose = heap.intern("dispose");
-    let disp_fn = heap.get_object_prop(proto, k_dispose);
-    heap.set_object_symbol_prop(proto, dispose_sym, disp_fn);
-
-    let ctor = heap.alloc_object();
-    let call_fn = heap.register_native_fn("DisposableStack", 0, disposable_stack_ctor);
-    heap.init_builtin_function(ctor, NativeCallSlots::constructor(call_fn), Some(proto));
-    heap.set_global("DisposableStack", JsValue::from_obj_id(ctor));
-
-    // AsyncDisposableStack shares the same stack mechanics with asyncDispose alias.
-    let aproto = heap.alloc_object();
-    heap.install_methods(
-        aproto,
-        &[
-            ("use", 1, disposable_stack_use),
-            ("adopt", 2, disposable_stack_adopt),
-            ("defer", 1, disposable_stack_defer),
-            ("disposeAsync", 0, disposable_stack_dispose),
-            ("move", 0, disposable_stack_move),
-        ],
-    );
-    let adispose_sym = heap.well_known_symbols.async_dispose;
-    let k_dispose_async = heap.intern("disposeAsync");
-    let adisp_fn = heap.get_object_prop(aproto, k_dispose_async);
-    heap.set_object_symbol_prop(aproto, adispose_sym, adisp_fn);
-
-    let actor = heap.alloc_object();
-    let acall_fn = heap.register_native_fn("AsyncDisposableStack", 0, async_disposable_stack_ctor);
-    heap.init_builtin_function(actor, NativeCallSlots::constructor(acall_fn), Some(aproto));
-    heap.set_global("AsyncDisposableStack", JsValue::from_obj_id(actor));
-}
-
 fn global_eval(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -626,211 +581,6 @@ fn builtin_function_ctor(
     };
     let src = format!("(function anonymous({params}\n) {{\n{body}\n}})");
     invoker.eval_source(heap, &src)
-}
-
-fn disposable_stack_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    _: &[JsValue],
-) -> JsResult<JsValue> {
-    let k_ctor = heap.intern("DisposableStack");
-    let ctor_val = heap.get_global(k_ctor).unwrap_or(JsValue::UNDEFINED);
-    let proto = ctor_val.as_obj_id().and_then(|c| {
-        heap.get_object_prop(c, heap.well_known.prototype)
-            .as_obj_id()
-    });
-    let obj = heap.alloc_object_with_proto(proto);
-    let items = heap.alloc_array(Vec::new());
-    let k_items = heap.intern("__dispose_items__");
-    let k_disposed = heap.intern("disposed");
-    heap.set_object_prop(obj, k_items, JsValue::from_arr_id(items));
-    heap.set_object_prop(obj, k_disposed, JsValue::FALSE);
-    Ok(JsValue::from_obj_id(obj))
-}
-
-fn async_disposable_stack_ctor(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    _: JsValue,
-    _: &[JsValue],
-) -> JsResult<JsValue> {
-    let k_ctor = heap.intern("AsyncDisposableStack");
-    let ctor_val = heap.get_global(k_ctor).unwrap_or(JsValue::UNDEFINED);
-    let proto = ctor_val.as_obj_id().and_then(|c| {
-        heap.get_object_prop(c, heap.well_known.prototype)
-            .as_obj_id()
-    });
-    let obj = heap.alloc_object_with_proto(proto);
-    let items = heap.alloc_array(Vec::new());
-    let k_items = heap.intern("__dispose_items__");
-    let k_disposed = heap.intern("disposed");
-    heap.set_object_prop(obj, k_items, JsValue::from_arr_id(items));
-    heap.set_object_prop(obj, k_disposed, JsValue::FALSE);
-    Ok(JsValue::from_obj_id(obj))
-}
-
-fn disposable_stack_use(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid DisposableStack receiver"));
-    };
-    let k_disposed = heap.intern("disposed");
-    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
-        return Err(JsError::reference_error(
-            "DisposableStack is already disposed",
-        ));
-    }
-    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !val.is_nullish() {
-        let k_items = heap.intern("__dispose_items__");
-        if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
-            let entry = heap.alloc_array(vec![JsValue::ZERO, val, JsValue::UNDEFINED]);
-            heap.charge_array_growth(1)?;
-            heap.get_array_mut(aid)
-                .elements
-                .push(JsValue::from_arr_id(entry));
-            heap.sync_array_view(aid);
-        }
-    }
-    Ok(val)
-}
-
-fn disposable_stack_adopt(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid DisposableStack receiver"));
-    };
-    let k_disposed = heap.intern("disposed");
-    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
-        return Err(JsError::reference_error(
-            "DisposableStack is already disposed",
-        ));
-    }
-    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let on_dispose = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(on_dispose) {
-        return Err(JsError::type_error("onDispose must be a function"));
-    }
-    let k_items = heap.intern("__dispose_items__");
-    if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
-        let entry = heap.alloc_array(vec![JsValue::ONE, val, on_dispose]);
-        heap.charge_array_growth(1)?;
-        heap.get_array_mut(aid)
-            .elements
-            .push(JsValue::from_arr_id(entry));
-        heap.sync_array_view(aid);
-    }
-    Ok(val)
-}
-
-fn disposable_stack_defer(
-    heap: &mut Heap,
-    _: &mut dyn JsInvoker,
-    this_val: JsValue,
-    args: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid DisposableStack receiver"));
-    };
-    let k_disposed = heap.intern("disposed");
-    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
-        return Err(JsError::reference_error(
-            "DisposableStack is already disposed",
-        ));
-    }
-    let on_dispose = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(on_dispose) {
-        return Err(JsError::type_error("onDispose must be a function"));
-    }
-    let k_items = heap.intern("__dispose_items__");
-    if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
-        let entry = heap.alloc_array(vec![JsValue::from_i32(2), JsValue::UNDEFINED, on_dispose]);
-        heap.charge_array_growth(1)?;
-        heap.get_array_mut(aid)
-            .elements
-            .push(JsValue::from_arr_id(entry));
-        heap.sync_array_view(aid);
-    }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn disposable_stack_dispose(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    _: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid DisposableStack receiver"));
-    };
-    let k_disposed = heap.intern("disposed");
-    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
-        return Ok(JsValue::UNDEFINED);
-    }
-    heap.set_object_prop(oid, k_disposed, JsValue::TRUE);
-    let k_items = heap.intern("__dispose_items__");
-    let entries = if let Some(aid) = heap.get_object_prop(oid, k_items).as_arr_id() {
-        let list = std::mem::take(&mut heap.get_array_mut(aid).elements);
-        heap.sync_array_view(aid);
-        list
-    } else {
-        Vec::new()
-    };
-    for entry in entries.into_iter().rev() {
-        let Some(eid) = entry.as_arr_id() else {
-            continue;
-        };
-        let parts = heap.get_array(eid).elements.clone();
-        let kind = parts.first().and_then(|v| v.as_i32()).unwrap_or(0);
-        let val = parts.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-        let cb = parts.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-        match kind {
-            0 => heap.dispose_resource(invoker, val, false)?,
-            1 => {
-                invoker.invoke(heap, cb, JsValue::UNDEFINED, &[val])?;
-            }
-            _ => {
-                invoker.invoke(heap, cb, JsValue::UNDEFINED, &[])?;
-            }
-        }
-    }
-    Ok(JsValue::UNDEFINED)
-}
-
-fn disposable_stack_move(
-    heap: &mut Heap,
-    invoker: &mut dyn JsInvoker,
-    this_val: JsValue,
-    _: &[JsValue],
-) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error("Invalid DisposableStack receiver"));
-    };
-    let k_disposed = heap.intern("disposed");
-    if heap.get_object_prop(oid, k_disposed).as_bool() == Some(true) {
-        return Err(JsError::reference_error(
-            "DisposableStack is already disposed",
-        ));
-    }
-    let new_stack = disposable_stack_ctor(heap, invoker, JsValue::UNDEFINED, &[])?;
-    let k_items = heap.intern("__dispose_items__");
-    let items = heap.get_object_prop(oid, k_items);
-    if let Some(new_oid) = new_stack.as_obj_id() {
-        heap.set_object_prop(new_oid, k_items, items);
-    }
-    let empty = heap.alloc_array(Vec::new());
-    heap.set_object_prop(oid, k_items, JsValue::from_arr_id(empty));
-    heap.set_object_prop(oid, k_disposed, JsValue::TRUE);
-    Ok(new_stack)
 }
 
 // --- Global functions ---
@@ -3189,17 +2939,14 @@ fn object_has_own(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if target.is_nullish() {
-        return Err(JsError::type_error(
-            "Cannot convert undefined or null to object",
-        ));
-    }
-    let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
-    let has = heap
-        .get_own_prop_attrs_invoker(invoker, target, pkey)?
-        .is_some();
-    Ok(JsValue::from_bool(has))
+    let target = heap.to_object(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(target);
+    let res = heap
+        .to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))
+        .and_then(|key| heap.get_own_prop_attrs_invoker(invoker, target, key));
+    heap.truncate_temp_roots(root_mark);
+    Ok(JsValue::from_bool(res?.is_some()))
 }
 
 /// Returns whether `val` is a closure or native function, whose own properties the
@@ -3703,11 +3450,17 @@ fn object_proto_has_own(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let has = heap
-        .get_own_prop_attrs_invoker(invoker, this_val, pkey)?
-        .is_some();
-    Ok(JsValue::from_bool(has))
+    let key =
+        heap.to_prop_key_invoker(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let root_mark = heap.temp_roots_mark();
+    if let PropKey::Str(s) = key {
+        heap.push_temp_root(JsValue::from_str_id(s));
+    }
+    let res = heap
+        .to_object(this_val)
+        .and_then(|target| heap.get_own_prop_attrs_invoker(invoker, target, key));
+    heap.truncate_temp_roots(root_mark);
+    Ok(JsValue::from_bool(res?.is_some()))
 }
 
 fn object_proto_is_prototype_of(
@@ -3894,6 +3647,36 @@ fn builtin_json_stringify(
 
 // --- Map & Set ---
 
+/// Reads the adder method `name` (`set` or `add`) of the new collection `collection` from
+/// its prototype `proto` and checks that it is callable. Returns `None` when it is the
+/// built-in method, whose calls the constructor can skip.
+fn collection_adder(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    collection: JsValue,
+    proto: sje_value::ObjId,
+    name: &str,
+    builtin: Option<sje_value::NativeFnId>,
+) -> JsResult<Option<JsValue>> {
+    let key = PropKey::Str(heap.intern(name));
+    let adder = heap.get_prop_key_with_receiver_invoker(
+        invoker,
+        JsValue::from_obj_id(proto),
+        key,
+        collection,
+    )?;
+    if !heap.is_callable_val(adder) {
+        return Err(JsError::type_error(format!(
+            "'{name}' of the new collection is not a function"
+        )));
+    }
+    if adder.as_native_fn_id().is_some_and(|f| Some(f) == builtin) {
+        return Ok(None);
+    }
+    heap.push_temp_root(adder);
+    Ok(Some(adder))
+}
+
 fn builtin_map_ctor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -3901,12 +3684,20 @@ fn builtin_map_ctor(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let mid = heap.alloc_map();
-    if let Some(&src) = args.first()
-        && !src.is_undefined()
-        && !src.is_null()
-    {
-        let root_mark = heap.push_gc_root(JsValue::from_map_id(mid));
-        let res = heap.add_entries_from_iterable(invoker, src, &mut |heap, _, k, v| {
+    let map = JsValue::from_map_id(mid);
+    let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        return Ok(map);
+    };
+    let root_mark = heap.push_gc_root(map);
+    let res = (|| {
+        let k_set = heap.intern("set");
+        let builtin = heap.map_methods.get(&k_set).copied();
+        let proto = heap.protos.map_proto;
+        let adder = collection_adder(heap, invoker, map, proto, "set", builtin)?;
+        heap.add_entries_from_iterable(invoker, src, &mut |heap, invoker, k, v| {
+            if let Some(adder) = adder {
+                return invoker.invoke(heap, adder, map, &[k, v]).map(|_| ());
+            }
             let ck = heap.to_collection_key(k);
             let map = heap.get_map_mut(mid);
             if let Some(&slot) = map.index.get(&ck) {
@@ -3919,11 +3710,11 @@ fn builtin_map_ctor(
                 heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
             }
             Ok(())
-        });
-        heap.truncate_gc_roots(root_mark);
-        res?;
-    }
-    Ok(JsValue::from_map_id(mid))
+        })
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
+    Ok(map)
 }
 
 fn require_map(this_val: JsValue) -> JsResult<sje_value::MapId> {
@@ -4014,6 +3805,7 @@ fn map_clear(
 ) -> JsResult<JsValue> {
     let mid = require_map(this_val)?;
     let map = heap.get_map_mut(mid);
+    map.cleared_slots += map.entries.len();
     map.entries.clear();
     map.index.clear();
     map.len = 0;
@@ -4028,26 +3820,26 @@ fn map_for_each(
 ) -> JsResult<JsValue> {
     let mid = require_map(this_val)?;
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries: Vec<(JsValue, JsValue)> = heap
-        .get_map(mid)
-        .entries
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    let root_mark = heap.temp_roots_mark();
-    for &(k, v) in &entries {
-        heap.push_temp_root(k);
-        heap.push_temp_root(v);
+    if !heap.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "Map.prototype.forEach callback is not a function",
+        ));
     }
-    let res = (|| -> JsResult<()> {
-        for (k, v) in entries {
-            invoker.invoke(heap, cb, JsValue::UNDEFINED, &[v, k, this_val])?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // `idx` is an index into the spec's `[[MapData]]` list, so entries that the callback
+    // adds, also after `clear()`, are visited.
+    let mut idx: usize = 0;
+    loop {
+        let map = heap.get_map(mid);
+        let pos = idx.saturating_sub(map.cleared_slots);
+        let Some(&entry) = map.entries.get(pos) else {
+            break;
+        };
+        idx = map.cleared_slots + pos + 1;
+        if let Some((k, v)) = entry {
+            invoker.invoke(heap, cb, this_arg, &[v, k, this_val])?;
         }
-        Ok(())
-    })();
-    heap.truncate_temp_roots(root_mark);
-    res?;
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -4113,27 +3905,55 @@ fn builtin_set_ctor(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let sid = heap.alloc_set();
-    if let Some(&src) = args.first()
-        && !src.is_undefined()
-        && !src.is_null()
-    {
-        let root_mark = heap.push_gc_root(JsValue::from_set_id(sid));
-        let items_res = heap.collect_iterable(invoker, src);
-        heap.truncate_gc_roots(root_mark);
-        let items = items_res?;
-        for item in items {
-            let ck = heap.to_collection_key(item);
-            let set = heap.get_set_mut(sid);
-            if !set.index.contains_key(&ck) {
-                let slot = set.entries.len();
-                set.entries.push(Some(item));
-                set.index.insert(ck, slot);
-                set.len += 1;
-                heap.charge_heap(size_of::<Option<JsValue>>());
+    let set = JsValue::from_set_id(sid);
+    let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        return Ok(set);
+    };
+    let root_mark = heap.push_gc_root(set);
+    let res = (|| {
+        let k_add = heap.intern("add");
+        let builtin = heap.set_methods.get(&k_add).copied();
+        let proto = heap.protos.set_proto;
+        let Some(adder) = collection_adder(heap, invoker, set, proto, "add", builtin)? else {
+            // The built-in `add` runs no user code and the new set is not reachable from
+            // the iterator, so collecting the values first is not observable.
+            for item in heap.collect_iterable(invoker, src)? {
+                insert_set_value(heap, sid, item);
+            }
+            return Ok(());
+        };
+        let record = heap.get_iterator_record(invoker, src, false)?;
+        heap.push_temp_root(record.iterator);
+        if let Some(next) = record.next_method {
+            heap.push_temp_root(next);
+        }
+        while let (item, false) = heap.iterator_record_step(invoker, record)? {
+            let item_mark = heap.push_gc_root(item);
+            let added = invoker.invoke(heap, adder, set, &[item]);
+            heap.truncate_gc_roots(item_mark);
+            if let Err(err) = added {
+                heap.iterator_close_on_error(invoker, record.iterator, &err);
+                return Err(err);
             }
         }
+        Ok(())
+    })();
+    heap.truncate_gc_roots(root_mark);
+    res?;
+    Ok(set)
+}
+
+/// Appends `item` to the set `sid` unless the set has it.
+fn insert_set_value(heap: &mut Heap, sid: sje_value::SetId, item: JsValue) {
+    let ck = heap.to_collection_key(item);
+    let set = heap.get_set_mut(sid);
+    if !set.index.contains_key(&ck) {
+        let slot = set.entries.len();
+        set.entries.push(Some(item));
+        set.index.insert(ck, slot);
+        set.len += 1;
+        heap.charge_heap(size_of::<Option<JsValue>>());
     }
-    Ok(JsValue::from_set_id(sid))
 }
 
 fn require_set(this_val: JsValue) -> JsResult<sje_value::SetId> {
@@ -4218,22 +4038,26 @@ fn set_for_each(
 ) -> JsResult<JsValue> {
     let sid = require_set(this_val)?;
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let items: Vec<JsValue> = heap
-        .get_set(sid)
-        .entries
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    let root_mark = heap.push_gc_roots(&items);
-    let res = (|| -> JsResult<()> {
-        for v in items {
-            invoker.invoke(heap, cb, JsValue::UNDEFINED, &[v, v, this_val])?;
+    if !heap.is_callable_val(cb) {
+        return Err(JsError::type_error(
+            "Set.prototype.forEach callback is not a function",
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // `idx` is an index into the spec's `[[SetData]]` list, so elements that the callback
+    // adds, also after `clear()`, are visited.
+    let mut idx: usize = 0;
+    loop {
+        let set = heap.get_set(sid);
+        let pos = idx.saturating_sub(set.cleared_slots);
+        let Some(&entry) = set.entries.get(pos) else {
+            break;
+        };
+        idx = set.cleared_slots + pos + 1;
+        if let Some(v) = entry {
+            invoker.invoke(heap, cb, this_arg, &[v, v, this_val])?;
         }
-        Ok(())
-    })();
-    heap.truncate_gc_roots(root_mark);
-    res?;
+    }
     Ok(JsValue::UNDEFINED)
 }
 

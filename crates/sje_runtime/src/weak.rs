@@ -74,11 +74,14 @@ pub fn install_weak_builtins(heap: &mut Heap) {
             ("delete", 1, weak_map_delete),
         ],
     );
-    let wm_tag = JsValue::from_str_id(heap.intern("WeakMap"));
-    heap.set_object_symbol_prop(wm_proto, sym_tag, wm_tag);
+    crate::temporal::define_to_string_tag(heap, wm_proto, "WeakMap");
     let wm_ctor = heap.alloc_object();
-    let wm_fn = heap.register_native_fn("WeakMap", 0, weak_map_ctor);
-    heap.init_builtin_function(wm_ctor, NativeCallSlots::constructor(wm_fn), Some(wm_proto));
+    let wm_slots = NativeCallSlots {
+        call: heap.register_native_fn("WeakMap", 0, throw_ctor_requires_new),
+        construct: Some(heap.register_native_fn("WeakMap", 0, weak_map_ctor)),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(wm_ctor, wm_slots, Some(wm_proto));
     heap.set_global("WeakMap", JsValue::from_obj_id(wm_ctor));
 
     // --- WeakSet ---
@@ -91,11 +94,14 @@ pub fn install_weak_builtins(heap: &mut Heap) {
             ("delete", 1, weak_set_delete),
         ],
     );
-    let ws_tag = JsValue::from_str_id(heap.intern("WeakSet"));
-    heap.set_object_symbol_prop(ws_proto, sym_tag, ws_tag);
+    crate::temporal::define_to_string_tag(heap, ws_proto, "WeakSet");
     let ws_ctor = heap.alloc_object();
-    let ws_fn = heap.register_native_fn("WeakSet", 0, weak_set_ctor);
-    heap.init_builtin_function(ws_ctor, NativeCallSlots::constructor(ws_fn), Some(ws_proto));
+    let ws_slots = NativeCallSlots {
+        call: heap.register_native_fn("WeakSet", 0, throw_ctor_requires_new),
+        construct: Some(heap.register_native_fn("WeakSet", 0, weak_set_ctor)),
+        is_constructor: true,
+    };
+    heap.init_builtin_function(ws_ctor, ws_slots, Some(ws_proto));
     heap.set_global("WeakSet", JsValue::from_obj_id(ws_ctor));
 
     // --- WeakRef ---
@@ -129,6 +135,15 @@ fn install_method(
     func: crate::heap::NativeFn,
 ) {
     heap.install_method(obj, name, arity, func);
+}
+
+fn throw_ctor_requires_new(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    Err(JsError::type_error("Constructor requires 'new'"))
 }
 
 // --- WeakMap methods ---
