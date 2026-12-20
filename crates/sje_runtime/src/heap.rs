@@ -2299,36 +2299,77 @@ impl Heap {
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
     pub(crate) fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
-        let num_len = sje_value::i32_decimal_len(n);
         let sa = self.get_string(sa_id);
         let a_len = sa.len();
         let is_ascii = sa.is_ascii();
         let a_ptr = sa.as_bytes().as_ptr();
+        if a_len <= STRING_ARENA_MAX_LEN - 11 && a_len + 11 <= self.string_arena.cur_rem {
+            let dst = self.string_arena.cur_ptr;
+            // SAFETY: `a_ptr` points into a fixed owned/arena buffer disjoint from
+            // the unallocated arena tail `dst..dst.add(cur_rem)`. Because
+            // `a_len + 11 <= cur_rem`, `dst..dst.add(a_len + 11)` is non-null and
+            // writable within the current chunk, and `num_len` is in `1..=11`.
+            let (total, chunk_id, dst_nn) = unsafe {
+                copy_short_nonoverlapping(a_ptr, dst, a_len);
+                let num_out = &mut *dst.add(a_len).cast::<[MaybeUninit<u8>; 11]>();
+                let num_len = sje_value::write_i32_forward(n, num_out);
+                let total = a_len + num_len;
+                self.string_arena.cur_ptr = dst.add(total);
+                self.string_arena.cur_rem -= total;
+                self.string_arena.cur_live_count += 1;
+                self.string_arena.cur_live_bytes += total as u32;
+                (
+                    total,
+                    self.string_arena.cur_chunk_id,
+                    NonNull::new_unchecked(dst),
+                )
+            };
+            return self.alloc_arena_string_raw(JsString::from_arena(
+                dst_nn, total, chunk_id, is_ascii, false,
+            ));
+        }
+        // SAFETY: `a_ptr..a_ptr.add(a_len)` remains valid until the slow path finishes
+        // copying because no GC or arena compaction runs inside this call.
+        unsafe { self.alloc_concat_str_i32_slow(a_ptr, a_len, is_ascii, n) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn alloc_concat_str_i32_slow(
+        &mut self,
+        a_ptr: *const u8,
+        a_len: usize,
+        is_ascii: bool,
+        n: i32,
+    ) -> StrId {
+        let num_len = sje_value::i32_decimal_len(n);
         let total = a_len.checked_add(num_len).expect("string length overflow");
         if total <= STRING_ARENA_MAX_LEN {
             let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
-            // SAFETY: `a_ptr` points into a fixed owned/arena buffer disjoint from `dst`,
-            // and `dst..dst.add(total)` has `a_len + num_len` writable bytes.
+            // SAFETY: Caller guarantees `a_ptr` points into a fixed owned/arena buffer
+            // disjoint from `dst`, and `dst..dst.add(total)` has `a_len + num_len`
+            // writable bytes with `num_out.len() == i32_decimal_len(n)`.
             unsafe {
                 copy_short_nonoverlapping(a_ptr, dst.as_ptr(), a_len);
                 let num_out = core::slice::from_raw_parts_mut(
                     dst.as_ptr().add(a_len).cast::<MaybeUninit<u8>>(),
                     num_len,
                 );
-                sje_value::write_i32_exact(n, num_out);
+                sje_value::write_i32_exact_unchecked(n, num_out);
             }
             return self.alloc_arena_string_raw(JsString::from_arena(
                 dst, total, chunk_id, is_ascii, false,
             ));
         }
         let mut out = Vec::<u8>::with_capacity(total);
-        // SAFETY: `out` has capacity >= `total`, and both parts are valid UTF-8.
+        // SAFETY: `out` has capacity >= `total`, `num_out.len() == i32_decimal_len(n)`,
+        // and both parts are valid UTF-8.
         unsafe {
             let dst = out.as_mut_ptr();
             core::ptr::copy_nonoverlapping(a_ptr, dst, a_len);
             let num_out =
                 core::slice::from_raw_parts_mut(dst.add(a_len).cast::<MaybeUninit<u8>>(), num_len);
-            sje_value::write_i32_exact(n, num_out);
+            sje_value::write_i32_exact_unchecked(n, num_out);
             out.set_len(total);
             let s = String::from_utf8_unchecked(out);
             self.alloc_string_with_ascii(s, is_ascii)
@@ -2339,22 +2380,62 @@ impl Heap {
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
     pub(crate) fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
-        let num_len = sje_value::i32_decimal_len(n);
         let sb = self.get_string(sb_id);
         let b_len = sb.len();
         let is_ascii = sb.is_ascii();
         let b_ptr = sb.as_bytes().as_ptr();
+        if b_len <= STRING_ARENA_MAX_LEN - 11 && b_len + 11 <= self.string_arena.cur_rem {
+            let dst = self.string_arena.cur_ptr;
+            // SAFETY: `b_ptr` points into a fixed owned/arena buffer disjoint from
+            // the unallocated arena tail `dst..dst.add(cur_rem)`. Because
+            // `b_len + 11 <= cur_rem`, `dst..dst.add(b_len + 11)` is non-null and
+            // writable within the current chunk, and `num_len` is in `1..=11`.
+            let (total, chunk_id, dst_nn) = unsafe {
+                let num_out = &mut *dst.cast::<[MaybeUninit<u8>; 11]>();
+                let num_len = sje_value::write_i32_forward(n, num_out);
+                copy_short_nonoverlapping(b_ptr, dst.add(num_len), b_len);
+                let total = num_len + b_len;
+                self.string_arena.cur_ptr = dst.add(total);
+                self.string_arena.cur_rem -= total;
+                self.string_arena.cur_live_count += 1;
+                self.string_arena.cur_live_bytes += total as u32;
+                (
+                    total,
+                    self.string_arena.cur_chunk_id,
+                    NonNull::new_unchecked(dst),
+                )
+            };
+            return self.alloc_arena_string_raw(JsString::from_arena(
+                dst_nn, total, chunk_id, is_ascii, false,
+            ));
+        }
+        // SAFETY: `b_ptr..b_ptr.add(b_len)` remains valid until the slow path finishes
+        // copying because no GC or arena compaction runs inside this call.
+        unsafe { self.alloc_concat_i32_str_slow(n, b_ptr, b_len, is_ascii) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn alloc_concat_i32_str_slow(
+        &mut self,
+        n: i32,
+        b_ptr: *const u8,
+        b_len: usize,
+        is_ascii: bool,
+    ) -> StrId {
+        let num_len = sje_value::i32_decimal_len(n);
         let total = num_len.checked_add(b_len).expect("string length overflow");
         if total <= STRING_ARENA_MAX_LEN {
             let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
-            // SAFETY: `b_ptr` points into a fixed owned/arena buffer disjoint from `dst`,
-            // and `dst..dst.add(total)` has `num_len + b_len` writable bytes.
+            // SAFETY: Caller guarantees `b_ptr` points into a fixed owned/arena buffer
+            // disjoint from `dst`, and `dst..dst.add(total)` has `num_len + b_len`
+            // writable bytes with `num_out.len() == i32_decimal_len(n)`.
             unsafe {
                 let num_out = core::slice::from_raw_parts_mut(
                     dst.as_ptr().cast::<MaybeUninit<u8>>(),
                     num_len,
                 );
-                sje_value::write_i32_exact(n, num_out);
+                sje_value::write_i32_exact_unchecked(n, num_out);
                 copy_short_nonoverlapping(b_ptr, dst.as_ptr().add(num_len), b_len);
             }
             return self.alloc_arena_string_raw(JsString::from_arena(
@@ -2362,11 +2443,12 @@ impl Heap {
             ));
         }
         let mut out = Vec::<u8>::with_capacity(total);
-        // SAFETY: `out` has capacity >= `total`, and both parts are valid UTF-8.
+        // SAFETY: `out` has capacity >= `total`, `num_out.len() == i32_decimal_len(n)`,
+        // and both parts are valid UTF-8.
         unsafe {
             let dst = out.as_mut_ptr();
             let num_out = core::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), num_len);
-            sje_value::write_i32_exact(n, num_out);
+            sje_value::write_i32_exact_unchecked(n, num_out);
             core::ptr::copy_nonoverlapping(b_ptr, dst.add(num_len), b_len);
             out.set_len(total);
             let s = String::from_utf8_unchecked(out);

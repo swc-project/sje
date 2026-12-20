@@ -799,33 +799,30 @@ const DEC_DIGITS_LUT: &[u8; 200] = b"\
     6061626364656667686970717273747576777879\
     8081828384858687888990919293949596979899";
 
+const POW10_U32: [u32; 10] = [
+    0,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+];
+
 /// Returns the exact base-10 ASCII byte length of `n` (`1..=11`).
 #[inline(always)]
 pub fn i32_decimal_len(n: i32) -> usize {
     let neg = usize::from(n < 0);
     let v = n.unsigned_abs();
-    let digits = if v < 10 {
-        1
-    } else if v < 100 {
-        2
-    } else if v < 1_000 {
-        3
-    } else if v < 10_000 {
-        4
-    } else if v < 100_000 {
-        5
-    } else if v < 1_000_000 {
-        6
-    } else if v < 10_000_000 {
-        7
-    } else if v < 100_000_000 {
-        8
-    } else if v < 1_000_000_000 {
-        9
-    } else {
-        10
-    };
-    neg + digits
+    let bits = 32 - (v | 1).leading_zeros();
+    let t = ((bits * 1233) >> 12) as usize;
+    // SAFETY: `(v | 1).leading_zeros() <= 31`, so `1 <= bits <= 32` and
+    // `t = (bits * 1233) >> 12` is always in `0..=9`, within `POW10_U32`.
+    let pow10 = unsafe { *POW10_U32.get_unchecked(t) };
+    neg + t + usize::from(v >= pow10)
 }
 
 /// Writes the base-10 ASCII representation of `n` directly into `out`, which
@@ -836,20 +833,32 @@ pub fn i32_decimal_len(n: i32) -> usize {
 /// Panics if `out.len() != i32_decimal_len(n)`.
 #[inline(always)]
 pub fn write_i32_exact(n: i32, out: &mut [core::mem::MaybeUninit<u8>]) {
+    assert_eq!(out.len(), i32_decimal_len(n));
+    // SAFETY: The assertion above guarantees `out.len() == i32_decimal_len(n)`.
+    unsafe { write_i32_exact_unchecked(n, out) }
+}
+
+/// Writes the base-10 ASCII representation of `n` directly into `out`, which
+/// must have exact length `i32_decimal_len(n)`.
+///
+/// # Safety
+///
+/// The caller must ensure `out.len() == i32_decimal_len(n)`.
+#[inline(always)]
+pub unsafe fn write_i32_exact_unchecked(n: i32, out: &mut [core::mem::MaybeUninit<u8>]) {
     let mut pos = out.len();
-    assert_eq!(pos, i32_decimal_len(n));
+    debug_assert_eq!(pos, i32_decimal_len(n));
     let mut mag = n.unsigned_abs();
     let ptr = out.as_mut_ptr().cast::<u8>();
 
-    // SAFETY: `pos == i32_decimal_len(n)` guarantees every decrement stays in `0..out.len()`
-    // and every LUT index `rem..rem + 2` is in `0..200`.
+    // SAFETY: Caller guarantees `pos == i32_decimal_len(n)`, so every decrement
+    // stays in `0..out.len()` and every LUT slice `rem..rem + 2` is in `0..200`.
     unsafe {
         while mag >= 100 {
             let rem = ((mag % 100) * 2) as usize;
             mag /= 100;
             pos -= 2;
-            *ptr.add(pos) = *DEC_DIGITS_LUT.get_unchecked(rem);
-            *ptr.add(pos + 1) = *DEC_DIGITS_LUT.get_unchecked(rem + 1);
+            core::ptr::copy_nonoverlapping(DEC_DIGITS_LUT.as_ptr().add(rem), ptr.add(pos), 2);
         }
 
         if mag < 10 {
@@ -858,8 +867,7 @@ pub fn write_i32_exact(n: i32, out: &mut [core::mem::MaybeUninit<u8>]) {
         } else {
             let rem = (mag * 2) as usize;
             pos -= 2;
-            *ptr.add(pos) = *DEC_DIGITS_LUT.get_unchecked(rem);
-            *ptr.add(pos + 1) = *DEC_DIGITS_LUT.get_unchecked(rem + 1);
+            core::ptr::copy_nonoverlapping(DEC_DIGITS_LUT.as_ptr().add(rem), ptr.add(pos), 2);
         }
 
         if n < 0 {
@@ -868,6 +876,46 @@ pub fn write_i32_exact(n: i32, out: &mut [core::mem::MaybeUninit<u8>]) {
         }
     }
     debug_assert_eq!(pos, 0);
+}
+
+/// Writes the base-10 ASCII representation of `n` starting at `out[0]` and
+/// returns the exact number of bytes written (`1..=11`).
+#[inline(always)]
+pub fn write_i32_forward(n: i32, out: &mut [core::mem::MaybeUninit<u8>; 11]) -> usize {
+    let u = n as u32;
+    let dst = out.as_mut_ptr().cast::<u8>();
+    if u < 10_000 {
+        // SAFETY: `u < 10_000` implies `0 <= n < 10_000`, every LUT offset is
+        // in `0..=198`, and `dst` points to an 11-byte writable buffer (`>= 4`).
+        unsafe {
+            if u < 100 {
+                if u < 10 {
+                    *dst = b'0' + (u as u8);
+                    return 1;
+                }
+                let idx = (u * 2) as usize;
+                core::ptr::copy_nonoverlapping(DEC_DIGITS_LUT.as_ptr().add(idx), dst, 2);
+                return 2;
+            }
+            let q = u / 100;
+            let r = ((u - q * 100) * 2) as usize;
+            if q < 10 {
+                *dst = b'0' + (q as u8);
+                core::ptr::copy_nonoverlapping(DEC_DIGITS_LUT.as_ptr().add(r), dst.add(1), 2);
+                return 3;
+            }
+            let hi = (q * 2) as usize;
+            core::ptr::copy_nonoverlapping(DEC_DIGITS_LUT.as_ptr().add(hi), dst, 2);
+            core::ptr::copy_nonoverlapping(DEC_DIGITS_LUT.as_ptr().add(r), dst.add(2), 2);
+            return 4;
+        }
+    }
+    let len = i32_decimal_len(n);
+    // SAFETY: `len == i32_decimal_len(n)` is always in `1..=11 == out.len()`.
+    unsafe {
+        write_i32_exact_unchecked(n, out.get_unchecked_mut(..len));
+    }
+    len
 }
 
 /// Formats an `i32` into a caller-provided stack buffer in base 10 without allocating.
