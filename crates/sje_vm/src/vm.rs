@@ -676,23 +676,22 @@ fn reg_window(regs_vec: &mut [JsValue], base: usize) -> &mut [JsValue; REG_WINDO
 #[inline(never)]
 fn push_simple_regs_slow(
     regs_vec: &mut Vec<JsValue>,
-    regs_top: &mut usize,
+    regs_top: usize,
     caller_args_start: usize,
     copy_n: usize,
     num_regs: usize,
     init_regs: usize,
-) -> usize {
-    let new_base = *regs_top;
+) -> (usize, usize) {
+    let new_base = regs_top;
     let new_top = new_base + num_regs;
     ensure_regs_len(regs_vec, new_top);
-    *regs_top = new_top;
     if copy_n > 0 {
         regs_vec.copy_within(caller_args_start..caller_args_start + copy_n, new_base);
     }
     if init_regs > copy_n {
         regs_vec[new_base + copy_n..new_base + init_regs].fill(JsValue::UNDEFINED);
     }
-    new_base
+    (new_base, new_top)
 }
 
 #[inline(always)]
@@ -735,14 +734,15 @@ fn push_simple_regs<'a>(
             (new_base, win)
         }
     } else {
-        let base = push_simple_regs_slow(
+        let (base, next_top) = push_simple_regs_slow(
             regs_vec,
-            regs_top,
+            new_base,
             caller_args_start,
             copy_n,
             num_regs,
             init_regs,
         );
+        *regs_top = next_top;
         (base, reg_window(regs_vec, base))
     }
 }
@@ -754,6 +754,8 @@ enum FrameOutcome {
 }
 
 enum InnerExit {
+    Returned(JsValue),
+    Terminated,
     CallKnown {
         dst: u8,
         args_start: u8,
@@ -2617,6 +2619,31 @@ impl Vm {
         }
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
+        if heap.has_execution_limits() {
+            cold_path();
+            self.run_inner_limited(heap, min_depth)
+        } else {
+            self.run_inner_unlimited(heap, min_depth)
+        }
+    }
+
+    #[inline(never)]
+    fn run_inner_unlimited(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
+        self.run_inner::<false>(heap, min_depth)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_inner_limited(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
+        self.run_inner::<true>(heap, min_depth)
+    }
+
+    #[inline(always)]
+    fn run_inner<const HAS_LIMITS: bool>(
+        &mut self,
+        heap: &mut Heap,
+        min_depth: usize,
+    ) -> JsResult<FrameOutcome> {
         'frame: loop {
             self.sync_gc_epoch(heap);
             let mut frame_idx = self.frames.len() - 1;
@@ -2625,12 +2652,12 @@ impl Vm {
                 (f.proto_id as usize, f.base as usize, f.pc as usize)
             };
 
+            let mut regs_top = self.regs_top;
             let exit = {
                 let prepared = &self.prepared;
                 let frames = &mut self.frames;
                 let rare_frames = &mut self.rare_frames;
                 let regs_vec = &mut self.regs;
-                let regs_top = &mut self.regs_top;
                 let code_slice = prepared.packed_code[proto_id].as_slice();
                 assert!(pc < code_slice.len());
                 let mut code_ptr = code_slice.as_ptr();
@@ -2638,7 +2665,10 @@ impl Vm {
                 let mut regs: &mut [JsValue; REG_WINDOW] = reg_window(regs_vec, base);
 
                 loop {
-                    heap.before_instruction()?;
+                    if HAS_LIMITS && heap.before_instruction().is_err() {
+                        cold_path();
+                        break InnerExit::Terminated;
+                    }
                     debug_assert!(pc < prepared.packed_code[proto_id].len());
                     // SAFETY: `pc < packed_code[proto_id].len()` holds on entry
                     // (asserted above), across packed jumps (`target < code.len()`),
@@ -3308,7 +3338,10 @@ impl Vm {
                         OP_ARRAY_PUSH => {
                             if let Some(aid) = regs[instr.a() as usize].as_arr_id() {
                                 let v = regs[instr.b() as usize];
-                                heap.charge_array_growth(1)?;
+                                if HAS_LIMITS && heap.charge_array_growth(1).is_err() {
+                                    cold_path();
+                                    break InnerExit::Terminated;
+                                }
                                 heap.get_array_mut(aid).elements.push(v);
                                 heap.sync_array_view(aid);
                             }
@@ -3406,8 +3439,25 @@ impl Vm {
                                 if i < arr.elements.len() {
                                     arr.elements[i] = v;
                                 } else if arr.length_writable {
-                                    heap.resize_array_elements(aid, i + 1)?;
-                                    heap.get_array_mut(aid).elements[i] = v;
+                                    if i >= sje_runtime::heap::MAX_DENSE_ARRAY_LENGTH {
+                                        cold_path();
+                                        break InnerExit::Slow((pc - 1) as u32);
+                                    }
+                                    if HAS_LIMITS {
+                                        if heap.resize_array_elements(aid, i + 1).is_err() {
+                                            cold_path();
+                                            break InnerExit::Terminated;
+                                        }
+                                        heap.get_array_mut(aid).elements[i] = v;
+                                    } else {
+                                        if i == arr.elements.len() {
+                                            arr.elements.push(v);
+                                        } else {
+                                            arr.elements.resize(i + 1, JsValue::EMPTY);
+                                            arr.elements[i] = v;
+                                        }
+                                        heap.sync_array_view(aid);
+                                    }
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
                                 }
@@ -3434,10 +3484,13 @@ impl Vm {
                                 let d = instr.d();
                                 let num_regs = (d & 0xffff) as usize;
                                 let init_regs = (d >> 16) as usize;
-                                heap.before_push_frame(frames.len())?;
+                                if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
+                                    cold_path();
+                                    break InnerExit::Terminated;
+                                }
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
-                                    regs_top,
+                                    &mut regs_top,
                                     caller_args_start,
                                     copy_n,
                                     num_regs,
@@ -3476,10 +3529,13 @@ impl Vm {
                                 let caller_args_start = base + instr.b() as usize;
                                 let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = (instr.c() as usize).min(meta.arity as usize);
-                                heap.before_push_frame(frames.len())?;
+                                if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
+                                    cold_path();
+                                    break InnerExit::Terminated;
+                                }
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
-                                    regs_top,
+                                    &mut regs_top,
                                     caller_args_start,
                                     copy_n,
                                     meta.num_regs as usize,
@@ -3538,10 +3594,13 @@ impl Vm {
                                     let caller_args_start = base + instr.c() as usize;
                                     let ret_dst = (base + instr.a() as usize) as u32;
                                     let copy_n = (instr.d() as usize).min(meta.arity as usize);
-                                    heap.before_push_frame(frames.len())?;
+                                    if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
+                                        cold_path();
+                                        break InnerExit::Terminated;
+                                    }
                                     let (new_base, new_regs) = push_simple_regs(
                                         regs_vec,
-                                        regs_top,
+                                        &mut regs_top,
                                         caller_args_start,
                                         copy_n,
                                         meta.num_regs as usize,
@@ -3625,7 +3684,7 @@ impl Vm {
                             };
                             // SAFETY: `CallFrame: Copy` (no Drop) and `frame_idx < frames.len()`.
                             unsafe { frames.set_len(frame_idx) };
-                            *regs_top = finished_base as usize;
+                            regs_top = finished_base as usize;
                             if (finished_rare_idx & finished_construct_obj) != NONE_U32 {
                                 cold_path();
                                 if finished_rare_idx != NONE_U32 {
@@ -3662,7 +3721,7 @@ impl Vm {
                                 }
                             }
                             if frame_idx <= min_depth {
-                                return Ok(FrameOutcome::Returned(ret_val));
+                                break InnerExit::Returned(ret_val);
                             }
                             if finished_ret_dst != NONE_U32 {
                                 debug_assert!((finished_ret_dst as usize) < regs_vec.len());
@@ -3852,8 +3911,16 @@ impl Vm {
                     }
                 }
             };
+            self.regs_top = regs_top;
 
             match exit {
+                InnerExit::Returned(ret_val) => return Ok(FrameOutcome::Returned(ret_val)),
+                InnerExit::Terminated => {
+                    cold_path();
+                    debug_assert!(HAS_LIMITS);
+                    heap.check_execution()?;
+                    unreachable!("terminated inner exit without termination reason");
+                }
                 InnerExit::DerivedReturnTypeError => {
                     cold_path();
                     let err = JsError::type_error(
