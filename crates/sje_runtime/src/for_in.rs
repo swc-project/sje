@@ -1,0 +1,284 @@
+//! Key enumeration of `for-in` statements (ECMA-262 14.7.5.9
+//! `EnumerateObjectProperties`).
+
+use rustc_hash::FxHashSet;
+use sje_value::{ArrId, JsValue, ObjId, StrId};
+
+use crate::{
+    error::JsResult,
+    exotic::ExoticObject,
+    heap::{Heap, JsInvoker, PropKey},
+    proxy_reflect::parse_canonical_array_index,
+};
+
+impl Heap {
+    /// Returns an array of the keys that a `for-in` statement over `target` visits.
+    ///
+    /// The array holds the enumerable own string keys of `target` (array indices in
+    /// ascending order, then the other keys in creation order), and then the
+    /// enumerable string keys of each object on its prototype chain. A key is listed
+    /// once, and a key of a prototype is not listed when an object before it on the
+    /// chain has an own property with that key, even a non-enumerable one.
+    ///
+    /// A `Proxy` on the chain is enumerated with its `ownKeys`,
+    /// `getOwnPropertyDescriptor`, and `getPrototypeOf` traps.
+    pub fn for_in_keys(&mut self, invoker: &mut dyn JsInvoker, target: JsValue) -> JsResult<ArrId> {
+        let keys = match self.for_in_own_keys_fast(target) {
+            Some(keys) => keys,
+            None => self.for_in_keys_slow(invoker, target)?,
+        };
+        Ok(self.alloc_array(keys))
+    }
+
+    /// Returns the `for-in` keys of a plain object or array `target` when no object
+    /// on its prototype chain has an enumerable string key, or `None` when the
+    /// general algorithm must run.
+    fn for_in_own_keys_fast(&mut self, target: JsValue) -> Option<Vec<JsValue>> {
+        if target.is_nullish() {
+            return Some(Vec::new());
+        }
+        if let Some(oid) = target.as_obj_id() {
+            let obj = self.get_object(oid);
+            if matches!(obj.exotic(), Some(ExoticObject::Proxy(_))) {
+                return None;
+            }
+            let exotic = obj.has_exotic();
+            if !self.for_in_chain_is_empty(obj.prototype) {
+                return None;
+            }
+            if exotic {
+                // `TypedArray` and `String` objects list their indices first.
+                let keys = self.object_own_keys_mut(oid);
+                return Some(keys.into_iter().map(JsValue::from_str_id).collect());
+            }
+            let mut keys = self.ordinary_enumerable_keys(oid);
+            self.sort_index_keys_first(&mut keys);
+            return Some(keys);
+        }
+        let aid = target.as_arr_id()?;
+        if !self.for_in_chain_is_empty(Some(self.protos.array_proto)) {
+            return None;
+        }
+        let arr = self.get_array(aid);
+        let len = arr.elements.len();
+        let extra = arr.extra_props;
+        // Index properties in `extra` (accessors, holes, or changed attributes)
+        // override the elements.
+        let overrides = extra.is_some_and(|extra| {
+            self.object_own_all_keys(extra)
+                .into_iter()
+                .any(|k| parse_canonical_array_index(self.get_str(k)).is_some_and(|i| i < len))
+        });
+        let mut keys = Vec::with_capacity(len);
+        for i in 0..len {
+            if overrides && let Some(extra) = extra {
+                let key = self.intern(&i.to_string());
+                match self.get_own_prop_attrs(extra, PropKey::Str(key)) {
+                    Some(attrs) if !attrs.enumerable => continue,
+                    None if self.get_array(aid).elements[i].is_empty() => continue,
+                    _ => keys.push(JsValue::from_str_id(key)),
+                }
+            } else if !self.get_array(aid).elements[i].is_empty() {
+                keys.push(JsValue::from_str_id(self.alloc_string(i.to_string())));
+            }
+        }
+        let Some(extra) = extra else {
+            return Some(keys);
+        };
+        let mut others = self.ordinary_enumerable_keys(extra);
+        others.retain(|k| {
+            k.as_str_id()
+                .and_then(|k| parse_canonical_array_index(self.get_str(k)))
+                .is_none_or(|i| i >= len)
+        });
+        self.sort_index_keys_first(&mut others);
+        keys.extend(others);
+        Some(keys)
+    }
+
+    /// Returns `true` if no object on the prototype chain that starts at `proto` has
+    /// an enumerable string key and none of them is a `Proxy`.
+    fn for_in_chain_is_empty(&mut self, mut proto: Option<ObjId>) -> bool {
+        while let Some(oid) = proto {
+            let obj = self.get_object(oid);
+            let (shape_id, has_dict, next) = (obj.shape_id, obj.has_dict(), obj.prototype);
+            // Adding a key changes the shape, and changing the attributes of a key
+            // bumps `proto_set_version`.
+            let version = self.proto_set_version;
+            let cached = !has_dict && self.for_in_empty_protos.contains(&(oid, shape_id, version));
+            if !cached {
+                if !self.for_in_proto_is_empty(oid) {
+                    return false;
+                }
+                if !has_dict {
+                    let slot = self.for_in_empty_protos_next;
+                    self.for_in_empty_protos[slot] = (oid, shape_id, version);
+                    self.for_in_empty_protos_next = (slot + 1) % self.for_in_empty_protos.len();
+                }
+            }
+            proto = next;
+        }
+        true
+    }
+
+    /// Returns `true` if `oid` has no enumerable string key and is not a `Proxy`.
+    fn for_in_proto_is_empty(&self, oid: ObjId) -> bool {
+        let obj = self.get_object(oid);
+        if let Some(exotic) = obj.exotic() {
+            // Other exotic objects can have keys that are not in their shape.
+            let ExoticObject::PrimitiveWrapper(prim) = exotic else {
+                return false;
+            };
+            if prim
+                .as_str_id()
+                .is_some_and(|sid| self.get_string(sid).utf16_len() != 0)
+            {
+                return false;
+            }
+        }
+        let keys = match obj.rare().and_then(|r| r.dict_order.as_ref()) {
+            Some(order) => order.as_slice(),
+            None => self.shapes.get(obj.shape_id).keys.as_slice(),
+        };
+        if keys.is_empty() {
+            return true;
+        }
+        let Some(attrs) = obj.attrs() else {
+            return false;
+        };
+        keys.iter()
+            .all(|&k| attrs.get(&PropKey::Str(k)).is_some_and(|a| !a.enumerable))
+    }
+
+    /// Runs `EnumerateObjectProperties` on `target` with the internal methods of each
+    /// object on its prototype chain.
+    fn for_in_keys_slow(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        target: JsValue,
+    ) -> JsResult<Vec<JsValue>> {
+        let root_mark = self.temp_roots_mark();
+        let res = (|| -> JsResult<Vec<JsValue>> {
+            let mut cur = if target.is_object_like() {
+                target
+            } else if target.is_string() {
+                self.to_object(target)?
+            } else {
+                // A wrapper of another primitive has no own enumerable keys.
+                match self.primitive_wrapper_proto(target) {
+                    Some(proto) => JsValue::from_obj_id(proto),
+                    None => return Ok(Vec::new()),
+                }
+            };
+            let mut out = Vec::new();
+            let mut visited: FxHashSet<StrId> = FxHashSet::default();
+            while cur.is_object_like() {
+                self.push_temp_root(cur);
+                let proxy = cur.as_obj_id().filter(|&oid| self.is_proxy_obj(oid));
+                let mut keys: Vec<StrId> = self
+                    .own_property_keys_val(invoker, cur)?
+                    .into_iter()
+                    .filter_map(|k| match k {
+                        PropKey::Str(s) => Some(s),
+                        PropKey::Sym(_) => None,
+                    })
+                    .collect();
+                for &k in &keys {
+                    self.push_temp_root(JsValue::from_str_id(k));
+                }
+                if proxy.is_none() {
+                    self.sort_index_keys_first(&mut keys);
+                }
+                for key in keys {
+                    if visited.contains(&key) {
+                        continue;
+                    }
+                    let enumerable = if proxy.is_some() {
+                        self.get_own_property_val(invoker, cur, PropKey::Str(key))?
+                            .map(|desc| desc.enumerable == Some(true))
+                    } else {
+                        self.get_own_prop_attrs_val(cur, PropKey::Str(key))
+                            .map(|attrs| attrs.enumerable)
+                    };
+                    let Some(enumerable) = enumerable else {
+                        continue;
+                    };
+                    visited.insert(key);
+                    if enumerable {
+                        out.push(JsValue::from_str_id(key));
+                    }
+                }
+                cur = self.get_prototype_of_val(invoker, cur)?;
+            }
+            Ok(out)
+        })();
+        self.truncate_temp_roots(root_mark);
+        res
+    }
+
+    /// Returns the enumerable own string keys of the ordinary object `oid` in creation
+    /// order.
+    fn ordinary_enumerable_keys(&self, oid: ObjId) -> Vec<JsValue> {
+        let obj = self.get_object(oid);
+        let keys = match obj.rare().and_then(|r| r.dict_order.as_ref()) {
+            Some(order) => order.as_slice(),
+            None => self.shapes.get(obj.shape_id).keys.as_slice(),
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        match obj.attrs() {
+            None => out.extend(keys.iter().map(|&k| JsValue::from_str_id(k))),
+            Some(attrs) => {
+                for &k in keys {
+                    if attrs.get(&PropKey::Str(k)).is_none_or(|a| a.enumerable) {
+                        out.push(JsValue::from_str_id(k));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Moves the array index keys of `keys` to the front in ascending order and keeps
+    /// the order of the other keys (ECMA-262 10.1.11.1 `OrdinaryOwnPropertyKeys`).
+    fn sort_index_keys_first<K: Copy + KeyStr>(&self, keys: &mut [K]) {
+        let index = |k: K| parse_canonical_array_index(self.get_str(k.str_id()));
+        let mut last_index = None;
+        let mut seen_other = false;
+        let sorted = keys.iter().all(|&k| match index(k) {
+            // An index after another key or after a larger index is out of order.
+            Some(i) => {
+                let in_order = !seen_other && last_index.is_none_or(|last| last < i);
+                last_index = Some(i);
+                in_order
+            }
+            None => {
+                seen_other = true;
+                true
+            }
+        });
+        if sorted {
+            return;
+        }
+        keys.sort_by_cached_key(|&k| match index(k) {
+            Some(i) => (false, i),
+            None => (true, 0),
+        });
+    }
+}
+
+/// A key that [`Heap::sort_index_keys_first`] sorts.
+trait KeyStr {
+    fn str_id(self) -> StrId;
+}
+
+impl KeyStr for StrId {
+    fn str_id(self) -> StrId {
+        self
+    }
+}
+
+impl KeyStr for JsValue {
+    fn str_id(self) -> StrId {
+        self.as_str_id().expect("a for-in key is a string")
+    }
+}

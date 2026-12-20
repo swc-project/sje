@@ -1526,6 +1526,55 @@ mod tests {
     }
 
     #[test]
+    fn for_in_enumeration() {
+        let keys = |src: &str| run_js(&format!("const ks = []; {src}\nks.join();"));
+
+        let out = keys(
+            "function F() { this.a = 1; } F.prototype.b = 2; for (const k in new F()) ks.push(k);",
+        );
+        assert_eq!(out, "a,b");
+
+        let out = keys(
+            "const o = Object.create({ a: 1, b: 2 }); Object.defineProperty(o, 'a', { value: 3 }); for (const k in o) ks.push(k);",
+        );
+        assert_eq!(out, "b");
+
+        let out =
+            keys("const o = Object.create({ a: 1 }); o.a = 2; for (const k in o) ks.push(k);");
+        assert_eq!(out, "a");
+
+        let out = keys("const o = { b: 1 }; o[1] = 1; o[0] = 1; for (const k in o) ks.push(k);");
+        assert_eq!(out, "0,1,b");
+
+        let out = keys(
+            "const o = Object.create({ [Symbol()]: 1, s: 1 }); for (const k in o) ks.push(k);",
+        );
+        assert_eq!(out, "s");
+
+        let out = keys("const a = [1, 2]; a.x = 1; for (const k in a) ks.push(k);");
+        assert_eq!(out, "0,1,x");
+
+        let out = keys(
+            "Array.prototype.x = 1; for (const k in [1]) ks.push(k); delete Array.prototype.x;",
+        );
+        assert_eq!(out, "0,x");
+
+        let out = keys("for (const k in 'ab') ks.push(k);");
+        assert_eq!(out, "0,1");
+
+        let out = keys("function f() {} f.x = 1; for (const k in f) ks.push(k);");
+        assert_eq!(out, "x");
+
+        let out = keys(
+            "const p = new Proxy({ a: 1 }, { ownKeys: () => ['a', 'b'], getOwnPropertyDescriptor: (t, k) => ({ value: 1, enumerable: k === 'b', configurable: true }) }); for (const k in Object.create(p)) ks.push(k);",
+        );
+        assert_eq!(out, "b");
+
+        let out = keys("for (const k in null) ks.push(k); for (const k in 1) ks.push(k);");
+        assert_eq!(out, "");
+    }
+
+    #[test]
     fn control_flow_scoping_and_operators() {
         let out = run_js(
             "let log = ''; function f() { try { log += 't'; return 1; } finally { log += 'f'; } }\n[f(), log].join(',');",

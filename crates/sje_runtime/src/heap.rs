@@ -1633,6 +1633,11 @@ pub struct Heap {
     /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
     /// GC runs (preventing recycled `ObjId` false hits).
     pub proto_set_version: u64,
+    /// Prototypes without enumerable string keys that `for-in` statements found
+    /// recently, each with its shape ID and the [`Heap::proto_set_version`] at that
+    /// time. A changed shape, version, or dictionary mode makes an entry stale.
+    pub(crate) for_in_empty_protos: [(ObjId, u32, u64); 4],
+    pub(crate) for_in_empty_protos_next: usize,
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
@@ -1921,6 +1926,8 @@ impl Heap {
             globals: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
+            for_in_empty_protos: [(ObjId(0), 0, 0); 4],
+            for_in_empty_protos_next: 0,
             array_methods: FxHashMap::default(),
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),

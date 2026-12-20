@@ -1160,6 +1160,21 @@ mod tests {
     }
 
     #[test]
+    fn for_in_parity() {
+        let (vm, aot) = run_both_all_native(
+            "function keys(o) { const ks = []; for (const k in o) ks.push(k); return ks.join(); }\nfunction F() { this.a = 1; } F.prototype.b = 2;\n[keys(new F()), keys([1, 2]), keys('ab')].join('|');",
+        );
+        assert_eq!(vm, "a,b|0,1|0,1");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot(
+            "function f(o) { for (const k in o); }\nf(new Proxy({}, { ownKeys() { throw 42; } }));",
+        )
+        .unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v == JsValue::from_i32(42)));
+    }
+
+    #[test]
     fn native_dispatch_parity() {
         let (vm, aot) = run_both_all_native(
             "function Point(x, y) { this.x = x; this.y = y; }\nPoint.prototype.add = function(o) { return new Point(this.x + o.x, this.y + o.y); };\nlet p = new Point(1, 2); const step = new Point(3, 4); for (let i = 0; i < 5; i++) p = p.add(step); [p.x, p.y, p instanceof Point].join(',');",

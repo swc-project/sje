@@ -137,6 +137,7 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::ToPropKey { .. }
             | Instr::ToElemKey { .. }
             | Instr::DeleteElem { .. }
+            | Instr::ObjectKeys { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
             | Instr::DirectEval { .. }
@@ -8452,8 +8453,11 @@ fn lower_function(
             Instr::ObjectKeys { dst, obj } => {
                 let h = refs.helper(b.func, Helper::ObjectKeys)?;
                 let o = b.use_var(vars[obj as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, o]);
-                b.def_var(vars[dst as usize], b.inst_results(call)[0]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+                b.def_var(vars[dst as usize], res);
             }
             Instr::SetProto { obj, proto: p_reg } => {
                 let h = refs.helper(b.func, Helper::SetProto)?;

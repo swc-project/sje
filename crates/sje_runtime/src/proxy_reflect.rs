@@ -1824,7 +1824,7 @@ impl Heap {
     }
 
     /// Runs `[[OwnPropertyKeys]]` on the object `target`.
-    fn own_property_keys_val(
+    pub(crate) fn own_property_keys_val(
         &mut self,
         invoker: &mut dyn JsInvoker,
         target: JsValue,
@@ -1841,7 +1841,7 @@ impl Heap {
     /// has no own property `key`.
     ///
     /// The returned values are not rooted; root them before the next allocation.
-    fn get_own_property_val(
+    pub(crate) fn get_own_property_val(
         &mut self,
         invoker: &mut dyn JsInvoker,
         target: JsValue,

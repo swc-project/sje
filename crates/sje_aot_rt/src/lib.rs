@@ -1395,27 +1395,10 @@ unsafe extern "C" fn sje_rt_delete_elem(ctx: *mut AotContext, obj: u64, key: u64
 unsafe extern "C" fn sje_rt_object_keys(ctx: *mut AotContext, obj: u64) -> u64 {
     unsafe {
         let heap = (*ctx).heap();
-        let target = v(obj);
-        let keys: Vec<JsValue> = if let Some(oid) = target.as_obj_id() {
-            heap.object_own_keys_mut(oid)
-                .into_iter()
-                .map(JsValue::from_str_id)
-                .collect()
-        } else if let Some(aid) = target.as_arr_id() {
-            let len = heap.get_array(aid).elements.len();
-            (0..len)
-                .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-                .collect()
-        } else {
-            heap.extra_props_enumerable_keys(target)
-                .unwrap_or_default()
-                .into_iter()
-                .map(JsValue::from_str_id)
-                .collect()
-        };
-        let id = heap.alloc_array(keys);
-        (*ctx).fast_arrays_ptr = heap.fast_arrays.as_ptr();
-        JsValue::from_arr_id(id).raw_bits()
+        let vm = (*ctx).vm();
+        let res = heap.for_in_keys(vm, v(obj)).map(JsValue::from_arr_id);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 
