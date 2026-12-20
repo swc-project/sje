@@ -223,6 +223,15 @@ fn fast_prefilter_script<B>(ast: &Ast<'_, B>) -> Option<usize> {
     Some(fn_count)
 }
 
+/// How the code of a function references its implicit `arguments` object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentsUse {
+    /// Only the code of the function itself references it.
+    Direct,
+    /// An arrow function in the function references it.
+    InArrow,
+}
+
 #[derive(Clone, Copy)]
 enum FastFnBody<B> {
     Block(FunctionBody<B>),
@@ -368,6 +377,7 @@ fn compile_with_source_type(
                 ctx.set_eval_context(eval_ctx);
                 ctx.compile_program(ast.root_program())
                     .ok()
+                    .filter(|()| !ctx.fast_arrow_arguments)
                     .map(|()| ctx.finish())
             });
             if let Some(module) = fast_result {
@@ -1855,9 +1865,12 @@ struct ModuleCompiler<'a, 's, B> {
     /// Name nodes of function declarations already instantiated at the start of their
     /// block, which their statement only re-evaluates for Annex B.3.2.
     hoisted_block_fns: FxHashSet<NodeId>,
-    /// The indices of the function scopes whose code references the implicit `arguments`
-    /// object of the function. They are collected on first use.
-    arguments_fn_scopes: Option<FxHashSet<usize>>,
+    /// The [`ArgumentsUse`] of each function scope index whose code references the implicit
+    /// `arguments` object of the function. It is collected on first use.
+    arguments_fn_scopes: Option<FxHashMap<usize, ArgumentsUse>>,
+    /// Whether the fast path compiled a reference to `arguments` in an arrow function,
+    /// which needs the full path.
+    fast_arrow_arguments: bool,
     /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
     is_eval: bool,
     /// Whether this compilation unit is eval code that keeps its `var` and function bindings
@@ -1928,6 +1941,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
             arguments_fn_scopes: None,
+            fast_arrow_arguments: false,
             is_eval: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
@@ -1987,6 +2001,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
             arguments_fn_scopes: None,
+            fast_arrow_arguments: false,
             is_eval: false,
             eval_in_function: false,
             eval_has_nested_eval: false,
@@ -2652,7 +2667,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if fn_idx == 0 || (name == "arguments" && !self.cur().is_arrow) {
             return None;
         }
-        self.resolve_upvalue_at(fn_idx, name).map(|(s, _)| s)
+        let storage = self.resolve_upvalue_at(fn_idx, name).map(|(s, _)| s);
+        if storage.is_none() && name == "arguments" && self.is_fast() {
+            // The arrow function can use the arguments object of an enclosing function,
+            // which only the full path finds.
+            self.fast_arrow_arguments = true;
+        }
+        storage
     }
 
     fn resolve_variable_at_with_name(
@@ -3067,7 +3088,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if name == "arguments" && !self.cur().is_arrow && !self.cur().is_top_level {
                     self.cur_mut().uses_arguments = true;
                     self.cur_mut().emit(Instr::LoadArguments { dst });
-                } else if !self.imported_bindings.is_empty()
+                    return;
+                }
+                if !self.imported_bindings.is_empty()
                     && let Some((ns_var, exp_name)) = self.imported_bindings.get(name).cloned()
                 {
                     self.emit_load_lexical_var(dst, &ns_var);
@@ -6586,7 +6609,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             name_str,
             params,
             func.body(self.ast),
-            None,
+            func.node_id().into_raw(),
             is_arrow,
             is_generator,
             is_async,
@@ -6620,7 +6643,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match self.ast.arrow_function_body_data(arrow.body(self.ast)) {
             ArrowFunctionBodyData::FunctionBody(body) => {
                 self.compile_callable_body(
-                    proto_id, name_str, params, body, None, true, false, is_async,
+                    proto_id,
+                    name_str,
+                    params,
+                    body,
+                    arrow.node_id().into_raw(),
+                    true,
+                    false,
+                    is_async,
                 )?;
             }
             ArrowFunctionBodyData::Expr(expr) => {
@@ -6637,7 +6667,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         name_str: u32,
         params: FormalParameters<B>,
         body: FunctionBody<B>,
-        _expr_body: Option<Expr<B>>,
+        fn_node: NodeId,
         is_arrow: bool,
         is_generator: bool,
         is_async: bool,
@@ -6653,6 +6683,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 name_str,
                 params,
                 body,
+                fn_node,
                 is_arrow,
                 is_generator,
                 is_async,
@@ -6666,6 +6697,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             name_str,
             params,
             body,
+            fn_node,
             is_arrow,
             is_generator,
             is_async,
@@ -6685,6 +6717,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     name_str,
                     params,
                     body,
+                    fn_node,
                     is_arrow,
                     is_generator,
                     is_async,
@@ -6706,6 +6739,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         name_str: u32,
         params: FormalParameters<B>,
         body: FunctionBody<B>,
+        fn_node: NodeId,
         is_arrow: bool,
         is_generator: bool,
         is_async: bool,
@@ -6733,19 +6767,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // simple parameter list has a mapped arguments object.
         let mapped_arguments =
             !is_arrow && !self.cur().strict && !has_rest && self.has_simple_params(items);
+        let arguments_use = if is_arrow {
+            None
+        } else {
+            self.arguments_use(fn_node)
+        };
         if mapped_arguments {
             self.cur_mut().mapped_arguments = true;
-            if let Some(first) = items.iter().next() {
-                let first = self.ast.get_node_in_sub_range(first);
-                if let FormalParameterItemData::FormalParameter(fp) =
-                    self.ast.formal_parameter_item_data(first)
-                    && let FormalParameterPatternData::BindingIdentifier(ident) =
-                        self.ast.formal_parameter_pattern_data(fp.pattern(self.ast))
-                    && self.function_references_arguments(ident.node_id().into_raw())
-                {
-                    self.cur_mut().param_cells_for_arguments = true;
-                }
-            }
+            self.cur_mut().param_cells_for_arguments = arguments_use.is_some();
+        }
+        if arguments_use == Some(ArgumentsUse::InArrow) {
+            // An arrow function uses the arguments object of its enclosing function, so
+            // the function keeps the object in a local cell named `arguments`, which the
+            // arrow function captures. The parameters can contain such an arrow function.
+            let storage = self
+                .cur_mut()
+                .declare_local(Cow::Borrowed("arguments"), true);
+            let save = self.cur().next_reg;
+            let tmp = self.cur_mut().alloc_reg();
+            self.cur_mut().uses_arguments = true;
+            self.cur_mut().emit(Instr::LoadArguments { dst: tmp });
+            self.emit_store_storage(storage, tmp);
+            self.cur_mut().next_reg = save;
         }
 
         self.bind_formal_params(items, rest)?;
@@ -6869,40 +6912,52 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         })
     }
 
-    /// Whether the function that declares the parameter `param` references its implicit
-    /// `arguments` object, directly or in a nested arrow function. Always `false` on the
+    /// Returns how the code of the non-arrow function `fn_node` references the implicit
+    /// `arguments` object of the function, or `None` if it does not. Always `None` on the
     /// fast path.
-    fn function_references_arguments(&mut self, param: NodeId) -> bool {
+    fn arguments_use(&mut self, fn_node: NodeId) -> Option<ArgumentsUse> {
         let SemanticData::Full {
             semantic, raw_ast, ..
         } = &self.semantic
         else {
-            return false;
+            return None;
         };
-        let function_scope = |mut scope: swc_next_ecma_ast::ScopeId| loop {
-            let s = semantic.scope(scope);
-            if s.flags.arguments_barrier {
-                return Some(scope.index());
-            }
-            scope = s.parent?;
-        };
-        let Some(scope) = semantic
-            .symbol_of(param)
-            .and_then(|sym| function_scope(semantic.scope_of_symbol(sym)))
-        else {
-            return true;
-        };
+        let scope = semantic.scope_of(fn_node)?.index();
         let scopes = self.arguments_fn_scopes.get_or_insert_with(|| {
-            semantic
-                .iter_references()
-                .filter(|entry| {
-                    entry.reference.symbol.is_none()
-                        && raw_ast.get_utf8(entry.reference.name) == "arguments"
-                })
-                .filter_map(|entry| function_scope(entry.reference.scope))
-                .collect()
+            let mut scopes = FxHashMap::default();
+            for entry in semantic.iter_references() {
+                let reference = entry.reference;
+                if reference.symbol.is_some() || raw_ast.get_utf8(reference.name) != "arguments" {
+                    continue;
+                }
+                // Find the nearest function that has an arguments object. The functions
+                // between the reference and it are arrow functions.
+                let mut cur = reference.scope;
+                let mut in_arrow = false;
+                loop {
+                    let s = semantic.scope(cur);
+                    if s.flags.arguments_barrier {
+                        let use_kind = if in_arrow {
+                            ArgumentsUse::InArrow
+                        } else {
+                            ArgumentsUse::Direct
+                        };
+                        let entry = scopes.entry(cur.index()).or_insert(use_kind);
+                        if in_arrow {
+                            *entry = ArgumentsUse::InArrow;
+                        }
+                        break;
+                    }
+                    in_arrow |= s.kind == ScopeKind::Function;
+                    let Some(parent) = s.parent else {
+                        break;
+                    };
+                    cur = parent;
+                }
+            }
+            scopes
         });
-        scopes.contains(&scope)
+        scopes.get(&scope).copied()
     }
 
     /// Returns whether `directives` contain a Use Strict Directive.

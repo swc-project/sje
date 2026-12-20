@@ -892,6 +892,16 @@ mod tests {
             "Object.getOwnPropertyDescriptor((function () { return arguments; })(), Symbol.iterator).enumerable",
         );
         assert_eq!(result, "false");
+
+        let result = run_js("(function () { return (() => arguments[0])(); })(1)");
+        assert_eq!(result, "1");
+
+        let result = run_js("(function () { return () => typeof arguments; })()()");
+        assert_eq!(result, "object");
+
+        let result =
+            run_js("(function (a) { const g = () => arguments; a = 2; return g()[0]; })(1)");
+        assert_eq!(result, "2");
     }
 
     #[test]
