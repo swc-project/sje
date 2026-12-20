@@ -118,3 +118,23 @@ fn local_date_fields() {
     );
     assert_eq!(result, "1");
 }
+
+#[test]
+fn unhandled_rejections() {
+    let run = |src: &str| Command::new(SJE).args(["-e", src]).output().unwrap();
+
+    let out = run("async function main(){ await null; throw new Error('fail') } main()");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("fail"));
+
+    let out = run("Promise.reject(new Error('rejected'))");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("rejected"));
+
+    let out = run("const p=Promise.reject(1); queueMicrotask(() => p.catch(console.log))");
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "1\n");
+
+    let out = run("Promise.reject(1).catch(() => {})");
+    assert!(out.status.success());
+}

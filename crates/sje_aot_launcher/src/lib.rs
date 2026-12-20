@@ -28,7 +28,17 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const c_char) -> c_int {
     // `sje_aot` emitted for the same target, which defines the descriptor.
     let result = unsafe { run_linked_module(&sje_aot_module) };
     let code = match result {
-        Ok(_) => 0,
+        Ok((_, mut heap)) => {
+            if let Some(reason) = heap.take_unhandled_rejection() {
+                eprintln!(
+                    "Unhandled promise rejection: {}",
+                    heap.value_to_string(reason)
+                );
+                1
+            } else {
+                0
+            }
+        }
         Err(err) => {
             eprintln!("{err}");
             1

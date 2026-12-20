@@ -134,6 +134,7 @@ pub unsafe fn run_linked_module_with_limits(
     }
     let entry = (!module.entry.is_null()).then_some(module.entry);
     let mut heap = Heap::with_limits(limits);
+    heap.track_rejections();
     let mut vm = Vm::new(compiled, &mut heap);
     // SAFETY: The caller guarantees that the code is native code that
     // `sje_aot` generated for this module and target.

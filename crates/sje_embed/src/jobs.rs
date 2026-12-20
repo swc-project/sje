@@ -128,6 +128,9 @@ impl Context {
             // Jobs submitted by a reaction have not received a waker yet.
             cx.waker().wake_by_ref();
         }
+        if let Some(reason) = self.heap.take_unhandled_rejection() {
+            return Poll::Ready(finish(&mut self.heap, Err(JsError::Thrown(reason))).map(|_| ()));
+        }
         if remaining == 0 {
             Poll::Ready(Ok(()))
         } else {
@@ -152,6 +155,7 @@ impl Context {
             return Err(Error::Conversion("expected a Promise".into()));
         }
         let id = raw.as_obj_id().unwrap();
+        self.heap.handle_rejection(id);
         poll_fn(|cx| {
             if let Poll::Ready(result) = self.poll_jobs(cx) {
                 result?;

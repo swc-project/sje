@@ -329,9 +329,36 @@ impl Heap {
         }
     }
 
+    /// Track unhandled rejections until the host finishes a turn.
+    pub fn track_rejections(&mut self) {
+        self.unhandled_rejections.get_or_insert_default();
+    }
+
+    /// Mark a promise as handled by a reaction or a host await.
+    pub fn handle_rejection(&mut self, id: ObjId) {
+        if let Some(ExoticObject::Promise(p)) = self.get_object_mut(id).exotic_mut() {
+            p.handled = true;
+        }
+        if let Some(ids) = &mut self.unhandled_rejections {
+            ids.remove(&id);
+        }
+    }
+
+    /// Consume this turn's unhandled rejections and return a reason to the host.
+    pub fn take_unhandled_rejection(&mut self) -> Option<JsValue> {
+        let id = self.unhandled_rejections.as_mut()?.drain().next()?;
+        match self.get_object(id).exotic() {
+            Some(ExoticObject::Promise(p)) => match p.status {
+                PromiseStatus::Rejected(reason) => Some(reason),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Rejects a pending `promise_id` with `reason` and schedules reactions.
     pub fn reject_promise(&mut self, promise_id: ObjId, reason: JsValue) {
-        let reactions = {
+        let (handled, reactions) = {
             let Some(ExoticObject::Promise(p)) = self.get_object_mut(promise_id).exotic_mut()
             else {
                 return;
@@ -340,8 +367,11 @@ impl Heap {
                 return;
             }
             p.status = PromiseStatus::Rejected(reason);
-            std::mem::take(&mut p.reactions)
+            (p.handled, std::mem::take(&mut p.reactions))
         };
+        if !handled && let Some(ids) = &mut self.unhandled_rejections {
+            ids.insert(promise_id);
+        }
         for reaction in reactions {
             self.enqueue_microtask(Microtask::PromiseReaction {
                 promise_id,
@@ -352,12 +382,12 @@ impl Heap {
 
     /// Attaches a reaction to `promise_id`, enqueueing immediately if already settled.
     pub fn attach_promise_reaction(&mut self, promise_id: ObjId, reaction: PromiseReaction) {
+        self.handle_rejection(promise_id);
         let is_pending = {
             let Some(ExoticObject::Promise(p)) = self.get_object_mut(promise_id).exotic_mut()
             else {
                 return;
             };
-            p.handled = true;
             if matches!(p.status, PromiseStatus::Pending) {
                 p.reactions.push(reaction);
                 return;
