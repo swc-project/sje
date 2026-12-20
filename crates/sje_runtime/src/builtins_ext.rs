@@ -2776,6 +2776,28 @@ fn decode_pct_byte(bytes: &[u8], i: usize) -> JsResult<u8> {
     Ok((hi << 4) | lo)
 }
 
+fn decode_uri(h: &mut Heap, sid: sje_value::StrId, preserve_reserved: bool) -> JsResult<JsValue> {
+    if !h.get_str(sid).contains('%') {
+        return Ok(JsValue::from_str_id(sid));
+    }
+    if let Some(units) = h.unpaired_units(sid) {
+        // Percent escapes are entirely ASCII. Copy non-ASCII runs verbatim,
+        // including lone surrogates that cannot pass through a UTF-8 string.
+        let mut out = Vec::with_capacity(units.len());
+        for run in units.chunk_by(|a, b| (*a < 128) == (*b < 128)) {
+            if run[0] < 128 {
+                let ascii = String::from_utf16(run).expect("ASCII run");
+                out.extend(decode_uri_impl(&ascii, preserve_reserved)?.encode_utf16());
+            } else {
+                out.extend_from_slice(run);
+            }
+        }
+        return Ok(JsValue::from_str_id(h.alloc_utf16(&out)));
+    }
+    let out = decode_uri_impl(h.get_str(sid), preserve_reserved)?;
+    Ok(JsValue::from_str_id(h.alloc_string(out)))
+}
+
 fn decode_uri_impl(s: &str, preserve_reserved: bool) -> JsResult<String> {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -2851,8 +2873,7 @@ fn global_decode_uri(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let out = decode_uri_impl(h.get_str(sid), true)?;
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
+    decode_uri(h, sid, true)
 }
 fn global_encode_uri_component(
     h: &mut Heap,
@@ -2871,8 +2892,7 @@ fn global_decode_uri_component(
     a: &[JsValue],
 ) -> JsResult<JsValue> {
     let sid = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let out = decode_uri_impl(h.get_str(sid), false)?;
-    Ok(JsValue::from_str_id(h.alloc_string(out)))
+    decode_uri(h, sid, false)
 }
 
 // ============================================================================

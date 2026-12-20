@@ -6841,6 +6841,12 @@ mod tests {
         );
         assert_eq!(out, "a%20b%26c%3D%ED%95%9C|a b&c=한|https://ex.com/a b?x=1");
 
+        let out = run_js("decodeURI(String.fromCharCode(0xd800)).charCodeAt(0)");
+        assert_eq!(out, "55296");
+
+        let out = run_js("decodeURIComponent('%2F' + String.fromCharCode(0xdc00)).charCodeAt(1)");
+        assert_eq!(out, "56320");
+
         let out = run_js("decodeURI('%C3%A9%2F');");
         assert_eq!(out, "é%2F");
 
