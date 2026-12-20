@@ -6314,6 +6314,89 @@ mod tests {
     }
 
     #[test]
+    fn module_namespaces() {
+        let m = (
+            "m.mjs",
+            "export const b = 1; export const a = 2; export * from './n.mjs';",
+        );
+        let n = ("n.mjs", "export const c = 3;");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; export default Reflect.ownKeys(ns).map(String).join();",
+            &[m, n],
+        );
+        assert_eq!(out, "a,b,c,Symbol(Symbol.toStringTag)");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; export default [Reflect.set(ns, 'a', 5), ns.a].join();",
+            &[m, n],
+        );
+        assert_eq!(out, "false,2");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; export default [Reflect.deleteProperty(ns, 'a'), Reflect.deleteProperty(ns, 'z')].join();",
+            &[m, n],
+        );
+        assert_eq!(out, "false,true");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; const d = Object.getOwnPropertyDescriptor(ns, 'a'); export default [d.writable, d.enumerable, d.configurable].join();",
+            &[m, n],
+        );
+        assert_eq!(out, "true,true,false");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; const d = Object.getOwnPropertyDescriptor(ns, Symbol.toStringTag); export default [d.writable, d.enumerable, d.configurable].join();",
+            &[m, n],
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; export default [Reflect.defineProperty(ns, 'a', { value: 2 }), Reflect.defineProperty(ns, 'a', { value: 3 })].join();",
+            &[m, n],
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_esm(
+            "import * as ns from './m.mjs'; export default [Object.isExtensible(ns), Reflect.setPrototypeOf(ns, {}), Object.getPrototypeOf(ns)].join();",
+            &[m, n],
+        );
+        assert_eq!(out, "false,false,");
+
+        let out = run_esm(
+            "import * as ns from './r.mjs'; export default ns.inner.c;",
+            &[("r.mjs", "export * as inner from './n.mjs';"), n],
+        );
+        assert_eq!(out, "3");
+
+        let star = (
+            "star.mjs",
+            "export * from './a.mjs'; export * from './b.mjs';",
+        );
+        let out = run_esm(
+            "import * as ns from './star.mjs'; export default 'x' in ns;",
+            &[
+                star,
+                ("a.mjs", "export const x = 1;"),
+                ("b.mjs", "export const x = 2;"),
+            ],
+        );
+        assert_eq!(out, "false");
+
+        let out = run_esm(
+            "import * as ns from './entry.mjs'; let r; try { ns.x; } catch (e) { r = e.name; } export let x = 1; export default r;",
+            &[],
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_esm(
+            "import * as ns from './entry.mjs'; let r; try { Object.keys(ns); } catch (e) { r = e.name; } export let x = 1; export default r;",
+            &[],
+        );
+        assert_eq!(out, "ReferenceError");
+    }
+
+    #[test]
     fn es_modules() {
         let out = run_esm(
             "import def, { a, b as renamed } from './math.mjs'; import * as ns from './math.mjs'; export default [def, a, renamed, ns.a, Object.prototype.toString.call(ns)].join(',');",
@@ -6325,6 +6408,12 @@ mod tests {
         assert_eq!(out, "42,10,20,10,[object Module]");
 
         let out = run_esm(
+            "import { a } from './math.mjs'; export default typeof a;",
+            &[("math.mjs", "export const a = 10;")],
+        );
+        assert_eq!(out, "number");
+
+        let out = run_esm(
             "import f from './f.mjs'; import c from './c.mjs'; import a from './a.mjs'; export default [f.name, c.name, a.name].join(',');",
             &[
                 ("f.mjs", "export default function () {}"),
@@ -6333,6 +6422,27 @@ mod tests {
             ],
         );
         assert_eq!(out, "default,default,default");
+
+        let out = run_esm(
+            "import f from './f.mjs'; f(); export default f;",
+            &[("f.mjs", "export default function fn() { fn = 2; }")],
+        );
+        assert_eq!(out, "2");
+
+        let out = run_esm(
+            "import f from './f.mjs'; export default f();",
+            &[(
+                "f.mjs",
+                "import g from './f.mjs'; export const v = g(); export default function () { return 4; }",
+            )],
+        );
+        assert_eq!(out, "4");
+
+        let out = run_esm(
+            "import * as ns from './entry.mjs'; const r = 'v' in ns; export var v = 1; export default r;",
+            &[],
+        );
+        assert_eq!(out, "true");
 
         let out = run_esm(
             "import { count, inc } from './counter.mjs'; const before = count; inc(); inc(); export default before + '->' + count;",

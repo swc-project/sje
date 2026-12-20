@@ -2878,6 +2878,9 @@ fn object_keys(
                 }
                 Ok(out)
             } else {
+                if heap.is_module_namespace(oid) {
+                    heap.check_module_exports_initialized(oid)?;
+                }
                 Ok(heap
                     .object_own_keys_mut(oid)
                     .into_iter()
@@ -3374,6 +3377,7 @@ fn object_get_own_property_descriptor(
     if let Some(oid) = target.as_obj_id()
         && !heap.is_proxy_obj(oid)
     {
+        heap.check_module_export_initialized(oid, pkey)?;
         return Ok(build_descriptor_obj(heap, oid, pkey).unwrap_or(JsValue::UNDEFINED));
     }
     heap.get_own_property_descriptor_val(invoker, target, pkey)
@@ -3388,6 +3392,9 @@ fn object_get_own_property_descriptors(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let result = heap.alloc_object();
     if let Some(oid) = target.as_obj_id() {
+        if heap.is_module_namespace(oid) {
+            heap.check_module_exports_initialized(oid)?;
+        }
         for k in heap.object_own_all_keys_mut(oid) {
             if let Some(desc) = build_descriptor_obj(heap, oid, PropKey::Str(k)) {
                 heap.set_object_prop(result, k, desc);

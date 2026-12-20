@@ -11,6 +11,7 @@ pub mod global_env;
 pub mod heap;
 pub mod json;
 mod limits;
+mod module_namespace;
 pub mod ops;
 pub mod promise_iter;
 pub mod proxy_reflect;
@@ -29,8 +30,8 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 pub use error::{JsError, JsResult};
 pub use exotic::{
     AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
-    ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
+    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask, PromiseReaction,
+    PromiseState, PromiseStatus,
 };
 pub use global_env::{GlobalDeclarationNames, GlobalLexical};
 pub use heap::{
@@ -40,6 +41,7 @@ pub use heap::{
     PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
+pub use module_namespace::{ModuleBinding, ModuleNamespaceState};
 pub use ops::{PrimitiveHint, from_usize_len};
 pub use proxy_reflect::{MethodKind, ProxyState};
 pub use regexp::{CompiledRegExp, RegExpFlags, RegExpMatch, RegExpState};
