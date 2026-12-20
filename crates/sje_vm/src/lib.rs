@@ -900,6 +900,11 @@ mod tests {
         let out = run_js_err_name("const o = { m() {} };\nnew o.m();");
         assert_eq!(out, "TypeError");
 
+        let out = run_js(
+            "const o = { m() {} };\no.m.prototype = {}; [Object.create(o.m.prototype) instanceof o.m, ({}) instanceof o.m].join();",
+        );
+        assert_eq!(out, "true,false");
+
         let out = run_js_err_name("new (() => {})();");
         assert_eq!(out, "TypeError");
 
