@@ -42,6 +42,19 @@ impl PrimitiveHint {
     }
 }
 
+/// Relational operator evaluated by [`Heap::compare_invoker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelationalOp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
 /// Concatenates two string slices into a newly allocated `String` with a single
 /// allocation and no intermediate capacity checks.
 #[inline]
@@ -609,6 +622,59 @@ impl Heap {
             return self.abstract_eq(a, JsValue::from_i32(b.as_bool().unwrap() as i32));
         }
         false
+    }
+
+    /// Evaluates `==` (ECMA-262 IsLooselyEqual), calling `ToPrimitive` with the
+    /// `default` hint when exactly one operand is an object and the other is not
+    /// `null` or `undefined`.
+    pub fn loose_eq_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<bool> {
+        let a_obj = a.is_object_like();
+        if a_obj == b.is_object_like() {
+            return Ok(self.abstract_eq(a, b));
+        }
+        let (obj, other) = if a_obj { (a, b) } else { (b, a) };
+        if other.is_nullish() {
+            return Ok(false);
+        }
+        // `x == true` compares `x` with `ToNumber(true)`.
+        let other = match other.as_bool() {
+            Some(bv) => JsValue::from_i32(bv as i32),
+            None => other,
+        };
+        let (prim, other) =
+            self.coerce_primitive_pair(invoker, obj, other, PrimitiveHint::Default)?;
+        Ok(self.abstract_eq(prim, other))
+    }
+
+    /// Evaluates the relational operator `op` on `lhs` and `rhs` (ECMA-262
+    /// IsLessThan), calling `ToPrimitive` with the `number` hint on object operands
+    /// in source order.
+    pub fn compare_invoker(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        lhs: JsValue,
+        rhs: JsValue,
+        op: RelationalOp,
+    ) -> JsResult<bool> {
+        let (x, y) = self.coerce_primitive_pair(invoker, lhs, rhs, PrimitiveHint::Number)?;
+        // Two strings compare without `ToNumeric`; every other pair applies
+        // `ToNumeric`, which throws for a Symbol.
+        if x.is_symbol() || y.is_symbol() {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a number",
+            ));
+        }
+        Ok(match op {
+            RelationalOp::Lt => self.less_than(x, y),
+            RelationalOp::Le => self.less_eq(x, y),
+            RelationalOp::Gt => self.less_than(y, x),
+            RelationalOp::Ge => self.less_eq(y, x),
+        })
     }
 
     /// Coerces a binary operand pair with `ToPrimitive`, rooting any heap

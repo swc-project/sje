@@ -13,8 +13,8 @@ use sje_compiler::{
 use sje_runtime::{
     AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
     GeneratorStatus, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker, JsObject, JsResult,
-    MethodKind, NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind, ShapeIc,
-    UpvalueId, from_usize_len,
+    MethodKind, NativeFn, PrivateSlot, PromiseReaction, PromiseStatus, PropKey, PropKind,
+    RelationalOp, ShapeIc, UpvalueId, from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
 use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
@@ -802,38 +802,63 @@ fn add_upval_int_imm_fast(
     }
 }
 
+/// Evaluates `a < b` without running JavaScript. Returns `None` when an operand
+/// is an object (which needs `ToPrimitive`) or a Symbol (which throws).
 #[inline(always)]
-fn fast_less_than(heap: &Heap, a: JsValue, b: JsValue) -> bool {
+fn fast_less_than(heap: &Heap, a: JsValue, b: JsValue) -> Option<bool> {
     if a.is_i32() && b.is_i32() {
-        a.as_i32_unchecked() < b.as_i32_unchecked()
+        Some(a.as_i32_unchecked() < b.as_i32_unchecked())
     } else if a.is_number() && b.is_number() {
-        a.as_number().unwrap() < b.as_number().unwrap()
+        Some(a.as_number().unwrap() < b.as_number().unwrap())
     } else {
         less_than_slow(heap, a, b)
     }
 }
 
+/// Evaluates `a <= b` without running JavaScript. Returns `None` when an operand
+/// is an object (which needs `ToPrimitive`) or a Symbol (which throws).
 #[inline(always)]
-fn fast_less_eq(heap: &Heap, a: JsValue, b: JsValue) -> bool {
+fn fast_less_eq(heap: &Heap, a: JsValue, b: JsValue) -> Option<bool> {
     if a.is_i32() && b.is_i32() {
-        a.as_i32_unchecked() <= b.as_i32_unchecked()
+        Some(a.as_i32_unchecked() <= b.as_i32_unchecked())
     } else if a.is_number() && b.is_number() {
-        a.as_number().unwrap() <= b.as_number().unwrap()
+        Some(a.as_number().unwrap() <= b.as_number().unwrap())
     } else {
         less_eq_slow(heap, a, b)
     }
 }
 
-#[cold]
-#[inline(never)]
-fn less_than_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
-    heap.less_than(a, b)
+/// Returns `true` if a relational comparison of `a` and `b` cannot be done
+/// without running JavaScript or throwing.
+#[inline(always)]
+fn relational_needs_invoker(a: JsValue, b: JsValue) -> bool {
+    a.is_object_like() || b.is_object_like() || a.is_symbol() || b.is_symbol()
+}
+
+/// Returns `true` if `a == b` calls `ToPrimitive` on an object operand.
+#[inline(always)]
+fn loose_eq_needs_invoker(a: JsValue, b: JsValue) -> bool {
+    a.is_object_like() != b.is_object_like() && !a.is_nullish() && !b.is_nullish()
 }
 
 #[cold]
 #[inline(never)]
-fn less_eq_slow(heap: &Heap, a: JsValue, b: JsValue) -> bool {
-    heap.less_eq(a, b)
+fn less_than_slow(heap: &Heap, a: JsValue, b: JsValue) -> Option<bool> {
+    if relational_needs_invoker(a, b) {
+        None
+    } else {
+        Some(heap.less_than(a, b))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn less_eq_slow(heap: &Heap, a: JsValue, b: JsValue) -> Option<bool> {
+    if relational_needs_invoker(a, b) {
+        None
+    } else {
+        Some(heap.less_eq(a, b))
+    }
 }
 
 #[inline(never)]
@@ -2899,45 +2924,61 @@ impl Vm {
                             regs[instr.a() as usize] = JsValue::from_bool(b);
                         }
                         OP_EQ => {
-                            let b = heap
-                                .abstract_eq(regs[instr.b() as usize], regs[instr.c() as usize]);
-                            regs[instr.a() as usize] = JsValue::from_bool(b);
+                            let lhs = regs[instr.b() as usize];
+                            let rhs = regs[instr.c() as usize];
+                            if loose_eq_needs_invoker(lhs, rhs) {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                            regs[instr.a() as usize] =
+                                JsValue::from_bool(heap.abstract_eq(lhs, rhs));
                         }
                         OP_NE => {
-                            let b = !heap
-                                .abstract_eq(regs[instr.b() as usize], regs[instr.c() as usize]);
-                            regs[instr.a() as usize] = JsValue::from_bool(b);
+                            let lhs = regs[instr.b() as usize];
+                            let rhs = regs[instr.c() as usize];
+                            if loose_eq_needs_invoker(lhs, rhs) {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
+                            regs[instr.a() as usize] =
+                                JsValue::from_bool(!heap.abstract_eq(lhs, rhs));
                         }
                         OP_LT => {
-                            let b = fast_less_than(
+                            let Some(b) = fast_less_than(
                                 heap,
                                 regs[instr.b() as usize],
                                 regs[instr.c() as usize],
-                            );
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
                             regs[instr.a() as usize] = JsValue::from_bool(b);
                         }
                         OP_LE => {
-                            let b = fast_less_eq(
+                            let Some(b) = fast_less_eq(
                                 heap,
                                 regs[instr.b() as usize],
                                 regs[instr.c() as usize],
-                            );
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
                             regs[instr.a() as usize] = JsValue::from_bool(b);
                         }
                         OP_GT => {
-                            let b = fast_less_than(
+                            let Some(b) = fast_less_than(
                                 heap,
                                 regs[instr.c() as usize],
                                 regs[instr.b() as usize],
-                            );
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
                             regs[instr.a() as usize] = JsValue::from_bool(b);
                         }
                         OP_GE => {
-                            let b = fast_less_eq(
+                            let Some(b) = fast_less_eq(
                                 heap,
                                 regs[instr.c() as usize],
                                 regs[instr.b() as usize],
-                            );
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
                             regs[instr.a() as usize] = JsValue::from_bool(b);
                         }
                         OP_JUMP_FWD => {
@@ -3007,20 +3048,26 @@ impl Vm {
                             }
                         }
                         OP_LT_JUMP_FALSE_FWD => {
-                            if !fast_less_than(
+                            let Some(cond) = fast_less_than(
                                 heap,
                                 regs[instr.a() as usize],
                                 regs[instr.b() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                             }
                         }
                         OP_LT_JUMP_FALSE_BACK => {
-                            if !fast_less_than(
+                            let Some(cond) = fast_less_than(
                                 heap,
                                 regs[instr.a() as usize],
                                 regs[instr.b() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                                 if heap.alloc_since_gc >= heap.gc_threshold {
                                     cold_path();
@@ -3029,20 +3076,26 @@ impl Vm {
                             }
                         }
                         OP_LE_JUMP_FALSE_FWD => {
-                            if !fast_less_eq(
+                            let Some(cond) = fast_less_eq(
                                 heap,
                                 regs[instr.a() as usize],
                                 regs[instr.b() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                             }
                         }
                         OP_LE_JUMP_FALSE_BACK => {
-                            if !fast_less_eq(
+                            let Some(cond) = fast_less_eq(
                                 heap,
                                 regs[instr.a() as usize],
                                 regs[instr.b() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                                 if heap.alloc_since_gc >= heap.gc_threshold {
                                     cold_path();
@@ -3057,8 +3110,12 @@ impl Vm {
                                 a.as_i32_unchecked() < imm
                             } else if a.is_number() {
                                 a.as_number().unwrap() < imm as f64
-                            } else {
+                            } else if let Some(cond) =
                                 less_than_slow(heap, a, JsValue::from_i32(imm))
+                            {
+                                cond
+                            } else {
+                                break InnerExit::Orig((pc - 1) as u32);
                             };
                             if !cond {
                                 pc = instr.d() as usize;
@@ -3071,8 +3128,12 @@ impl Vm {
                                 a.as_i32_unchecked() < imm
                             } else if a.is_number() {
                                 a.as_number().unwrap() < imm as f64
-                            } else {
+                            } else if let Some(cond) =
                                 less_than_slow(heap, a, JsValue::from_i32(imm))
+                            {
+                                cond
+                            } else {
+                                break InnerExit::Orig((pc - 1) as u32);
                             };
                             if !cond {
                                 pc = instr.d() as usize;
@@ -3083,22 +3144,28 @@ impl Vm {
                             }
                         }
                         OP_GT_JUMP_FALSE_FWD => {
-                            if !fast_less_than(
+                            let Some(cond) = fast_less_than(
                                 heap,
                                 regs[instr.b() as usize],
                                 regs[instr.a() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                             } else {
                                 pc += 1;
                             }
                         }
                         OP_GT_JUMP_FALSE_BACK => {
-                            if !fast_less_than(
+                            let Some(cond) = fast_less_than(
                                 heap,
                                 regs[instr.b() as usize],
                                 regs[instr.a() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                                 if heap.alloc_since_gc >= heap.gc_threshold {
                                     cold_path();
@@ -3115,8 +3182,12 @@ impl Vm {
                                 a.as_i32_unchecked() > imm
                             } else if a.is_number() {
                                 a.as_number().unwrap() > imm as f64
-                            } else {
+                            } else if let Some(cond) =
                                 less_than_slow(heap, JsValue::from_i32(imm), a)
+                            {
+                                cond
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
                             };
                             if !cond {
                                 pc = instr.d() as usize;
@@ -3131,8 +3202,12 @@ impl Vm {
                                 a.as_i32_unchecked() > imm
                             } else if a.is_number() {
                                 a.as_number().unwrap() > imm as f64
-                            } else {
+                            } else if let Some(cond) =
                                 less_than_slow(heap, JsValue::from_i32(imm), a)
+                            {
+                                cond
+                            } else {
+                                break InnerExit::Slow((pc - 1) as u32);
                             };
                             if !cond {
                                 pc = instr.d() as usize;
@@ -3145,22 +3220,28 @@ impl Vm {
                             }
                         }
                         OP_GE_JUMP_FALSE_FWD => {
-                            if !fast_less_eq(
+                            let Some(cond) = fast_less_eq(
                                 heap,
                                 regs[instr.b() as usize],
                                 regs[instr.a() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                             } else {
                                 pc += 1;
                             }
                         }
                         OP_GE_JUMP_FALSE_BACK => {
-                            if !fast_less_eq(
+                            let Some(cond) = fast_less_eq(
                                 heap,
                                 regs[instr.b() as usize],
                                 regs[instr.a() as usize],
-                            ) {
+                            ) else {
+                                break InnerExit::Slow((pc - 1) as u32);
+                            };
+                            if !cond {
                                 pc = instr.d() as usize;
                                 if heap.alloc_since_gc >= heap.gc_threshold {
                                     cold_path();
@@ -3867,7 +3948,9 @@ impl Vm {
                 }
                 InnerExit::Slow(orig_pc) => {
                     let packed = self.prepared.packed_code[proto_id][orig_pc as usize];
-                    if packed.op() >= OP_MUL_INT_IMM {
+                    if packed.op() >= OP_MUL_INT_IMM
+                        || (OP_GT_JUMP_FALSE_FWD..=OP_GE_JUMP_FALSE_BACK).contains(&packed.op())
+                    {
                         cold_path();
                         if let Some(ret) = self.exec_fused_slow(
                             heap, frame_idx, proto_id, base, min_depth, orig_pc, packed,
@@ -3932,7 +4015,10 @@ impl Vm {
     ) -> JsResult<Option<FrameOutcome>> {
         let skip = match packed.op() {
             OP_BIT_OR_INT_IMM | OP_INC_LT_BACK | OP_INC_LE_BACK => packed.c() as usize,
-            OP_INC_LT_INT_IMM_BACK | OP_ADD_LE_BACK => 2,
+            OP_INC_LT_INT_IMM_BACK
+            | OP_ADD_LE_BACK
+            | OP_GT_INT_IMM_JUMP_FALSE_FWD
+            | OP_GT_INT_IMM_JUMP_FALSE_BACK => 2,
             _ => 1,
         };
         let mut cur_pc = orig_pc as usize;
@@ -4089,54 +4175,56 @@ impl Vm {
                 Ok(None)
             }
             Instr::Eq { dst, lhs, rhs } => {
-                let b = heap.abstract_eq(
-                    self.regs[base + lhs as usize],
-                    self.regs[base + rhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = heap.loose_eq_invoker(self, a, c)?;
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
             Instr::Ne { dst, lhs, rhs } => {
-                let b = !heap.abstract_eq(
-                    self.regs[base + lhs as usize],
-                    self.regs[base + rhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = !heap.loose_eq_invoker(self, a, c)?;
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
             Instr::Lt { dst, lhs, rhs } => {
-                let b = fast_less_than(
-                    heap,
-                    self.regs[base + lhs as usize],
-                    self.regs[base + rhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = match fast_less_than(heap, a, c) {
+                    Some(b) => b,
+                    None => heap.compare_invoker(self, a, c, RelationalOp::Lt)?,
+                };
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
             Instr::Le { dst, lhs, rhs } => {
-                let b = fast_less_eq(
-                    heap,
-                    self.regs[base + lhs as usize],
-                    self.regs[base + rhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = match fast_less_eq(heap, a, c) {
+                    Some(b) => b,
+                    None => heap.compare_invoker(self, a, c, RelationalOp::Le)?,
+                };
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
             Instr::Gt { dst, lhs, rhs } => {
-                let b = fast_less_than(
-                    heap,
-                    self.regs[base + rhs as usize],
-                    self.regs[base + lhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = match fast_less_than(heap, c, a) {
+                    Some(b) => b,
+                    None => heap.compare_invoker(self, a, c, RelationalOp::Gt)?,
+                };
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
             Instr::Ge { dst, lhs, rhs } => {
-                let b = fast_less_eq(
-                    heap,
-                    self.regs[base + rhs as usize],
-                    self.regs[base + lhs as usize],
-                );
+                let a = self.regs[base + lhs as usize];
+                let c = self.regs[base + rhs as usize];
+                let b = match fast_less_eq(heap, c, a) {
+                    Some(b) => b,
+                    None => heap.compare_invoker(self, a, c, RelationalOp::Ge)?,
+                };
                 self.regs[base + dst as usize] = JsValue::from_bool(b);
                 Ok(None)
             }
@@ -4171,7 +4259,11 @@ impl Vm {
             Instr::LtJumpFalse { lhs, rhs, target } => {
                 let a = self.regs[base + lhs as usize];
                 let b = self.regs[base + rhs as usize];
-                if !fast_less_than(heap, a, b) {
+                let cond = match fast_less_than(heap, a, b) {
+                    Some(cond) => cond,
+                    None => heap.compare_invoker(self, a, b, RelationalOp::Lt)?,
+                };
+                if !cond {
                     self.frames[frame_idx].pc = target;
                 }
                 Ok(None)
@@ -4179,14 +4271,23 @@ impl Vm {
             Instr::LeJumpFalse { lhs, rhs, target } => {
                 let a = self.regs[base + lhs as usize];
                 let b = self.regs[base + rhs as usize];
-                if !fast_less_eq(heap, a, b) {
+                let cond = match fast_less_eq(heap, a, b) {
+                    Some(cond) => cond,
+                    None => heap.compare_invoker(self, a, b, RelationalOp::Le)?,
+                };
+                if !cond {
                     self.frames[frame_idx].pc = target;
                 }
                 Ok(None)
             }
             Instr::LtIntImmJumpFalse { lhs, imm, target } => {
                 let a = self.regs[base + lhs as usize];
-                if !fast_less_than(heap, a, JsValue::from_i32(imm as i32)) {
+                let b = JsValue::from_i32(imm as i32);
+                let cond = match fast_less_than(heap, a, b) {
+                    Some(cond) => cond,
+                    None => heap.compare_invoker(self, a, b, RelationalOp::Lt)?,
+                };
+                if !cond {
                     self.frames[frame_idx].pc = target;
                 }
                 Ok(None)

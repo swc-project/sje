@@ -1877,6 +1877,37 @@ mod tests {
         assert!(native_roots_unlinked(&mut heap));
     }
 
+    #[test]
+    fn object_comparison_parity() {
+        let (vm, aot) = run_both_native(
+            "function f(o) { return [o == 1, 1 != o, o == true, o == null, o == o].join(','); }\nf({ valueOf() { return 1; } });",
+        );
+        assert_eq!(vm, "true,false,true,false,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f(a, b) { const t = { s: '' }; a.t = b.t = t; return [a < b, a > b, a <= b, a >= b, t.s].join(','); }\nf({ valueOf() { this.t.s += 'a'; return 1; } }, { valueOf() { this.t.s += 'b'; return 2; } });",
+        );
+        assert_eq!(vm, "true,false,true,false,abababab");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function f(o) { let n = 0; for (let i = 0; i < o; i++) n++; for (let i = 9; i > o; i--) n++; while (o >= 3) o = o - 1; return n + ':' + o; }\nf({ valueOf() { return 4; } });",
+        );
+        assert_eq!(vm, "9:2");
+        assert_eq!(vm, aot);
+
+        let err = run_native_aot("function f(o) { for (let i = 0; i < 2; i++) if (i < o) return 1; return 0; }\nf({ valueOf() { throw 42; } });").unwrap_err();
+        assert!(matches!(err, JsError::Thrown(v) if v.as_i32() == Some(42)));
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function f(o) { const keep = { tag: 7 }; let n = 0; for (let i = 0; i < o; i++) n++; return n + keep.tag; }\nf({ valueOf() { const tmp = { a: 1 }; return 3; } });",
+        );
+        assert_eq!(out, "10");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
     fn compile_and_run_aot(src: &str) -> String {
         let module = compile_source(src, "reuse.js").unwrap();
         let engine = AotEngine::compile(&module).unwrap();

@@ -1091,6 +1091,27 @@ mod tests {
         let out = run_js("typeof neverDeclaredBefore;");
         assert_eq!(out, "undefined");
 
+        let out = run_js(
+            "const o = { valueOf() { return 1; } }; [o == 1, 1 != o, o == true, o == null, [1] == 1].join(',');",
+        );
+        assert_eq!(out, "true,false,true,false,true");
+
+        let out = run_js(
+            "let log = ''; const a = { valueOf() { log += 'a'; return 1; } }; const b = { valueOf() { log += 'b'; return 2; } }; [a < b, a > b, a <= b, a >= b, log].join(',');",
+        );
+        assert_eq!(out, "true,false,true,false,abababab");
+
+        let out = run_js(
+            "function f(o) { let n = 0; for (let i = 0; i < o; i++) n++; for (let i = 9; i > o; i--) n++; return n; }\nf({ valueOf() { return 4; } });",
+        );
+        assert_eq!(out, "9");
+
+        let out = run_js("try { ({ valueOf() { throw 'boom'; } }) < 1; } catch (e) { e; }");
+        assert_eq!(out, "boom");
+
+        let out = run_js("try { Symbol() < 1; 'no error'; } catch (e) { e instanceof TypeError; }");
+        assert_eq!(out, "true");
+
         let out = run_js("{ var x = 1; }\nx;");
         assert_eq!(out, "1");
 
