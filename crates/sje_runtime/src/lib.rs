@@ -18,6 +18,7 @@ mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
+mod string_proto;
 pub mod temporal;
 pub mod weak;
 pub mod wrapper;

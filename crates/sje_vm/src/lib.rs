@@ -9469,6 +9469,98 @@ mod tests {
     }
 
     #[test]
+    fn string_prototype_coercion() {
+        let out = run_js("'lego'.charAt({ valueOf() { return 1; } })");
+        assert_eq!(out, "e");
+
+        let out = run_js("String.prototype.toUpperCase.call({ toString() { return 'ab'; } })");
+        assert_eq!(out, "AB");
+
+        let out = run_js("''.concat({ toString() { return 'x'; } }, 1)");
+        assert_eq!(out, "x1");
+
+        let out = run_js(
+            "let log = ''; String.prototype.slice.call({ toString() { log += 't'; return 'abc'; } }, { valueOf() { log += 's'; return 1; } }); log",
+        );
+        assert_eq!(out, "ts");
+
+        let out = run_js_err_name("String.prototype.trim.call(null)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("'a'.charAt(Symbol())");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("'a'.indexOf('a', 1n)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("'abc'.includes(/b/)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("'abc'.repeat(-1)");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("'abc'.repeat(Infinity)");
+        assert_eq!(out, "RangeError");
+
+        let (out, gcs) = run_js_gc(
+            "String.prototype.slice.call({ toString() { return ['ab', 'cd'].join(''); } }, { valueOf() { const a = []; for (let i = 0; i < 500; i++) a.push({}); return 1; } })",
+            64,
+        );
+        assert_eq!(out, "bcd");
+        assert!(gcs > 0);
+    }
+
+    #[test]
+    fn string_prototype_utf16_indices() {
+        let out = run_js("'a\\u{1F600}b'.charAt(3)");
+        assert_eq!(out, "b");
+
+        let out = run_js("'a\\u{1F600}b'.slice(3)");
+        assert_eq!(out, "b");
+
+        let out = run_js("'a\\u{1F600}b'.substring(1, 3) === '\\u{1F600}'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'a\\u{1F600}b'.codePointAt(1)");
+        assert_eq!(out, "128512");
+
+        let out = run_js("'a\\u{1F600}b'.at(-1)");
+        assert_eq!(out, "b");
+
+        let out = run_js("'a\\u{1F600}b'.startsWith('b', 3)");
+        assert_eq!(out, "true");
+
+        let out = run_js("'word'.endsWith('r', 3)");
+        assert_eq!(out, "true");
+
+        let out = run_js("'abc'.padEnd(6, '12')");
+        assert_eq!(out, "abc121");
+
+        let out = run_js("'abc'.padStart(6, '\\u{1F600}').length");
+        assert_eq!(out, "6");
+    }
+
+    #[test]
+    fn string_prototype_whitespace_and_locale() {
+        let out = run_js("'\\uFEFF a \\u3000'.trim()");
+        assert_eq!(out, "a");
+
+        let out = run_js("'\\u0085a'.trim().length");
+        assert_eq!(out, "2");
+
+        let out = run_js("'ABC'.toLocaleLowerCase()");
+        assert_eq!(out, "abc");
+
+        let out = run_js("'a\\u0308'.localeCompare('\\u00e4')");
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "[String.prototype.indexOf.length, String.prototype.padEnd.length, String.prototype.normalize.length].join()",
+        );
+        assert_eq!(out, "1,1,0");
+    }
+
+    #[test]
     fn string_builtins_fast_paths_and_edge_cases() {
         let out = run_js(
             "const a = []; a.push('x', a, null, undefined, { toString() { return 'obj'; } }); a.join('-');",

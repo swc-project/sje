@@ -1118,12 +1118,9 @@ fn install_extended_array(heap: &mut Heap) {
 fn install_extended_string(heap: &mut Heap) {
     let proto = heap.protos.string_proto;
     let extra: &[(&str, u16, NativeFn)] = &[
-        ("isWellFormed", 0, |_, _, _, _| Ok(JsValue::TRUE)),
-        ("toWellFormed", 0, |h, inv, t, _| {
-            let sid = h.to_string_checked(inv, t)?;
-            Ok(JsValue::from_str_id(sid))
-        }),
-        ("normalize", 1, |h, inv, t, a| {
+        ("isWellFormed", 0, crate::string_proto::is_well_formed),
+        ("toWellFormed", 0, crate::string_proto::to_well_formed),
+        ("normalize", 0, |h, inv, t, a| {
             if t.is_nullish() {
                 return Err(JsError::type_error(
                     "String.prototype.normalize called on null or undefined",
@@ -1158,20 +1155,7 @@ fn install_extended_string(heap: &mut Heap) {
             };
             Ok(JsValue::from_str_id(h.alloc_string(normalized)))
         }),
-        ("localeCompare", 1, |h, inv, t, a| {
-            let s1 = h.to_string_checked(inv, t)?;
-            let root_len = h.temp_roots.len();
-            h.temp_roots.push(JsValue::from_str_id(s1));
-            let s2_res = h.to_string_checked(inv, a.first().copied().unwrap_or(JsValue::UNDEFINED));
-            h.temp_roots.truncate(root_len);
-            let s2 = s2_res?;
-            let ord = match h.get_str(s1).cmp(h.get_str(s2)) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            };
-            Ok(JsValue::from_i32(ord))
-        }),
+        ("localeCompare", 1, crate::string_proto::locale_compare),
         ("valueOf", 0, |h, _, t, _| {
             Ok(JsValue::from_str_id(
                 h.this_string_value(t, "String.prototype.valueOf")?,
