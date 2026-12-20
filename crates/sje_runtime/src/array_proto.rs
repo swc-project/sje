@@ -297,7 +297,12 @@ fn set_index_slow(
 }
 
 /// `Set(o, "length", len, true)`.
-fn set_length(heap: &mut Heap, inv: &mut dyn JsInvoker, o: JsValue, len: u64) -> JsResult<()> {
+pub(crate) fn set_length(
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    o: JsValue,
+    len: u64,
+) -> JsResult<()> {
     if let Some(aid) = plain_mutable_array(heap, o)
         && len <= heap.get_array(aid).elements.len() as u64
     {
@@ -322,7 +327,7 @@ fn delete_index(heap: &mut Heap, inv: &mut dyn JsInvoker, o: JsValue, k: u64) ->
 
 /// `CreateDataPropertyOrThrow(a, k, v)` for an integer index `k`.
 #[inline(always)]
-fn create_data_index(
+pub(crate) fn create_data_index(
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
     a: JsValue,
