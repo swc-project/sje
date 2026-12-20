@@ -4104,22 +4104,42 @@ fn regexp_exec_match(
     compiled: &CompiledRegExp,
     input_sid: StrId,
 ) -> JsResult<Option<RegExpMatch>> {
-    let stateful = compiled.flags.global || compiled.flags.sticky;
-    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-    let re_val = JsValue::from_obj_id(re_oid);
+    let last_index = read_last_index(heap, invoker, re_oid, input_sid)?;
+    regexp_exec_match_at(heap, invoker, re_oid, compiled, input_sid, last_index)
+}
+
+/// `ToLength(? Get(R, "lastIndex"))`.
+fn read_last_index(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    input_sid: StrId,
+) -> JsResult<u64> {
     let k_last = heap.regexp_pristine.last_index;
     let li = heap.get_object_prop(re_oid, k_last);
-    let last_index = match li.as_number() {
-        Some(n) => to_length(n),
-        None => {
-            let root_len = heap.temp_roots.len();
-            heap.temp_roots.push(re_val);
-            heap.temp_roots.push(JsValue::from_str_id(input_sid));
-            let num_res = heap.to_number_checked(invoker, li);
-            heap.temp_roots.truncate(root_len);
-            to_length(num_res?)
-        }
-    };
+    if let Some(n) = li.as_number() {
+        return Ok(to_length(n));
+    }
+    let mark = heap.push_gc_roots(&[
+        JsValue::from_obj_id(re_oid),
+        JsValue::from_str_id(input_sid),
+    ]);
+    let num_res = heap.to_number_checked(invoker, li);
+    heap.truncate_gc_roots(mark);
+    Ok(to_length(num_res?))
+}
+
+/// `RegExpBuiltinExec(R, S)` after reading `lastIndex`.
+fn regexp_exec_match_at(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    compiled: &CompiledRegExp,
+    input_sid: StrId,
+    last_index: u64,
+) -> JsResult<Option<RegExpMatch>> {
+    let stateful = compiled.flags.global || compiled.flags.sticky;
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     let mut start_u64 = if stateful { last_index } else { 0 };
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let matched = {
@@ -4163,12 +4183,10 @@ pub(crate) fn regexp_exec(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(re_oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "RegExp.prototype.exec called on non-RegExp",
-        ));
-    };
-    let Some(compiled) = heap.as_regexp(this_val) else {
+    let Some(re_oid) = this_val
+        .as_obj_id()
+        .filter(|_| heap.as_regexp(this_val).is_some())
+    else {
         return Err(JsError::type_error(
             "RegExp.prototype.exec called on non-RegExp",
         ));
@@ -4179,7 +4197,13 @@ pub(crate) fn regexp_exec(
     let sid_res = heap.to_string_checked(invoker, arg);
     heap.temp_roots.truncate(root_len);
     let input_sid = sid_res?;
-    match regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
+    let last_index = read_last_index(heap, invoker, re_oid, input_sid)?;
+    // `ToString(string)` and `ToLength(lastIndex)` can run user code that
+    // calls `RegExp.prototype.compile`, so read the matcher after them.
+    let compiled = heap
+        .as_regexp(this_val)
+        .expect("a RegExp object stays a RegExp object");
+    match regexp_exec_match_at(heap, invoker, re_oid, &compiled, input_sid, last_index)? {
         Some(m) => Ok(build_match_array(heap, &compiled, input_sid, &m)),
         None => Ok(JsValue::NULL),
     }

@@ -3076,6 +3076,11 @@ mod tests {
             ),
             "TypeError"
         );
+
+        assert_eq!(
+            run_js("const re = /a/; re.exec({ toString() { re.compile('b'); return 'ab'; } })[0]"),
+            "b"
+        );
     }
 
     #[test]
