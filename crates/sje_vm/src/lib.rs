@@ -826,6 +826,20 @@ mod tests {
     }
 
     #[test]
+    fn function_has_instance() {
+        let result = run_js(
+            "function F() {}\nconst o = new F(); [o instanceof F, F[Symbol.hasInstance](o), F.bind()[Symbol.hasInstance](o)].join()",
+        );
+        assert_eq!(result, "true,true,true");
+
+        let result = run_js("Function.prototype[Symbol.hasInstance].call({}, {})");
+        assert_eq!(result, "false");
+
+        let result = run_js_err_name("({}) instanceof ({})");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
     fn function_prototype_property() {
         let result = run_js("Object.getPrototypeOf(Function.prototype) === Object.prototype");
         assert_eq!(result, "true");
@@ -5692,12 +5706,12 @@ mod tests {
         assert_eq!(out, "0");
 
         let out = run_js(
-            "function F() {}\nF[Symbol.hasInstance] = () => false; const B = F.bind(null); new F() instanceof B;",
+            "function F() {}\nObject.defineProperty(F, Symbol.hasInstance, { value: () => false }); const B = F.bind(null); new F() instanceof B;",
         );
         assert_eq!(out, "false");
 
         let out = run_js(
-            "function F() {}\nlet recv = null; F[Symbol.hasInstance] = function(v) { recv = this; return v === 42; }; const B = F.bind(null).bind(null); [42 instanceof B, recv === F].join(',');",
+            "function F() {}\nlet recv = null; Object.defineProperty(F, Symbol.hasInstance, { value: function(v) { recv = this; return v === 42; } }); const B = F.bind(null).bind(null); [42 instanceof B, recv === F].join(',');",
         );
         assert_eq!(out, "true,true");
 
