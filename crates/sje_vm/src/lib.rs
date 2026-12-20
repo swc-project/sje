@@ -2233,6 +2233,11 @@ mod tests {
             "const o = { __proto__: { x: 1 }, m() { return super[{ toString() { Object.setPrototypeOf(o, { x: 2 }); return 'x'; } }]; } };\no.m();",
         );
         assert_eq!(out, "1");
+
+        let out = run_js_with_temp_root_gc(
+            "const o = { __proto__: { x: 1 }, m() { return super[{ toString() { Object.setPrototypeOf(o, { x: 2 }); for (let i = 0; i < 64; i++) [{}, {}]; return 'x'; } }]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
     }
 
     #[test]

@@ -5947,8 +5947,15 @@ impl Vm {
                 "Cannot read properties of null (reading a super property)",
             ));
         }
-        let pkey = heap.to_prop_key_invoker(self, key)?;
-        heap.get_prop_key_with_receiver_invoker(self, super_target, pkey, receiver)
+        // The key conversion can run user code that replaces the prototype and collects
+        // garbage, so root the base until the read completes.
+        let root_mark = heap.temp_roots_mark();
+        heap.push_temp_root(super_target);
+        let res = heap.to_prop_key_invoker(self, key).and_then(|pkey| {
+            heap.get_prop_key_with_receiver_invoker(self, super_target, pkey, receiver)
+        });
+        heap.truncate_temp_roots(root_mark);
+        res
     }
 
     /// Performs `GetValue` (`set` is `None`) or `PutValue` (`set` is the value and the
