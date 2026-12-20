@@ -1544,6 +1544,35 @@ mod tests {
             "let out; for (let { a, b } = { a: 1, b: 2 }; ; ) { out = [String(a), String(b)].join(','); break; }\nout;",
         );
         assert_eq!(out, "1,2");
+
+        let out = run_js("let i = 0, a = []; [a[i++] = i] = [];\na[0];");
+        assert_eq!(out, "1");
+
+        let out = run_js("let i = 0, a = []; ({ x: a[i++] = i } = {});\na[0];");
+        assert_eq!(out, "1");
+
+        let out = run_js("let i = 0, a = []; [...a[i++]] = [i];\nJSON.stringify(a);");
+        assert_eq!(out, "[[0]]");
+
+        let out = run_js(
+            "let log = []; let it = { [Symbol.iterator]() { return { next() { log.push('next'); return { done: true }; } }; } };\n[(log.push('obj'), {})[(log.push('key'), 'k')] = log.push('init')] = it; log.join();",
+        );
+        assert_eq!(out, "obj,key,next,init");
+
+        let out = run_js(
+            "let log = []; let src = { get k() { log.push('get'); } };\n({ [(log.push('name'), 'k')]: (log.push('obj'), {}).k = log.push('init') } = src); log.join();",
+        );
+        assert_eq!(out, "name,obj,get,init");
+
+        let out = run_js(
+            "function f() { let b = [], c = b; [b[0] = (b = {}, 5)] = []; return c[0]; }\nf();",
+        );
+        assert_eq!(out, "5");
+
+        let out = run_js(
+            "class C { #x; m() { let j = 0; [this.#x = j++] = []; return this.#x + j; } }\nnew C().m();",
+        );
+        assert_eq!(out, "1");
     }
 
     #[test]
@@ -1917,6 +1946,25 @@ mod tests {
 
         let out = run_js_err_name("const o = { m() { delete super.x; } };\no.m();");
         assert_eq!(out, "ReferenceError");
+
+        let out = run_js(
+            "const o = { m() { let i = 0; [super[i++] = i] = []; return this[0]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const o = { m() { let i = 0; ({ x: super[i++] = i } = {}); return this[0]; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const p1 = { set s(v) { this.r = v; } };\nconst o = { __proto__: p1, m() { [super.s = (Object.setPrototypeOf(o, {}), 1)] = []; return this.r; } };\no.m();",
+        );
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("const o = { m() { ({ ...super.r } = { z: 1 }); return this.r.z; } };\no.m();");
+        assert_eq!(out, "1");
     }
 
     #[test]

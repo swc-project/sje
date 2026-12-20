@@ -969,6 +969,16 @@ enum MemberTargetKey<'a> {
     Computed(u16),
 }
 
+/// Reference of a member assignment target, evaluated before the value to store.
+#[derive(Clone, Copy, Debug)]
+enum MemberTargetRef<'a> {
+    /// `obj.key`, `obj[key]`, or `obj.#key`, with the object value in `obj`.
+    Member { obj: u16, key: MemberTargetKey<'a> },
+    /// `super.key` or `super[key]`, with the value of `GetSuperBase` in `base` and the
+    /// unconverted key in `key`.
+    Super { base: u16, key: u16 },
+}
+
 #[derive(Clone, Copy, Debug)]
 enum VarStorage {
     /// Stored directly in a flat register of the current function.
@@ -4696,6 +4706,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadFalse { dst: done_reg });
                 for id in arr_pat.elements(self.ast).iter() {
                     let elem = self.ast.get_node_in_sub_range(id);
+                    // ECMA-262 IteratorDestructuringAssignmentEvaluation evaluates a member
+                    // target reference before it steps the iterator and evaluates the
+                    // initializer.
+                    let save_elem = self.cur().next_reg;
+                    let member_elem = match elem {
+                        Some(sub_pat) if !declare => self.member_destructuring_element(sub_pat),
+                        _ => None,
+                    };
+                    let member_ref = match member_elem {
+                        Some((mem, init)) => {
+                            Some((self.compile_member_target_reference(mem)?, init))
+                        }
+                        None => None,
+                    };
                     let skip_step = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
                         target: 0,
@@ -4714,7 +4738,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::LoadUndef { dst: item_reg });
                     let bind_pc = self.cur().current_pc();
                     self.cur_mut().patch_jump(after_step, bind_pc);
-                    if let Some(sub_pat) = elem {
+                    if let Some((target, init)) = member_ref {
+                        self.emit_member_element_store(target, init, item_reg)?;
+                        self.cur_mut().next_reg = save_elem;
+                    } else if let Some(sub_pat) = elem {
                         self.bind_pattern_with_kind(
                             sub_pat,
                             item_reg,
@@ -4725,6 +4752,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                 }
                 if let Some(rest) = arr_pat.rest(self.ast) {
+                    let target = rest.argument(self.ast);
+                    // ECMA-262 IteratorDestructuringAssignmentEvaluation evaluates a member
+                    // rest target reference before it collects the remaining values.
+                    let member_target = if declare {
+                        None
+                    } else {
+                        self.member_assignment_target(target)
+                    };
+                    let member_ref = match member_target {
+                        Some(mem) => Some(self.compile_member_target_reference(mem)?),
+                        None => None,
+                    };
                     let rest_reg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::NewArray {
                         dst: rest_reg,
@@ -4753,13 +4792,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let rest_end = self.cur().current_pc();
                     self.cur_mut().patch_jump(exit_rest, rest_end);
                     self.cur_mut().patch_jump(exit_rest2, rest_end);
-                    self.bind_pattern_with_kind(
-                        rest.argument(self.ast),
-                        rest_reg,
-                        is_global_top,
-                        declare,
-                        is_var,
-                    )?;
+                    if let Some(target_ref) = member_ref {
+                        self.emit_member_target_store(target_ref, rest_reg)?;
+                    } else {
+                        self.bind_pattern_with_kind(
+                            target,
+                            rest_reg,
+                            is_global_top,
+                            declare,
+                            is_var,
+                        )?;
+                    }
                 } else {
                     let skip_close = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
@@ -4803,6 +4846,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let prop = self.ast.get_node_in_sub_range(id);
                     let save = self.cur().next_reg;
                     let item_reg = self.cur_mut().alloc_reg();
+                    // ECMA-262 KeyedDestructuringAssignmentEvaluation evaluates a member target
+                    // reference after the property name and before it reads the property.
+                    let member_elem = if declare {
+                        None
+                    } else {
+                        self.member_destructuring_element(prop.value(self.ast))
+                    };
                     let static_key = if prop.computed(self.ast) {
                         None
                     } else {
@@ -4822,6 +4872,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 val: key_reg,
                             });
                         }
+                        let member_ref = match member_elem {
+                            Some((mem, init)) => {
+                                Some((self.compile_member_target_reference(mem)?, init))
+                            }
+                            None => None,
+                        };
                         let ic = self.cur_mut().alloc_ic();
                         self.cur_mut().emit(Instr::GetProp {
                             dst: item_reg,
@@ -4829,26 +4885,45 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             key: key_id,
                             ic,
                         });
+                        if let Some((target, init)) = member_ref {
+                            self.emit_member_element_store(target, init, item_reg)?;
+                            self.cur_mut().next_reg = save;
+                            continue;
+                        }
                     } else {
                         let key_reg = self.cur_mut().alloc_reg();
                         self.compile_property_key_expr(prop.key(self.ast), key_reg)?;
-                        if let Some(excluded) = excluded_reg {
-                            // Convert the key once, so the rest object excludes the same key
-                            // that the property read used.
+                        // The property name is converted before the member target is
+                        // evaluated. Convert the key once also with a rest element, so the
+                        // rest object excludes the same key that the property read used.
+                        if excluded_reg.is_some() || member_elem.is_some() {
                             self.cur_mut().emit(Instr::ToPropKey {
                                 dst: key_reg,
                                 src: key_reg,
                             });
+                        }
+                        if let Some(excluded) = excluded_reg {
                             self.cur_mut().emit(Instr::ArrayPush {
                                 arr: excluded,
                                 val: key_reg,
                             });
                         }
+                        let member_ref = match member_elem {
+                            Some((mem, init)) => {
+                                Some((self.compile_member_target_reference(mem)?, init))
+                            }
+                            None => None,
+                        };
                         self.cur_mut().emit(Instr::GetElem {
                             dst: item_reg,
                             obj: val_reg,
                             key: key_reg,
                         });
+                        if let Some((target, init)) = member_ref {
+                            self.emit_member_element_store(target, init, item_reg)?;
+                            self.cur_mut().next_reg = save;
+                            continue;
+                        }
                     }
                     self.bind_pattern_with_kind(
                         prop.value(self.ast),
@@ -4873,16 +4948,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.member_assignment_target(target)
                     };
                     if let Some(mem) = member_target {
-                        let obj_reg = self.cur_mut().alloc_reg();
-                        self.compile_expr_into(mem.object(self.ast), obj_reg)?;
-                        let key = self.compile_member_target_key(mem)?;
+                        let target_ref = self.compile_member_target_reference(mem)?;
                         let rest_reg = self.cur_mut().alloc_reg();
                         self.cur_mut().emit(Instr::ObjectRest {
                             dst: rest_reg,
                             src: val_reg,
                             excluded,
                         });
-                        self.emit_member_store(obj_reg, key, rest_reg)?;
+                        self.emit_member_target_store(target_ref, rest_reg)?;
                     } else {
                         let rest_reg = self.cur_mut().alloc_reg();
                         self.cur_mut().emit(Instr::ObjectRest {
@@ -8252,7 +8325,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Returns the member expression of a destructuring assignment target whose reference
-    /// ECMA-262 evaluates before the value to assign. A `super` member is not returned.
+    /// ECMA-262 evaluates before the value to assign. This includes a `super` member.
     fn member_assignment_target(&self, pat: BindingPattern<B>) -> Option<MemberExpression<B>> {
         let BindingPatternData::SimpleAssignmentTarget(target) = self.ast.binding_pattern_data(pat)
         else {
@@ -8263,10 +8336,82 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         else {
             return None;
         };
-        if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
-            return None;
-        }
         Some(mem)
+    }
+
+    /// Splits the destructuring assignment element `pat` into a member target and its
+    /// initializer. Returns `None` when the target is not a member expression.
+    fn member_destructuring_element(
+        &self,
+        pat: BindingPattern<B>,
+    ) -> Option<(MemberExpression<B>, Option<Expr<B>>)> {
+        if let BindingPatternData::AssignmentPattern(assign) = self.ast.binding_pattern_data(pat) {
+            let mem = self.member_assignment_target(assign.left(self.ast))?;
+            return Some((mem, Some(assign.right(self.ast))));
+        }
+        Some((self.member_assignment_target(pat)?, None))
+    }
+
+    /// Evaluates the reference of the member assignment target `mem` into newly allocated
+    /// registers, so that code that runs before the store cannot change it.
+    fn compile_member_target_reference(
+        &mut self,
+        mem: MemberExpression<B>,
+    ) -> CompileResult<MemberTargetRef<'a>> {
+        if self.is_super_member(mem) {
+            let (base, key) = self.compile_super_reference(mem, false)?;
+            return Ok(MemberTargetRef::Super { base, key });
+        }
+        let obj = self.cur_mut().alloc_reg();
+        self.compile_expr_into(mem.object(self.ast), obj)?;
+        let key = self.compile_member_target_key(mem)?;
+        Ok(MemberTargetRef::Member { obj, key })
+    }
+
+    /// Stores `val_reg` through a member reference that
+    /// [`Self::compile_member_target_reference`] evaluated.
+    fn emit_member_target_store(
+        &mut self,
+        target: MemberTargetRef<'a>,
+        val_reg: u16,
+    ) -> CompileResult {
+        match target {
+            MemberTargetRef::Member { obj, key } => self.emit_member_store(obj, key, val_reg),
+            MemberTargetRef::Super { base, key } => {
+                self.emit_set_super_ref(base, key, val_reg);
+                Ok(())
+            }
+        }
+    }
+
+    /// Stores `val_reg` through an evaluated member reference, after it replaces an
+    /// `undefined` value with the value of the initializer `init`. Overwrites `val_reg`.
+    fn emit_member_element_store(
+        &mut self,
+        target: MemberTargetRef<'a>,
+        init: Option<Expr<B>>,
+        val_reg: u16,
+    ) -> CompileResult {
+        if let Some(init) = init {
+            let save = self.cur().next_reg;
+            let undef_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef_reg });
+            let eq_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: eq_reg,
+                lhs: val_reg,
+                rhs: undef_reg,
+            });
+            let skip = self.cur_mut().emit(Instr::JumpIfFalse {
+                cond: eq_reg,
+                target: 0,
+            });
+            self.cur_mut().next_reg = save;
+            self.compile_expr_into(init, val_reg)?;
+            let after = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, after);
+        }
+        self.emit_member_target_store(target, val_reg)
     }
 
     fn compile_member_get(&mut self, mem: MemberExpression<B>, dst: u16) -> CompileResult {
