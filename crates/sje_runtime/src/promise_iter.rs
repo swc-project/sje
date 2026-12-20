@@ -887,7 +887,7 @@ impl Heap {
         let Some((proto, next_fn)) = self.builtin_iter_kind(oid) else {
             return false;
         };
-        self.get_object(oid).prototype == Some(proto)
+        self.get_object(oid).prototype == JsValue::from_obj_id(proto)
             && !self.has_own_object_prop(oid, next_key)
             && self.is_builtin_proto_str_fn(proto, Some(next_key), next_fn)
     }

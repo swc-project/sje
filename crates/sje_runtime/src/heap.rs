@@ -933,7 +933,8 @@ const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 = OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_EXOTIC;
 pub struct JsObject {
     slots_ptr: *mut JsValue,
     pub rare: Option<Box<ObjectRareData>>,
-    pub prototype: Option<ObjId>,
+    /// The `[[Prototype]]` value, including functions and null.
+    pub prototype: JsValue,
     pub shape_id: u32,
     inline_block: u32,
     slot_len: u8,
@@ -952,7 +953,7 @@ const _: () = {
 
 impl JsObject {
     #[inline(always)]
-    fn new_inline(prototype: Option<ObjId>, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
+    fn new_inline(prototype: JsValue, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
         Self::new_inline_with_shape(
             prototype,
             inline_block,
@@ -964,7 +965,7 @@ impl JsObject {
 
     #[inline(always)]
     fn new_inline_with_shape(
-        prototype: Option<ObjId>,
+        prototype: JsValue,
         inline_block: u32,
         slots_ptr: *mut JsValue,
         shape_id: u32,
@@ -998,7 +999,7 @@ impl JsObject {
         Self {
             slots_ptr,
             rare: Some(rare),
-            prototype,
+            prototype: prototype.map_or(JsValue::NULL, JsValue::from_obj_id),
             shape_id: ShapeTable::EMPTY_SHAPE_ID,
             inline_block: NO_INLINE_BLOCK,
             slot_len: 0,
@@ -1883,7 +1884,11 @@ impl Heap {
         let mut alloc_proto = |proto: Option<ObjId>| -> ObjId {
             let id = ObjId(objects.len() as u32);
             let (block_id, slots_ptr) = slot_pool.alloc_block();
-            let obj = JsObject::new_inline(proto, block_id, slots_ptr);
+            let obj = JsObject::new_inline(
+                proto.map_or(JsValue::NULL, JsValue::from_obj_id),
+                block_id,
+                slots_ptr,
+            );
             fast_objects.push(FastObjectView {
                 slots: slots_ptr.cast::<u64>(),
                 shape_id: obj.shape_id,
@@ -3099,6 +3104,11 @@ impl Heap {
     /// Allocates a new object with an explicit prototype.
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
+        self.alloc_object_with_proto_value(prototype.map_or(JsValue::NULL, JsValue::from_obj_id))
+    }
+
+    pub(crate) fn alloc_object_with_proto_value(&mut self, prototype: JsValue) -> ObjId {
+        debug_assert!(prototype.is_null() || prototype.is_object_like());
         self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         let obj = JsObject::new_inline(prototype, block_id, slots_ptr);
@@ -3156,7 +3166,7 @@ impl Heap {
             core::ptr::copy_nonoverlapping(values.as_ptr(), slots_ptr, values.len());
         }
         let obj = JsObject::new_inline_with_shape(
-            prototype,
+            prototype.map_or(JsValue::NULL, JsValue::from_obj_id),
             block_id,
             slots_ptr,
             shape_id,
@@ -3222,8 +3232,13 @@ impl Heap {
                 slots_ptr.add(i).write(val);
             }
         }
-        let obj =
-            JsObject::new_inline_with_shape(prototype, block_id, slots_ptr, shape_id, N as u8);
+        let obj = JsObject::new_inline_with_shape(
+            prototype.map_or(JsValue::NULL, JsValue::from_obj_id),
+            block_id,
+            slots_ptr,
+            shape_id,
+            N as u8,
+        );
         let view = FastObjectView {
             slots: slots_ptr.cast::<u64>(),
             shape_id,
@@ -3255,7 +3270,7 @@ impl Heap {
             }
         }
         let obj = JsObject::new_inline_with_shape(
-            Some(self.protos.object_proto),
+            JsValue::from_obj_id(self.protos.object_proto),
             block_id,
             slots_ptr,
             shape_id,
@@ -3291,7 +3306,10 @@ impl Heap {
             {
                 may_intercept = true;
             }
-            cur = proto.prototype;
+            if !proto.prototype.is_null() && !proto.prototype.is_object() {
+                return false;
+            }
+            cur = proto.prototype.as_obj_id();
         }
         if !may_intercept {
             return true;
@@ -3322,7 +3340,11 @@ impl Heap {
         self.charge_alloc::<JsObject>(0);
         let obj = if cap <= INLINE_SLOT_CAP {
             let (block_id, slots_ptr) = self.slot_pool.alloc_block();
-            JsObject::new_inline(Some(self.protos.object_proto), block_id, slots_ptr)
+            JsObject::new_inline(
+                JsValue::from_obj_id(self.protos.object_proto),
+                block_id,
+                slots_ptr,
+            )
         } else {
             JsObject::new_overflow(Some(self.protos.object_proto), cap)
         };
@@ -3435,12 +3457,18 @@ impl Heap {
     /// Sets the `[[Prototype]]` of `obj_id`, a new object that user code cannot reach
     /// yet. No cache depends on its prototype, so no cache is invalidated.
     pub fn init_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
-        self.get_object_mut(obj_id).prototype = proto;
+        self.get_object_mut(obj_id).prototype = proto.map_or(JsValue::NULL, JsValue::from_obj_id);
     }
 
     /// Updates `obj_id`'s `[[Prototype]]` link and invalidates prototype-set caches.
     #[inline]
     pub fn set_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
+        self.set_object_prototype_value(obj_id, proto.map_or(JsValue::NULL, JsValue::from_obj_id));
+    }
+
+    /// Sets an ordinary object's prototype, including a closure or native function.
+    pub fn set_object_prototype_value(&mut self, obj_id: ObjId, proto: JsValue) {
+        debug_assert!(proto.is_null() || proto.is_object_like());
         self.get_object_mut(obj_id).prototype = proto;
         self.bump_proto_set_version();
     }
@@ -3510,7 +3538,10 @@ impl Heap {
     ) -> bool {
         let idx = id.index();
         let obj = self.get_object_mut(id);
-        if obj.shape_id == from_shape && obj.prototype == expected_proto && obj.is_fast_shape() {
+        if obj.shape_id == from_shape
+            && obj.prototype == expected_proto.map_or(JsValue::NULL, JsValue::from_obj_id)
+            && obj.is_fast_shape()
+        {
             obj.shape_id = to_shape;
             if obj.try_push_inline_slot(value) {
                 let expected_slots = obj.slots_ptr_u64();
@@ -3835,10 +3866,7 @@ impl Heap {
     /// traps, or `JsValue::NULL` when it has none or `value` is a primitive.
     pub fn ordinary_prototype_of(&self, value: JsValue) -> JsValue {
         if let Some(oid) = value.as_obj_id() {
-            return self
-                .get_object(oid)
-                .prototype
-                .map_or(JsValue::NULL, JsValue::from_obj_id);
+            return self.get_object(oid).prototype;
         }
         if value.is_callable() {
             return self
@@ -4177,7 +4205,7 @@ impl Heap {
             if let Some(value) = self.module_export_value(oid, key) {
                 return value.unwrap_or(JsValue::UNDEFINED);
             }
-            cur = obj.prototype;
+            cur = obj.prototype.as_obj_id();
             is_own = false;
         }
         JsValue::UNDEFINED
@@ -4193,7 +4221,7 @@ impl Heap {
             {
                 return val;
             }
-            cur = obj.prototype;
+            cur = obj.prototype.as_obj_id();
         }
         JsValue::UNDEFINED
     }
@@ -4213,7 +4241,7 @@ impl Heap {
             if self.has_own_object_symbol_prop(oid, sym) {
                 return true;
             }
-            cur = self.get_object(oid).prototype;
+            cur = self.get_object(oid).prototype.as_obj_id();
         }
         false
     }
@@ -4419,7 +4447,7 @@ impl Heap {
                 }
                 return Some((oid, attrs, val));
             }
-            cur = obj.prototype;
+            cur = obj.prototype.as_obj_id();
         }
         None
     }
@@ -5195,7 +5223,7 @@ impl Heap {
             if self.has_own_object_prop(oid, key) {
                 return true;
             }
-            cur = self.get_object(oid).prototype;
+            cur = self.get_object(oid).prototype.as_obj_id();
         }
         false
     }
@@ -6135,8 +6163,8 @@ impl Heap {
                         continue;
                     }
                     if let Some(obj) = &self.objects[oid.index()] {
-                        if let Some(proto) = obj.prototype {
-                            worklist.push(JsValue::from_obj_id(proto));
+                        if !obj.prototype.is_null() {
+                            worklist.push(obj.prototype);
                         }
                         worklist.extend(obj.slots().iter().copied());
                         if let Some(rare) = obj.rare() {

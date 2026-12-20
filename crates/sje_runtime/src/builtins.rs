@@ -2927,17 +2927,13 @@ fn object_create(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let proto_arg = args.first().copied().unwrap_or(JsValue::NULL);
-    let proto = if proto_arg.is_null() {
-        None
-    } else if let Some(oid) = proto_arg.as_obj_id() {
-        Some(oid)
-    } else {
+    let proto = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !proto.is_null() && !proto.is_object_like() {
         return Err(JsError::type_error(
             "Object prototype may only be an Object or null",
         ));
-    };
-    let obj_id = heap.alloc_object_with_proto(proto);
+    }
+    let obj_id = heap.alloc_object_with_proto_value(proto);
     let obj_val = JsValue::from_obj_id(obj_id);
     if let Some(&props) = args.get(1)
         && !props.is_undefined()
@@ -3461,21 +3457,8 @@ pub(crate) fn object_get_prototype_of(
             "Cannot convert undefined or null to object",
         ));
     }
-    if let Some(oid) = target.as_obj_id() {
-        if heap.is_proxy_obj(oid) {
-            return heap.proxy_get_prototype_of(invoker, oid);
-        }
-        return Ok(heap
-            .get_object(oid)
-            .prototype
-            .map(JsValue::from_obj_id)
-            .unwrap_or(JsValue::NULL));
-    }
-    if target.is_array() {
-        return Ok(JsValue::from_obj_id(heap.protos.array_proto));
-    }
     if target.is_object_like() {
-        return Ok(heap.ordinary_prototype_of(target));
+        return heap.get_prototype_of_val(invoker, target);
     }
     if target.is_string() {
         return Ok(JsValue::from_obj_id(heap.protos.string_proto));
