@@ -48,6 +48,36 @@ fn object_file() {
 }
 
 #[test]
+fn build_output_paths() {
+    let dir = work_dir("paths.with.dots");
+    let build = |args: &[&str]| {
+        Command::new(SJE)
+            .current_dir(&dir)
+            .arg("build")
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+    };
+    let source = "console.log(1)";
+    fs::write(dir.join("prog"), source).unwrap();
+    fs::write(dir.join("app.js"), source).unwrap();
+    fs::write(dir.join("link.sh"), r#"printf EXE > "$4""#).unwrap();
+    let link = |input: &str| build(&[input, "--linker", "sh link.sh", "--runtime-lib", "link.sh"]);
+
+    assert!(link("prog").success());
+    assert_eq!(fs::read_to_string(dir.join("prog")).unwrap(), source);
+    assert_eq!(fs::read(dir.join("prog.out")).unwrap(), b"EXE");
+
+    assert!(link("app.js").success());
+    assert_eq!(fs::read(dir.join("app")).unwrap(), b"EXE");
+
+    fs::hard_link(dir.join("app.js"), dir.join("alias.o")).unwrap();
+    assert!(!build(&["app.js", "-o", "alias.o"]).success());
+    assert_eq!(fs::read_to_string(dir.join("app.js")).unwrap(), source);
+}
+
+#[test]
 fn missing_runtime_lib() {
     let dir = work_dir("missing_runtime_lib");
     let script = dir.join("main.js");

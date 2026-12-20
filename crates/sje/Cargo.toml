@@ -17,6 +17,7 @@ cross-target = ["sje_aot/cross-target"]
 jit = ["sje_aot/jit"]
 
 [dependencies]
+same-file = "1"
 sje_aot      = { workspace = true }
 sje_compiler = { workspace = true }
 sje_malloc   = { workspace = true }

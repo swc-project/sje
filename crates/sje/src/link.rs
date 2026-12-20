@@ -46,8 +46,13 @@ pub fn link_executable(object: &[u8], output: &Path, options: &LinkOptions) -> R
     let mut object_path = output.as_os_str().to_owned();
     object_path.push(".sje-link.o");
     let object_path = PathBuf::from(object_path);
-    fs::write(&object_path, object)
-        .map_err(|e| format!("failed to write `{}`: {e}", object_path.display()))?;
+    let mut file = fs::File::create_new(&object_path)
+        .map_err(|e| format!("failed to create `{}`: {e}", object_path.display()))?;
+    if let Err(e) = std::io::Write::write_all(&mut file, object) {
+        let _ = fs::remove_file(&object_path);
+        return Err(format!("failed to write `{}`: {e}", object_path.display()));
+    }
+    drop(file);
 
     let mut command = Command::new(program);
     command

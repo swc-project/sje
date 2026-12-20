@@ -203,8 +203,16 @@ fn main() -> ExitCode {
                         EmitKind::Obj => input.with_extension("o"),
                         EmitKind::Exe => input.with_extension(env::consts::EXE_EXTENSION),
                     };
-                    output.to_string_lossy().into_owned()
+                    if output == input {
+                        format!("{path}.out")
+                    } else {
+                        output.to_string_lossy().into_owned()
+                    }
                 });
+                if same_file::is_same_file(path, &output).unwrap_or(false) {
+                    eprintln!("error: build output would overwrite the input file `{path}`");
+                    return ExitCode::FAILURE;
+                }
                 build_native(path, &output, emit, &link_options, profile)
             }
             None => {
