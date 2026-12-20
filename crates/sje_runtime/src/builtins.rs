@@ -3937,6 +3937,7 @@ fn map_delete(
     if let Some(slot) = map.index.remove(&ck) {
         map.entries[slot] = None;
         map.len -= 1;
+        map.order.compact(&mut map.entries, &mut map.index);
         Ok(JsValue::TRUE)
     } else {
         Ok(JsValue::FALSE)
@@ -3951,7 +3952,7 @@ fn map_clear(
 ) -> JsResult<JsValue> {
     let mid = require_map(this_val)?;
     let map = heap.get_map_mut(mid);
-    map.cleared_slots += map.entries.len();
+    map.order.clear(map.entries.len());
     map.entries.clear();
     map.index.clear();
     map.len = 0;
@@ -3977,11 +3978,11 @@ fn map_for_each(
     let mut idx: usize = 0;
     loop {
         let map = heap.get_map(mid);
-        let pos = idx.saturating_sub(map.cleared_slots);
+        let pos = map.order.position(idx);
         let Some(&entry) = map.entries.get(pos) else {
             break;
         };
-        idx = map.cleared_slots + pos + 1;
+        idx = map.order.cursor(pos) + 1;
         if let Some((k, v)) = entry {
             invoker.invoke(heap, cb, this_arg, &[v, k, this_val])?;
         }
@@ -4155,6 +4156,7 @@ fn set_delete(
     if let Some(slot) = set.index.remove(&ck) {
         set.entries[slot] = None;
         set.len -= 1;
+        set.order.compact(&mut set.entries, &mut set.index);
         Ok(JsValue::TRUE)
     } else {
         Ok(JsValue::FALSE)
@@ -4169,7 +4171,7 @@ fn set_clear(
 ) -> JsResult<JsValue> {
     let sid = require_set(this_val)?;
     let set = heap.get_set_mut(sid);
-    set.cleared_slots += set.entries.len();
+    set.order.clear(set.entries.len());
     set.entries.clear();
     set.index.clear();
     set.len = 0;
@@ -4195,11 +4197,11 @@ fn set_for_each(
     let mut idx: usize = 0;
     loop {
         let set = heap.get_set(sid);
-        let pos = idx.saturating_sub(set.cleared_slots);
+        let pos = set.order.position(idx);
         let Some(&entry) = set.entries.get(pos) else {
             break;
         };
-        idx = set.cleared_slots + pos + 1;
+        idx = set.order.cursor(pos) + 1;
         if let Some(v) = entry {
             invoker.invoke(heap, cb, this_arg, &[v, v, this_val])?;
         }

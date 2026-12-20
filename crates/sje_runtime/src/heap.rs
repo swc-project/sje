@@ -1377,17 +1377,75 @@ pub enum CollectionKey {
     BigInt(BigInt),
 }
 
+/// Logical insertion indices survive deletion, compaction, and clear.
+/// Only the prefix retained by the last compaction needs explicit indices.
+/// New slots follow the prefix in consecutive order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CollectionOrder {
+    prefix: Vec<usize>,
+    tail_start: usize,
+}
+
+impl CollectionOrder {
+    pub(crate) fn position(&self, cursor: usize) -> usize {
+        if cursor >= self.tail_start {
+            self.prefix.len() + (cursor - self.tail_start)
+        } else {
+            self.prefix.partition_point(|&id| id < cursor)
+        }
+    }
+
+    pub(crate) fn cursor(&self, pos: usize) -> usize {
+        if pos < self.prefix.len() {
+            self.prefix[pos]
+        } else {
+            self.tail_start + (pos - self.prefix.len())
+        }
+    }
+
+    pub(crate) fn clear(&mut self, slots: usize) {
+        self.tail_start = self.cursor(slots);
+        self.prefix.clear();
+    }
+
+    pub(crate) fn compact<T>(
+        &mut self,
+        entries: &mut Vec<Option<T>>,
+        index: &mut FxHashMap<CollectionKey, usize>,
+    ) {
+        if index.is_empty() {
+            self.clear(entries.len());
+            entries.clear();
+            return;
+        }
+        if entries.len() < 32 || index.len() > entries.len() / 2 {
+            return;
+        }
+        let tail_start = self.cursor(entries.len());
+        let mut prefix = Vec::with_capacity(index.len());
+        let mut remap = vec![0; entries.len()];
+        for (pos, entry) in entries.iter().enumerate() {
+            if entry.is_some() {
+                remap[pos] = prefix.len();
+                prefix.push(self.cursor(pos));
+            }
+        }
+        entries.retain(Option::is_some);
+        for slot in index.values_mut() {
+            *slot = remap[*slot];
+        }
+        self.prefix = prefix;
+        self.tail_start = tail_start;
+    }
+}
+
 /// Heap-allocated insertion-ordered JavaScript `Map`.
 #[derive(Clone, Debug, Default)]
 pub struct JsMap {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
-    /// Number of slots that `clear()` removed from the front of `entries`.
-    ///
-    /// The spec keeps cleared slots as empty entries, so a slot's index in the
-    /// spec's `[[MapData]]` list is `cleared_slots + <index in entries>`.
-    pub cleared_slots: usize,
+    pub(crate) order: CollectionOrder,
     pub extra_props: Option<ObjId>,
 }
 
@@ -1397,11 +1455,7 @@ pub struct JsSet {
     pub entries: Vec<Option<JsValue>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
-    /// Number of slots that `clear()` removed from the front of `entries`.
-    ///
-    /// The spec keeps cleared slots as empty entries, so a slot's index in the
-    /// spec's `[[SetData]]` list is `cleared_slots + <index in entries>`.
-    pub cleared_slots: usize,
+    pub(crate) order: CollectionOrder,
     pub extra_props: Option<ObjId>,
 }
 

@@ -2103,9 +2103,9 @@ fn set_record_keys(
 /// after `clear()` are still visited.
 fn set_data_next(h: &Heap, sid: sje_value::SetId, idx: &mut usize) -> Option<Option<JsValue>> {
     let set = h.get_set(sid);
-    let pos = idx.saturating_sub(set.cleared_slots);
+    let pos = set.order.position(*idx);
     let entry = *set.entries.get(pos)?;
-    *idx = set.cleared_slots + pos + 1;
+    *idx = set.order.cursor(pos) + 1;
     Some(entry)
 }
 
@@ -2181,6 +2181,7 @@ fn set_remove_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
     if let Some(slot) = s.index.remove(&ck) {
         s.entries[slot] = None;
         s.len -= 1;
+        s.order.compact(&mut s.entries, &mut s.index);
     }
 }
 
@@ -2269,9 +2270,9 @@ fn set_difference(
     with_set_method(h, inv, t, a, "difference", |h, inv, sid, rec| {
         let out = copy_set(h, sid);
         if h.get_set(sid).len as f64 <= rec.size {
-            // Only this function changes `out`, so its length does not grow.
-            for pos in 0..h.get_set(out).entries.len() {
-                if let Some(v) = h.get_set(out).entries[pos]
+            let mut idx = 0;
+            while let Some(entry) = set_data_next(h, out, &mut idx) {
+                if let Some(v) = entry
                     && set_record_has(h, inv, &rec, v)?
                 {
                     set_remove_elem(h, out, v);
