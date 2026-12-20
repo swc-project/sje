@@ -338,6 +338,15 @@ mod tests {
         );
         assert_eq!(out, "default: 1\ndefault: 2\nx: 1\ndefault: 1");
 
+        let out = run_js("console.count({toString(){return 'x'}}); console.count('x')");
+        assert_eq!(out, "x: 1\nx: 2");
+
+        let out = run_js_err_name("console.countReset({toString(){throw new RangeError()}})");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("console.timeLog(Symbol())");
+        assert_eq!(out, "TypeError");
+
         let out = run_js("console.time('t'); console.timeLog('t'); console.timeEnd('t')");
         assert_eq!(out.lines().count(), 2);
         assert!(

@@ -1156,11 +1156,16 @@ fn console_line(heap: &mut Heap, mut line: String, stderr: bool) {
     }
 }
 
-fn console_label(heap: &Heap, args: &[JsValue]) -> String {
-    args.first()
-        .filter(|v| !v.is_undefined())
-        .map(|&v| heap.value_to_string(v))
-        .unwrap_or_else(|| "default".to_owned())
+fn console_label(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+) -> JsResult<String> {
+    let Some(&value) = args.first().filter(|v| !v.is_undefined()) else {
+        return Ok("default".to_owned());
+    };
+    let id = heap.to_string_checked(invoker, value)?;
+    Ok(heap.get_str(id).to_owned())
 }
 
 fn console_log(
@@ -1251,11 +1256,11 @@ fn console_clear(
 
 fn console_count(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let label = console_label(heap, args);
+    let label = console_label(heap, invoker, args)?;
     let count = heap.console_counts.entry(label.clone()).or_default();
     *count += 1;
     let line = format!("{label}: {count}");
@@ -1265,11 +1270,11 @@ fn console_count(
 
 fn console_count_reset(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let label = console_label(heap, args);
+    let label = console_label(heap, invoker, args)?;
     heap.console_counts.remove(&label);
     Ok(JsValue::UNDEFINED)
 }
@@ -1296,17 +1301,22 @@ fn console_assert(
 
 fn console_time(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let label = console_label(heap, args);
+    let label = console_label(heap, invoker, args)?;
     heap.timers.entry(label).or_insert_with(Instant::now);
     Ok(JsValue::UNDEFINED)
 }
 
-fn print_timer(heap: &mut Heap, args: &[JsValue], end: bool) {
-    let label = console_label(heap, args);
+fn print_timer(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    end: bool,
+) -> JsResult<JsValue> {
+    let label = console_label(heap, invoker, args)?;
     let start = if end {
         heap.timers.remove(&label)
     } else {
@@ -1321,26 +1331,25 @@ fn print_timer(heap: &mut Heap, args: &[JsValue], end: bool) {
         }
         console_line(heap, line, false);
     }
+    Ok(JsValue::UNDEFINED)
 }
 
 fn console_time_log(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    print_timer(heap, args, false);
-    Ok(JsValue::UNDEFINED)
+    print_timer(heap, invoker, args, false)
 }
 
 fn console_time_end(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    print_timer(heap, args, true);
-    Ok(JsValue::UNDEFINED)
+    print_timer(heap, invoker, args, true)
 }
 
 fn console_table(
