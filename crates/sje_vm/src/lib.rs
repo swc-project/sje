@@ -803,6 +803,11 @@ mod tests {
 
         let out = run_js_err_name("function F() {}\nF.prototype = 1; ({}) instanceof F;");
         assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "function F() {}\nF.prototype = function P() {}; function g() {} Object.setPrototypeOf(g, F.prototype); [g instanceof F, (() => {}) instanceof F].join();",
+        );
+        assert_eq!(out, "true,false");
     }
 
     #[test]

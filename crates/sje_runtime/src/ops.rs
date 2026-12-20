@@ -3084,13 +3084,13 @@ impl Heap {
                         "Function has non-object prototype in instanceof check",
                     ));
                 }
-                // No object can inherit from a `prototype` that is not an ordinary object.
-                Some(_) => return Ok(false),
-                None => Some(self.closure_prototype(fid)),
+                // A function or a proxy can be in the chain of another function.
+                Some(value) => Some(value),
+                None => Some(JsValue::from_obj_id(self.closure_prototype(fid))),
             }
         } else {
             let p = self.get_property(rhs, self.well_known.prototype)?;
-            p.as_obj_id()
+            p.as_obj_id().map(JsValue::from_obj_id)
         };
         let Some(target_proto) = target_proto else {
             // Handle built-in constructors (Array, Map, Set, Error)
@@ -3112,7 +3112,6 @@ impl Heap {
 
         // The chain of a function can hold other functions and proxies before it
         // reaches an ordinary object. Walk without traps until a Proxy appears.
-        let target_proto = JsValue::from_obj_id(target_proto);
         let mut cur = lhs;
         loop {
             if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {
