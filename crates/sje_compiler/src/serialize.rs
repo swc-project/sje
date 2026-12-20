@@ -714,7 +714,12 @@ fn decode_function_tables_and_code_len(
     ))
 }
 
+/// Number of dense wire opcodes (`0..OPCODE_COUNT`).
 const OPCODE_COUNT: usize = 122;
+/// First wire opcode of the high range. Opcodes `OPCODE_COUNT..HIGH_OPCODE_BASE` are unassigned.
+const HIGH_OPCODE_BASE: usize = 180;
+/// Number of wire opcodes in the high range, which starts at `HIGH_OPCODE_BASE`.
+const HIGH_OPCODE_COUNT: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -740,8 +745,8 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=121` dispatch into a single dense jump table pointing directly at the 15
-/// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
+/// entire `0..=121` and `180` dispatch into a single dense jump table pointing directly at
+/// the 15 compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
         $op:expr,
@@ -767,7 +772,7 @@ macro_rules! dispatch_op_shape {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 => $u16,
-            45 | 96 => $u32,
+            45 | 96 | 180 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
@@ -818,7 +823,7 @@ macro_rules! dispatch_le_decode_shape {
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 => $payload6,
@@ -908,12 +913,10 @@ const _: () = {
     assert!(1 + BUF_SLACK_BYTES >= MAX_INSTR_BYTES);
 
     let mut op = 0usize;
-    while op < OPCODE_COUNT {
-        assert!(shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8);
-        op += 1;
-    }
     while op < 256 {
-        assert!(shape_of_op(op as u8) as u8 == InstrShape::Invalid as u8);
+        let assigned = op < OPCODE_COUNT
+            || (op >= HIGH_OPCODE_BASE && op < HIGH_OPCODE_BASE + HIGH_OPCODE_COUNT);
+        assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == assigned);
         op += 1;
     }
 
@@ -1254,6 +1257,7 @@ const _: () = {
             } => check_u16_u32_u16x2(&instr, 94, handled, name, src, limit),
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
             Instr::DirectEval { .. } => check_rare(instr, 119),
             Instr::GetIterator { .. } => check_rare(instr, 98),
@@ -1686,11 +1690,18 @@ const _: () = {
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
     ];
+    const HIGH_SAMPLES: [Instr; HIGH_OPCODE_COUNT] = [Instr::DeclareGlobals { decls: 0 }];
 
     let mut i = 0;
     while i < OPCODE_COUNT {
         assert!(tag_of(&SAMPLES[i]) == i as u8);
         verify_variant(SAMPLES[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < HIGH_OPCODE_COUNT {
+        assert!(tag_of(&HIGH_SAMPLES[i]) as usize == HIGH_OPCODE_BASE + i);
+        verify_variant(HIGH_SAMPLES[i]);
         i += 1;
     }
 };
@@ -3439,6 +3450,7 @@ mod tests {
                 is_async: true,
             },
             Instr::ThrowTypeError { msg: 808 },
+            Instr::DeclareGlobals { decls: 809 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,

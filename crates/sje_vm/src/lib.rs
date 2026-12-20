@@ -4149,13 +4149,109 @@ mod tests {
         assert_eq!(out, "TypeError: boom");
     }
 
+    /// Runs `scripts` one after another in one realm and returns the result of the last
+    /// script, or the name of the error that the first failing script throws.
+    fn run_scripts(scripts: &[&str]) -> String {
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(compile_source("", "test.js").unwrap(), &mut heap);
+        vm.run(&mut heap).unwrap();
+        let mut out = String::new();
+        for src in scripts {
+            match sje_runtime::JsInvoker::eval_source(&mut vm, &mut heap, src) {
+                Ok(val) => out = heap.value_to_string(val),
+                Err(JsError::Runtime { kind, .. }) => return kind.to_owned(),
+                Err(JsError::Thrown(val)) => {
+                    let text = heap.value_to_string(val);
+                    return text.split(':').next().unwrap_or_default().to_owned();
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn global_declarations() {
+        assert_eq!(run_scripts(&["var x = 1;", "let x = 2;"]), "SyntaxError");
+
+        assert_eq!(run_scripts(&["let x = 1;", "var x;"]), "SyntaxError");
+
+        assert_eq!(
+            run_scripts(&["let x = 1;", "function x() {}"]),
+            "SyntaxError"
+        );
+
+        assert_eq!(run_scripts(&["eval('var x = 1');", "let x = 2; x"]), "2");
+
+        assert_eq!(run_scripts(&["function NaN() {}"]), "TypeError");
+
+        assert_eq!(
+            run_scripts(&["Object.preventExtensions(globalThis);", "var x;"]),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_scripts(&["function f() { return x; }", "f(); let x = 1;"]),
+            "ReferenceError"
+        );
+
+        assert_eq!(run_scripts(&["const x = 1;", "x = 2;"]), "TypeError");
+
+        assert_eq!(
+            run_js("var x; Object.getOwnPropertyDescriptor(globalThis, 'x').configurable"),
+            "false"
+        );
+
+        assert_eq!(
+            run_js("function f() {} Object.getOwnPropertyDescriptor(globalThis, 'f').configurable"),
+            "false"
+        );
+    }
+
     #[test]
     fn global_object_bindings() {
+        assert_eq!(run_js("globalThis.x = 1; x"), "1");
+
+        assert_eq!(
+            run_js("Object.defineProperty(globalThis, 'x', { get() { return 2; } }); x"),
+            "2"
+        );
+
+        assert_eq!(run_js("let x = 1; String(globalThis.x)"), "undefined");
+
+        assert_eq!(run_js("x = 1; globalThis.x"), "1");
+
+        assert_eq!(run_js("NaN = 1; String(NaN)"), "NaN");
+
         assert_eq!(
             run_js(
                 "const d = Object.getOwnPropertyDescriptor(globalThis, 'NaN'); `${d.writable},${d.enumerable},${d.configurable}`"
             ),
             "false,false,false"
+        );
+    }
+
+    #[test]
+    fn eval_declarations() {
+        assert_eq!(run_js("eval('let x = 1'); typeof x"), "undefined");
+
+        assert_eq!(
+            run_js("eval('let x = 1; function f() { return x; } f()')"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js("(0, eval)('\"use strict\"; var x = 1'); typeof x"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js("eval('\"use strict\"; function f() {}'); typeof f"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js("function g() { eval('var x = 1'); return x; } g() + ',' + ('x' in globalThis)"),
+            "1,false"
         );
     }
 

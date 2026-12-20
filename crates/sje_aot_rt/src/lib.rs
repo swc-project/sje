@@ -391,6 +391,7 @@ define_runtime_symbols!(
     sje_rt_gc_safepoint,
     sje_rt_direct_eval,
     sje_rt_coerce_this,
+    sje_rt_declare_globals,
 );
 
 #[inline(always)]
@@ -828,22 +829,22 @@ unsafe fn sje_rt_get_global_slow(ctx: *mut AotContext, idx: usize, ver: u64) -> 
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
         let key = vm.prepared().str_ids()[idx];
-        match heap.get_global(key) {
-            Some(val) => {
-                vm.global_cache_mut()[idx] = GlobalCacheEntry {
-                    version: ver,
-                    value: val,
-                };
-                val.raw_bits()
-            }
-            None => {
-                (*ctx).last_error = Some(JsError::reference_error(format!(
-                    "{} is not defined",
-                    heap.get_str(key)
-                )));
-                EXCEPTION_SENTINEL
-            }
+        if let Some(val) = heap.global_binding_cacheable(key) {
+            vm.global_cache_mut()[idx] = GlobalCacheEntry {
+                version: ver,
+                value: val,
+            };
+            return val.raw_bits();
         }
+        // Reading an accessor property of the global object can run JavaScript code.
+        let res = heap.get_global_binding(vm, key);
+        (*ctx).refresh_views();
+        let res = res.and_then(|val| {
+            val.ok_or_else(|| {
+                JsError::reference_error(format!("{} is not defined", heap.get_str(key)))
+            })
+        });
+        (*ctx).finish(res)
     }
 }
 
@@ -868,11 +869,43 @@ unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> 
     unsafe { (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits() }
 }
 
+/// Runs `Instr::DeclareGlobals` for the declarations in module string `decls_idx`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val: u64) {
+unsafe extern "C" fn sje_rt_declare_globals(ctx: *mut AotContext, decls_idx: u32) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let res = (*ctx)
+            .vm()
+            .declare_globals(heap, decls_idx)
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).finish(res)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_set_global(ctx: *mut AotContext, name_idx: u32, val: u64) -> u64 {
     unsafe {
         let key = StrId(*(*ctx).str_ids_ptr.add(name_idx as usize));
-        (*ctx).heap().set_global_by_id(key, v(val));
+        let heap = (*ctx).heap();
+        if heap.try_set_global_binding_fast(key, v(val)) {
+            return JsValue::UNDEFINED.raw_bits();
+        }
+        set_global_slow(ctx, key, val)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn set_global_slow(ctx: *mut AotContext, key: StrId, val: u64) -> u64 {
+    unsafe {
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        // Assigning to an accessor property of the global object can run JavaScript code.
+        let res = heap
+            .set_global_binding(vm, key, v(val))
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
     }
 }
 

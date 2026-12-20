@@ -14,8 +14,9 @@ use swc_next_ecma_semantic::{
 use crate::{
     ir::{
         CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
-        METHOD_KIND_METHOD, METHOD_KIND_SET, ModuleDep, ReturnHandler, UpvalueDesc,
+        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
+        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, ModuleDep, ReturnHandler,
+        UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -363,6 +364,7 @@ fn compile_with_source_type(
             let fast_result: Option<CompiledModule> = parsed.ast.with(|ast| {
                 let total_fn_count = fast_prefilter_script(ast)?;
                 let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
+                ctx.set_eval_context(eval_ctx);
                 ctx.compile_program(ast.root_program())
                     .ok()
                     .map(|()| ctx.finish())
@@ -398,6 +400,7 @@ fn compile_with_source_type(
         }
         parsed.ast.with(|ast| {
             let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, is_module);
+            ctx.set_eval_context(eval_ctx);
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
             Ok(ctx.finish())
@@ -1767,6 +1770,20 @@ struct ModuleCompiler<'a, 's, B> {
     /// Name nodes of function declarations already instantiated at the start of their
     /// block, which their statement only re-evaluates for Annex B.3.2.
     hoisted_block_fns: FxHashSet<NodeId>,
+    /// Whether this compilation unit is eval code (ECMA-262 PerformEval).
+    is_eval: bool,
+    /// Whether this compilation unit is eval code that keeps its `var` and function bindings
+    /// in `Heap::function_eval_vars`: eval code from a direct eval call whose variable
+    /// environment is a function's ([`DirectEvalContext::function_var_env`]), and strict eval
+    /// code that contains a direct eval call.
+    eval_in_function: bool,
+    /// Whether the top-level code of this eval code keeps its declarations in its own
+    /// environment at scope depth 1. Its `let`, `const`, and `class` declarations are always
+    /// there, and its `var` and function declarations are there when `local_var_env` is set.
+    eval_top_scope: bool,
+    /// Whether this eval code is strict mode code, which keeps its `var` and function
+    /// declarations in its own variable environment.
+    local_var_env: bool,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1797,6 +1814,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_deps: Vec::new(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            is_eval: false,
+            eval_in_function: false,
+            eval_top_scope: false,
+            local_var_env: false,
         }
     }
 
@@ -1841,6 +1862,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             module_deps: Vec::new(),
             class_depth: 0,
             hoisted_block_fns: FxHashSet::default(),
+            is_eval: false,
+            eval_in_function: false,
+            eval_top_scope: false,
+            local_var_env: false,
         }
     }
 
@@ -2160,21 +2185,49 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Records that the code is the eval code of a call with the static context `eval_ctx`,
+    /// or of an indirect eval call when it is the default context.
+    fn set_eval_context(&mut self, eval_ctx: Option<&DirectEvalContext>) {
+        self.is_eval = eval_ctx.is_some();
+        self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
+    }
+
     fn compile_program(&mut self, program: Program<B>) -> CompileResult {
         let main_name = self.intern_str("<main>");
         let _ = self.reserve_proto(); // reserve proto_id 0
         let is_module = self.is_module;
         let strict = self.has_use_strict(program.directives(self.ast));
+        let body_stmts = program.body(self.ast);
+        if self.is_eval {
+            // Eval code has its own lexical environment (ECMA-262 PerformEval), and strict eval
+            // code also has its own variable environment.
+            if self.is_fast() {
+                if strict || self.has_top_level_lexical_decl(body_stmts) {
+                    return Err(CompileFailure::Bail);
+                }
+            } else {
+                self.eval_top_scope = true;
+                if strict {
+                    // The code of a nested direct eval call cannot access the bindings of this
+                    // eval code. Such eval code keeps its bindings where eval code in a
+                    // function does, so the nested eval code can access them.
+                    if self.references_name("eval") {
+                        self.eval_in_function = true;
+                    } else {
+                        self.local_var_env = true;
+                    }
+                }
+            }
+        }
+        let eval_top_scope = self.eval_top_scope;
         let builder = self.push_builder(main_name, 0, false, false, true);
         builder.strict |= strict;
-        if is_module {
+        if is_module || eval_top_scope {
             builder.scope_depth = 1;
         }
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
-
-        let body_stmts = program.body(self.ast);
 
         // Pre-scan module exports so live updates know which local names are exported.
         if self.is_module {
@@ -2223,8 +2276,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
                     // Eligible for CallKnown if script top-level & never written to.
                     // On the fast path, speculatively register every top-level function
-                    // and bail if any global write targets a registered name.
-                    if !self.is_module && !func.generator(self.ast) && !func.r#async(self.ast) {
+                    // and bail if any global write targets a registered name. A function of
+                    // full-path eval code can capture the lexical bindings of the eval code,
+                    // which `CallKnown` does not provide.
+                    if !self.is_module
+                        && !self.eval_top_scope
+                        && !func.generator(self.ast)
+                        && !func.r#async(self.ast)
+                    {
                         match &self.semantic {
                             SemanticData::Fast(_) => {
                                 self.known_functions.insert(None, name, proto_id);
@@ -2287,28 +2346,48 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
-        // Annex B.3.2.2: create the global `var` binding of each eligible block-level function,
-        // initialized to `undefined` unless the global already exists.
-        if !self.is_module && self.has_any_var {
-            let mut hoisted_vars = Vec::new();
-            self.collect_hoisted_vars(body_stmts, &mut hoisted_vars);
-            let tmp = self.cur_mut().alloc_reg();
-            for var in hoisted_vars.into_iter().filter(|var| var.annex_b) {
-                let name_id = self.intern_str(var.name);
-                self.cur_mut().emit(Instr::GetGlobalOrUndef {
-                    dst: tmp,
-                    name: name_id,
-                });
-                self.cur_mut().emit(Instr::SetGlobal {
-                    name: name_id,
-                    src: tmp,
-                });
+        // GlobalDeclarationInstantiation (or EvalDeclarationInstantiation): check the
+        // declarations against the existing global bindings and create their bindings,
+        // including the `var` binding of each eligible block-level function (Annex B.3.2.2).
+        if !self.is_module && !self.local_var_env {
+            let fn_names: Vec<&'a str> = hoisted_fns.iter().map(|&(_, _, name, _)| name).collect();
+            let decls = self.global_declarations(body_stmts, &fn_names);
+            if !decls.is_empty() {
+                let decls = self.intern_cow(Cow::Owned(decls.encode()));
+                self.cur_mut().emit(Instr::DeclareGlobals { decls });
             }
-            self.cur_mut().next_reg = tmp;
         }
+        if self.local_var_env {
+            // EvalDeclarationInstantiation with a variable environment of the eval code.
+            self.hoist_var_declarations(body_stmts);
+            for &(_, _, name, _) in &hoisted_fns {
+                self.cur_mut().declare_local(Cow::Borrowed(name), true);
+            }
+        }
+        // Bind the lexical names of eval code before compiling the functions that can
+        // reference them, as a function body does.
+        let mut lexical_stmts = body_stmts.iter();
+        let mut bind_lexical_names_before = |this: &mut Self, func: Function<B>| {
+            if !this.eval_top_scope {
+                return;
+            }
+            for id in lexical_stmts.by_ref() {
+                let stmt = this.ast.get_node_in_sub_range(id);
+                let is_func = this.block_function_decl(stmt).is_some_and(|(_, id)| {
+                    func.id(this.ast)
+                        .is_some_and(|func_id| func_id.node_id() == id.node_id())
+                });
+                if is_func {
+                    break;
+                }
+                this.predeclare_lexical_stmt(stmt);
+            }
+        };
 
-        // Compile hoisted top-level functions and bind them to globals (script) or module locals.
+        // Compile hoisted top-level functions and bind them to globals (script), module
+        // locals, or eval code locals.
         for (func, proto_id, name, default_exp) in hoisted_fns {
+            bind_lexical_names_before(self, func);
             self.compile_function_into(func, Some(proto_id), false, None)?;
             let tmp = self.cur_mut().alloc_reg();
             self.cur_mut()
@@ -2324,6 +2403,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         val: tmp,
                     });
                 }
+            } else if self.local_var_env {
+                let storage = self
+                    .cur()
+                    .lookup_local(name)
+                    .expect("eval code function binding must be declared");
+                self.emit_store_storage(storage, tmp);
             } else {
                 let name_str = self.intern_str(name);
                 self.cur_mut().emit(Instr::SetGlobal {
@@ -3355,8 +3440,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let SemanticData::Full { semantic, .. } = &self.semantic else {
             return;
         };
-        let is_global = semantic.scope(semantic.scope_of_symbol(companion)).kind
-            == swc_next_ecma_semantic::scope::ScopeKind::Global;
+        let is_global = !self.local_var_env
+            && semantic.scope(semantic.scope_of_symbol(companion)).kind
+                == swc_next_ecma_semantic::scope::ScopeKind::Global;
+        // The `var` bindings of eval code are in its top-level scope.
+        let var_depth = u32::from(self.cur().is_top_level && self.eval_top_scope);
         let name = self.ast.get_utf8(id.name(self.ast));
         let Some(src) = self.cur().lookup_local(name) else {
             return;
@@ -3385,7 +3473,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .cur()
             .locals
             .iter()
-            .find(|b| b.scope_depth == 0 && b.name == name)
+            .find(|b| b.scope_depth == var_depth && b.name == name)
             .map(|b| b.storage)
         {
             self.emit_store_storage(target, val);
@@ -4171,6 +4259,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// code outside functions, unless a binding such as a catch parameter shadows the name.
     fn script_var_is_global(&self, name: &str) -> bool {
         !self.is_module
+            && !self.local_var_env
             && self.fn_stack.len() == 1
             && self.cur().is_top_level
             && self.cur().lookup_local(name).is_none()
@@ -4230,11 +4319,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if let Some(expr) = init {
                         self.compile_named_expr_into(expr, tmp, binding_fn_name.clone())?;
                     } else if kind == VariableKind::Var {
-                        // `var x;` keeps the value of an existing global.
-                        self.cur_mut().emit(Instr::GetGlobalOrUndef {
-                            dst: tmp,
-                            name: name_id,
-                        });
+                        // `var x;` does nothing: the instantiation of the script created the
+                        // binding, and an existing global keeps its value.
+                        self.cur_mut().next_reg = save;
+                        continue;
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
@@ -5674,6 +5762,96 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
         }
+    }
+
+    /// Whether the code references an identifier named `name`. Always `true` on the fast path.
+    fn references_name(&self, name: &str) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return true;
+        };
+        semantic
+            .iter_references()
+            .any(|entry| raw_ast.get_utf8(entry.reference.name) == name)
+    }
+
+    /// Whether `stmts` declare a `let`, `const`, or `class` binding at their top level.
+    fn has_top_level_lexical_decl(&self, stmts: SubRange<Stmt<B>>) -> bool {
+        stmts.iter().any(|id| {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+                return false;
+            };
+            match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) => vd.kind(self.ast) != VariableKind::Var,
+                DeclData::Class(_) => true,
+                _ => false,
+            }
+        })
+    }
+
+    /// Collects the top-level declarations of a script or eval code `stmts` whose top-level
+    /// function declarations are named `fn_names`.
+    fn global_declarations(
+        &self,
+        stmts: SubRange<Stmt<B>>,
+        fn_names: &[&'a str],
+    ) -> GlobalDeclarations {
+        let mut decls = GlobalDeclarations {
+            eval: self.is_eval,
+            in_function: self.eval_in_function,
+            ..GlobalDeclarations::default()
+        };
+        // The lexical declarations of eval code are in its own lexical environment.
+        let lexical_is_global = !self.is_eval;
+        let mut seen: FxHashSet<&'a str> = FxHashSet::default();
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            let StmtData::Declaration(decl) = self.ast.stmt_data(stmt) else {
+                continue;
+            };
+            match self.ast.decl_data(decl) {
+                DeclData::VariableDeclaration(vd) if vd.kind(self.ast) != VariableKind::Var => {
+                    let is_const = vd.kind(self.ast) != VariableKind::Let;
+                    let mut names = Vec::new();
+                    self.collect_var_decl_idents(vd, &mut names);
+                    for var in names {
+                        if seen.insert(var.name) && lexical_is_global {
+                            decls.lexical.push((var.name.to_owned(), is_const));
+                        }
+                    }
+                }
+                DeclData::Class(cls) => {
+                    if let Some(id) = cls.id(self.ast) {
+                        let name = self.ast.get_utf8(id.name(self.ast));
+                        if seen.insert(name) && lexical_is_global {
+                            decls.lexical.push((name.to_owned(), false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &name in fn_names {
+            if seen.insert(name) {
+                decls.functions.push(name.to_owned());
+            }
+        }
+        let mut hoisted_vars = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut hoisted_vars);
+        for var in &hoisted_vars {
+            if !var.annex_b && seen.insert(var.name) {
+                decls.vars.push(var.name.to_owned());
+            }
+        }
+        for var in &hoisted_vars {
+            if var.annex_b && seen.insert(var.name) {
+                decls.annex_b_functions.push(var.name.to_owned());
+            }
+        }
+        decls
     }
 
     fn collect_hoisted_vars(&self, stmts: SubRange<Stmt<B>>, out: &mut Vec<HoistedVar<'a>>) {
@@ -8470,6 +8648,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .is_some_and(|b| b.is_field_init);
         let mut ctx = DirectEvalContext {
             in_class_field_initializer,
+            function_var_env: self.fn_stack.len() > 1
+                || self.local_var_env
+                || self.eval_in_function,
             ..DirectEvalContext::default()
         };
         let SemanticData::Full {

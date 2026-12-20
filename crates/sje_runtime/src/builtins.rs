@@ -17,6 +17,9 @@ use crate::{
 /// Installs all built-in globals, objects, constructors, and prototype methods onto `heap`.
 #[cold]
 pub fn install_builtins(heap: &mut Heap) {
+    // The global object never uses the shape-mode fast paths, so every change to it goes
+    // through `Heap::get_object_mut`, which invalidates the cached values of global bindings.
+    heap.convert_object_to_dict(heap.global_obj);
     // Global primitive constants
     heap.set_global("undefined", JsValue::UNDEFINED);
     heap.set_global("NaN", JsValue::NAN);
@@ -537,7 +540,7 @@ fn global_eval(
         return Ok(arg);
     };
     let code = heap.get_str(sid).to_owned();
-    invoker.eval_source(heap, &code)
+    invoker.indirect_eval(heap, &code)
 }
 
 fn builtin_function_ctor(

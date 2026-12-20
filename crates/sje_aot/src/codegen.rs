@@ -2324,9 +2324,10 @@ enum Helper {
     GcSafepoint,
     DirectEval,
     CoerceThis,
+    DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 67;
+const HELPER_COUNT: usize = 68;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2471,7 +2472,8 @@ impl HelperTable {
             Helper::InstanceOf => ("sje_rt_instanceof", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::GetGlobal => ("sje_rt_get_global", &[ptr_ty, i32t], Some(i64t)),
             Helper::CoerceThis => ("sje_rt_coerce_this", &[ptr_ty, i64t], Some(i64t)),
-            Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t], None),
+            Helper::DeclareGlobals => ("sje_rt_declare_globals", &[ptr_ty, i32t], Some(i64t)),
+            Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t], Some(i64t)),
             Helper::NewObject => ("sje_rt_new_object", &[ptr_ty, i32t], Some(i64t)),
             Helper::NewObjectLit1 => ("sje_rt_new_object_lit_1", &[ptr_ty, i32t, i64t], Some(i64t)),
             Helper::NewObjectLit2 => (
@@ -2887,7 +2889,7 @@ pub(crate) fn compute_called_in_loop_or_escaped(compiled: &CompiledModule) -> Ve
         let caller_has_loop = first_backedge_target != usize::MAX;
 
         // Track the contiguous hoisted declaration prologue at the start of
-        // `functions[0]`: optional `LoadUndef` at PC 0 followed by
+        // `functions[0]`: optional `LoadUndef` at PC 0 and `DeclareGlobals` followed by
         // `(MakeClosure { dst, proto_id }, SetGlobal { name, src: dst })` pairs.
         let mut in_hoisted_prologue = caller_id == 0;
         let mut expect_hoisted_set_global_pc = usize::MAX;
@@ -2898,7 +2900,9 @@ pub(crate) fn compute_called_in_loop_or_escaped(compiled: &CompiledModule) -> Ve
                     expect_hoisted_set_global_pc = usize::MAX;
                     continue;
                 }
-                if pc == 0 && matches!(instr, Instr::LoadUndef { .. }) {
+                if pc == 0 && matches!(instr, Instr::LoadUndef { .. })
+                    || matches!(instr, Instr::DeclareGlobals { .. })
+                {
                     continue;
                 }
             }
@@ -7104,7 +7108,16 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::SetGlobal)?;
                 let name_v = b.ins().iconst(types::I32, name as i64);
                 let val = b.use_var(vars[src as usize]);
-                b.ins().call(h, &[ctx_val, name_v, val]);
+                let call = b.ins().call(h, &[ctx_val, name_v, val]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+            }
+            Instr::DeclareGlobals { decls } => {
+                let h = refs.helper(b.func, Helper::DeclareGlobals)?;
+                let decls_v = b.ins().iconst(types::I32, decls as i64);
+                let call = b.ins().call(h, &[ctx_val, decls_v]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
             }
             Instr::Add { dst, lhs, rhs } => {
                 let h = refs.helper(b.func, Helper::Add)?;

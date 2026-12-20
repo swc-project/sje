@@ -20,6 +20,7 @@ use smallvec::SmallVec;
 use crate::{
     error::JsResult,
     exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseReaction, PromiseStatus},
+    global_env::GlobalLexical,
     shape::{ShapeIc, ShapeTable},
 };
 
@@ -47,6 +48,12 @@ pub trait JsInvoker {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",
         ))
+    }
+
+    /// Evaluates `source` as the eval code of an indirect eval call (ECMA-262 PerformEval
+    /// with `direct = false`).
+    fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
+        self.eval_source(heap, source)
     }
 
     fn resume_generator(
@@ -1597,9 +1604,19 @@ pub struct Heap {
     pub array_species_getter: Option<NativeFnId>,
     /// Native function of the intrinsic `%eval%`, which a direct eval call must target.
     pub eval_fn: Option<NativeFnId>,
+    /// The global object, which backs the object record of the global environment.
     pub global_obj: ObjId,
-    pub globals: FxHashMap<StrId, JsValue>,
-    /// Monotonic version counter bumped on every mutation to `globals`.
+    /// The declarative record of the global environment: the `let`, `const`, and `class`
+    /// declarations of scripts.
+    pub global_lexicals: FxHashMap<StrId, GlobalLexical>,
+    /// The `var` and function bindings that non-strict direct eval code in a function creates
+    /// in the variable environment of the function. Eval code cannot access the environments
+    /// of the function, so these bindings are in one environment that every function shares,
+    /// between the global environment and the code.
+    pub function_eval_vars: FxHashMap<StrId, JsValue>,
+    /// Monotonic version counter bumped on every change to the global environment: to
+    /// `global_lexicals`, to `function_eval_vars`, and to any state of the global object. A cached value of a global
+    /// binding stays valid while the counter does not change.
     pub globals_version: u64,
     /// Monotonic version counter bumped whenever any object gains a prototype-set
     /// intercepting flag/descriptor/exotic state, changes its `[[Prototype]]`, or
@@ -1884,7 +1901,8 @@ impl Heap {
             array_species_getter: None,
             eval_fn: None,
             global_obj,
-            globals: FxHashMap::default(),
+            global_lexicals: FxHashMap::default(),
+            function_eval_vars: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
             array_methods: FxHashMap::default(),
@@ -3034,6 +3052,10 @@ impl Heap {
 
     #[inline(always)]
     pub(crate) fn get_object_mut(&mut self, id: ObjId) -> &mut JsObject {
+        if id == self.global_obj {
+            // Any change to the global object can change the value of a global binding.
+            self.bump_globals_version();
+        }
         self.objects[id.index()].as_mut().expect("valid ObjId")
     }
 
@@ -3304,7 +3326,6 @@ impl Heap {
         let key = self.intern(name);
         let id = self.register_native_fn_with_id(key, arity, func);
         let val = JsValue::from_native_fn_id(id);
-        self.set_global_by_id(key, val);
         self.set_object_prop(self.global_obj, key, val);
         id
     }
@@ -3546,30 +3567,27 @@ impl Heap {
     }
 
     #[inline]
-    fn bump_globals_version(&mut self) {
+    pub(crate) fn bump_globals_version(&mut self) {
         let next = self.globals_version.wrapping_add(1);
         self.globals_version = if next == 0 { 1 } else { next };
     }
 
-    /// Defines a global binding both in the fast global map and on `globalThis`.
+    /// Defines the property `name` of the global object, which makes it a global binding.
     pub fn set_global(&mut self, name: &str, value: JsValue) {
         let key = self.intern(name);
-        self.globals.insert(key, value);
-        self.bump_globals_version();
         self.set_object_prop(self.global_obj, key, value);
     }
 
-    /// Sets a global binding by interned key.
-    #[inline]
-    pub fn set_global_by_id(&mut self, key: StrId, value: JsValue) {
-        self.globals.insert(key, value);
-        self.bump_globals_version();
-    }
-
-    /// Gets a global binding by interned key.
+    /// Returns the value of the global binding `key` without running JavaScript code: a
+    /// global lexical binding or a data property of the global object. Returns `None` when
+    /// no such binding exists or the lexical binding is not initialized.
     #[inline]
     pub fn get_global(&self, key: StrId) -> Option<JsValue> {
-        self.globals.get(&key).copied()
+        if let Some(binding) = self.global_lexicals.get(&key) {
+            return (binding.value != JsValue::EMPTY).then_some(binding.value);
+        }
+        let (_, attrs, value) = self.lookup_prop_in_chain(self.global_obj, PropKey::Str(key))?;
+        matches!(attrs.kind, PropKind::Data { .. }).then_some(value)
     }
 
     /// Converts a `JsValue` into a `SameValueZero` collection key for `Map`/`Set`.
@@ -4760,7 +4778,7 @@ impl Heap {
         true
     }
 
-    fn convert_object_to_dict(&mut self, obj_id: ObjId) {
+    pub(crate) fn convert_object_to_dict(&mut self, obj_id: ObjId) {
         let shape_id = self.get_object(obj_id).shape_id;
         let keys = self.shapes.get(shape_id).keys.clone();
         let obj = self.get_object_mut(obj_id);
@@ -5335,7 +5353,12 @@ impl Heap {
         let mut marked = GcMarkSets::default();
 
         let mut worklist: Vec<JsValue> = Vec::with_capacity(
-            roots.len() + self.temp_roots.len() + root_upvalues.len() + self.globals.len() + 20,
+            roots.len()
+                + self.temp_roots.len()
+                + root_upvalues.len()
+                + self.global_lexicals.len()
+                + self.function_eval_vars.len()
+                + 20,
         );
         worklist.extend_from_slice(roots);
         worklist.extend_from_slice(&self.temp_roots);
@@ -5352,7 +5375,8 @@ impl Heap {
                 worklist.push(self.upvalues[uid.index()].value);
             }
         }
-        worklist.extend(self.globals.values().copied());
+        worklist.extend(self.global_lexicals.values().map(|binding| binding.value));
+        worklist.extend(self.function_eval_vars.values().copied());
         for sym in &self.symbols {
             if let Some(desc) = sym.description
                 && self.strings[desc.index()]
