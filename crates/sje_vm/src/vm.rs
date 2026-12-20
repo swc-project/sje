@@ -597,6 +597,8 @@ impl PreparedModule {
 }
 
 const NONE_U32: u32 = u32::MAX;
+const NONE_U16: u16 = u16::MAX;
+const MAX_CALL_DEPTH: usize = 10_000;
 const REG_WINDOW: usize = 256;
 const INITIAL_REGS_LEN: usize = 512;
 
@@ -622,17 +624,20 @@ impl Default for FrameRareData {
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct CallFrame {
-    proto_id: u32,
-    closure_id: u32,
     base: u32,
     pc: u32,
-    ret_dst: u32,
+    proto_id: u32,
+    ret_dst: u16,
+    rare_idx: u16,
+    closure_id: u32,
     construct_obj: u32,
-    rare_idx: u32,
     this_val: JsValue,
 }
+
+const _: () = assert!(core::mem::size_of::<CallFrame>() == 32);
 
 impl CallFrame {
     #[inline]
@@ -672,6 +677,77 @@ fn reg_window(regs_vec: &mut [JsValue], base: usize) -> &mut [JsValue; REG_WINDO
     // via `Vm::new` (`INITIAL_REGS_LEN = 512`) and `ensure_regs_len`, and
     // `regs_vec` never shrinks.
     unsafe { &mut *(regs_vec.as_mut_ptr().add(base) as *mut [JsValue; REG_WINDOW]) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn fill_regs_undef(ptr: *mut JsValue, count: usize) {
+    // SAFETY: Caller guarantees `ptr..ptr.add(count)` is valid and writable.
+    unsafe {
+        std::slice::from_raw_parts_mut(ptr, count).fill(JsValue::UNDEFINED);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn prepare_call_self_regs_general(
+    ptr: *mut JsValue,
+    caller_args_start: usize,
+    new_base: usize,
+    copy_n: usize,
+    zero_regs: usize,
+) {
+    // SAFETY: Caller guarantees both ranges are in bounds and non-overlapping
+    // (`caller_args_start + copy_n <= new_base`).
+    unsafe {
+        let dst = ptr.add(new_base);
+        match copy_n {
+            0 => {}
+            1 => *dst = *ptr.add(caller_args_start),
+            2 => {
+                let src = ptr.add(caller_args_start);
+                *dst = *src;
+                *dst.add(1) = *src.add(1);
+            }
+            _ => std::ptr::copy_nonoverlapping(ptr.add(caller_args_start), dst, copy_n),
+        }
+        if zero_regs > 0 {
+            std::slice::from_raw_parts_mut(dst.add(copy_n), zero_regs).fill(JsValue::UNDEFINED);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_rare_return(
+    heap: &Heap,
+    rare_frames: &mut Vec<FrameRareData>,
+    rare_idx: u16,
+    construct_obj: u32,
+    closure_id: u32,
+    mut ret_val: JsValue,
+) -> Result<JsValue, InnerExit> {
+    debug_assert_eq!(rare_idx as usize, rare_frames.len() - 1);
+    let rare = rare_frames.pop().unwrap();
+    if !rare.new_target.is_undefined()
+        && closure_id != NONE_U32
+        && heap.get_closure(FuncId(closure_id)).is_derived
+    {
+        if !ret_val.is_object_like() {
+            if !ret_val.is_undefined() {
+                return Err(InnerExit::DerivedReturnTypeError);
+            }
+            if rare.construct_val.is_undefined() {
+                return Err(InnerExit::DerivedReturnRefError);
+            }
+            ret_val = rare.construct_val;
+        }
+    } else if !rare.construct_val.is_undefined() && !ret_val.is_object_like() {
+        ret_val = rare.construct_val;
+    } else if construct_obj != NONE_U32 && !ret_val.is_object_like() {
+        ret_val = JsValue::from_obj_id(ObjId(construct_obj));
+    }
+    Ok(ret_val)
 }
 
 #[cold]
@@ -729,8 +805,8 @@ fn push_simple_regs<'a>(
                 }
             }
             if init_regs > copy_n {
-                std::slice::from_raw_parts_mut(ptr.add(new_base + copy_n), init_regs - copy_n)
-                    .fill(JsValue::UNDEFINED);
+                cold_path();
+                fill_regs_undef(ptr.add(new_base + copy_n), init_regs - copy_n);
             }
             let win = &mut *(ptr.add(new_base) as *mut [JsValue; REG_WINDOW]);
             (new_base, win)
@@ -1020,17 +1096,18 @@ impl Vm {
     #[inline]
     fn frame_rare(&self, frame_idx: usize) -> Option<&FrameRareData> {
         let idx = self.frames[frame_idx].rare_idx;
-        (idx != NONE_U32).then(|| &self.rare_frames[idx as usize])
+        (idx != NONE_U16).then(|| &self.rare_frames[idx as usize])
     }
 
     #[inline]
     fn ensure_top_frame_rare(&mut self, frame_idx: usize) -> &mut FrameRareData {
         debug_assert_eq!(frame_idx, self.frames.len() - 1);
         let idx = self.frames[frame_idx].rare_idx;
-        if idx != NONE_U32 {
+        if idx != NONE_U16 {
             &mut self.rare_frames[idx as usize]
         } else {
-            let new_idx = self.rare_frames.len() as u32;
+            assert!(self.rare_frames.len() < NONE_U16 as usize);
+            let new_idx = self.rare_frames.len() as u16;
             self.rare_frames.push(FrameRareData::default());
             self.frames[frame_idx].rare_idx = new_idx;
             &mut self.rare_frames[new_idx as usize]
@@ -1061,7 +1138,7 @@ impl Vm {
     #[inline]
     fn pop_frame(&mut self) -> CallFrame {
         let frame = self.frames.pop().unwrap();
-        if frame.rare_idx != NONE_U32 {
+        if frame.rare_idx != NONE_U16 {
             debug_assert_eq!(frame.rare_idx as usize, self.rare_frames.len() - 1);
             self.rare_frames.pop();
         }
@@ -1072,7 +1149,7 @@ impl Vm {
     #[inline]
     fn pop_frame_with_rare(&mut self) -> (CallFrame, Option<FrameRareData>) {
         let frame = self.frames.pop().unwrap();
-        let rare = if frame.rare_idx != NONE_U32 {
+        let rare = if frame.rare_idx != NONE_U16 {
             debug_assert_eq!(frame.rare_idx as usize, self.rare_frames.len() - 1);
             self.rare_frames.pop()
         } else {
@@ -1160,7 +1237,7 @@ impl Vm {
 
     fn current_module_key(&self) -> Option<&str> {
         for frame in self.frames.iter().rev() {
-            if frame.rare_idx != NONE_U32
+            if frame.rare_idx != NONE_U16
                 && let Some(ns) = self.rare_frames[frame.rare_idx as usize].module_exports
                 && let Some(key) = self.module_key_by_ns.get(&ns)
             {
@@ -2122,7 +2199,8 @@ impl Vm {
         self.regs[base..new_top].copy_from_slice(&regs);
         self.regs_top = new_top;
         let module_exports = closure_id.and_then(|cid| heap.get_closure(cid).module_exports);
-        let rare_idx = self.rare_frames.len() as u32;
+        assert!(self.rare_frames.len() < NONE_U16 as usize);
+        let rare_idx = self.rare_frames.len() as u16;
         self.rare_frames.push(FrameRareData {
             local_cells,
             construct_val: JsValue::UNDEFINED,
@@ -2136,7 +2214,7 @@ impl Vm {
             closure_id: closure_id.map_or(NONE_U32, |id| id.0),
             base: base as u32,
             pc: pc as u32,
-            ret_dst: NONE_U32,
+            ret_dst: NONE_U16,
             construct_obj: NONE_U32,
             rare_idx,
             this_val,
@@ -2192,7 +2270,8 @@ impl Vm {
         self.regs[base..new_top].copy_from_slice(&regs);
         self.regs_top = new_top;
         let module_exports = closure_id.and_then(|cid| heap.get_closure(cid).module_exports);
-        let rare_idx = self.rare_frames.len() as u32;
+        assert!(self.rare_frames.len() < NONE_U16 as usize);
+        let rare_idx = self.rare_frames.len() as u16;
         self.rare_frames.push(FrameRareData {
             local_cells,
             construct_val: JsValue::UNDEFINED,
@@ -2206,7 +2285,7 @@ impl Vm {
             closure_id: closure_id.map_or(NONE_U32, |id| id.0),
             base: base as u32,
             pc: handler_pc as u32,
-            ret_dst: NONE_U32,
+            ret_dst: NONE_U16,
             construct_obj: NONE_U32,
             rare_idx,
             this_val,
@@ -2514,13 +2593,20 @@ impl Vm {
         construct_obj: Option<ObjId>,
     ) -> JsResult<()> {
         heap.before_push_frame(self.frames.len())?;
-        if self.frames.len() >= 10_000 {
+        if self.frames.len() >= MAX_CALL_DEPTH {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
         }
-        if let Some(dst) = ret_dst {
-            assert!(dst < self.regs.len());
-        }
+        let ret_dst_rel = match ret_dst {
+            Some(dst) => {
+                assert!(dst < self.regs.len());
+                let caller_base = self.frames.last().expect("caller frame").base as usize;
+                let rel = dst - caller_base;
+                assert!(rel < NONE_U16 as usize);
+                rel as u16
+            }
+            None => NONE_U16,
+        };
         let proto = &self.prepared.module.functions[proto_id as usize];
         let base = self.regs_top;
         let num_regs = proto.num_regs as usize;
@@ -2568,7 +2654,8 @@ impl Vm {
                 } else {
                     None
                 };
-                let idx = self.rare_frames.len() as u32;
+                assert!(self.rare_frames.len() < NONE_U16 as usize);
+                let idx = self.rare_frames.len() as u16;
                 self.rare_frames.push(FrameRareData {
                     local_cells,
                     construct_val: JsValue::UNDEFINED,
@@ -2579,7 +2666,7 @@ impl Vm {
                 });
                 idx
             } else {
-                NONE_U32
+                NONE_U16
             };
 
         self.frames.push(CallFrame {
@@ -2587,7 +2674,7 @@ impl Vm {
             closure_id: closure_id.map_or(NONE_U32, |id| id.0),
             base: base as u32,
             pc: 0,
-            ret_dst: ret_dst.map_or(NONE_U32, |d| d as u32),
+            ret_dst: ret_dst_rel,
             construct_obj: construct_obj.map_or(NONE_U32, |id| id.0),
             rare_idx,
             this_val,
@@ -2680,7 +2767,7 @@ impl Vm {
         module_exports: Option<ObjId>,
     ) -> JsResult<()> {
         heap.before_push_frame(self.frames.len())?;
-        if self.frames.len() >= 10_000 {
+        if self.frames.len() >= MAX_CALL_DEPTH {
             cold_path();
             return Err(JsError::range_error("Maximum call stack size exceeded"));
         }
@@ -2692,9 +2779,16 @@ impl Vm {
         if copy_n > 0 {
             assert!(caller_args_start + copy_n <= self.regs_top);
         }
-        if let Some(dst) = ret_dst {
-            assert!(dst < self.regs.len());
-        }
+        let ret_dst_rel = match ret_dst {
+            Some(dst) => {
+                assert!(dst < self.regs.len());
+                let caller_base = self.frames.last().expect("caller frame").base as usize;
+                let rel = dst - caller_base;
+                assert!(rel < NONE_U16 as usize);
+                rel as u16
+            }
+            None => NONE_U16,
+        };
         let (base, _) = push_simple_regs(
             &mut self.regs,
             &mut self.regs_top,
@@ -2705,7 +2799,7 @@ impl Vm {
         );
 
         let rare_idx = if meta.is_simple && module_exports.is_none() {
-            NONE_U32
+            NONE_U16
         } else {
             cold_path();
             let proto = &self.prepared.module.functions[proto_id as usize];
@@ -2728,11 +2822,12 @@ impl Vm {
                     argc,
                     module_exports,
                 );
-                let idx = self.rare_frames.len() as u32;
+                assert!(self.rare_frames.len() < NONE_U16 as usize);
+                let idx = self.rare_frames.len() as u16;
                 self.rare_frames.push(rare);
                 idx
             } else {
-                NONE_U32
+                NONE_U16
             }
         };
 
@@ -2741,7 +2836,7 @@ impl Vm {
             closure_id: closure_id.map_or(NONE_U32, |id| id.0),
             base: base as u32,
             pc: 0,
-            ret_dst: ret_dst.map_or(NONE_U32, |d| d as u32),
+            ret_dst: ret_dst_rel,
             construct_obj: construct_obj.map_or(NONE_U32, |id| id.0),
             rare_idx,
             this_val,
@@ -2836,8 +2931,9 @@ impl Vm {
         if self.frames.len() <= min_depth {
             return Ok(Some(FrameOutcome::Returned(ret_val)));
         }
-        if finished.ret_dst != NONE_U32 {
-            self.regs[finished.ret_dst as usize] = ret_val;
+        if finished.ret_dst != NONE_U16 {
+            let caller_base = self.frames[self.frames.len() - 1].base as usize;
+            self.regs[caller_base + finished.ret_dst as usize] = ret_val;
         }
         Ok(None)
     }
@@ -3157,7 +3253,7 @@ impl Vm {
                             debug_assert_eq!(frame_idx + 1, frames.len());
                             // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
                             let ridx = unsafe { frames.get_unchecked(frame_idx).rare_idx };
-                            debug_assert_ne!(ridx, NONE_U32);
+                            debug_assert_ne!(ridx, NONE_U16);
                             let uid = rare_frames[ridx as usize].local_cells[instr.d() as usize];
                             regs[instr.a() as usize] = heap.get_upvalue(uid);
                         }
@@ -3165,7 +3261,7 @@ impl Vm {
                             debug_assert_eq!(frame_idx + 1, frames.len());
                             // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
                             let ridx = unsafe { frames.get_unchecked(frame_idx).rare_idx };
-                            debug_assert_ne!(ridx, NONE_U32);
+                            debug_assert_ne!(ridx, NONE_U16);
                             let uid = rare_frames[ridx as usize].local_cells[instr.d() as usize];
                             let val = regs[instr.a() as usize];
                             heap.set_upvalue(uid, val);
@@ -3862,42 +3958,58 @@ impl Vm {
                             }
                         }
                         OP_CALL_SELF => {
-                            if frames.len() < 10_000 {
-                                let caller_args_start = base + instr.b() as usize;
-                                let ret_dst = (base + instr.a() as usize) as u32;
+                            let arg0 = regs[instr.b() as usize];
+                            let next_frame = frame_idx + 1;
+                            let d = instr.d();
+                            let num_regs = (d & 0xffff) as usize;
+                            let new_base = base + num_regs;
+                            let new_top = new_base + num_regs;
+                            if !HAS_LIMITS
+                                && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
+                                && new_top + REG_WINDOW <= regs_vec.len()
+                            {
+                                debug_assert_eq!(regs_top, new_base);
+                                debug_assert_eq!(next_frame, frames.len());
                                 let copy_n = instr.c() as usize;
-                                let d = instr.d();
-                                let num_regs = (d & 0xffff) as usize;
-                                let init_regs = (d >> 16) as usize;
-                                if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
-                                    cold_path();
-                                    break InnerExit::Terminated;
+                                let zero_regs = (d >> 16) as usize;
+                                // SAFETY: `next_frame < frames.capacity()`,
+                                // `new_top + REG_WINDOW <= regs_vec.len()`, and `lower_single`
+                                // verified `b + copy_n <= num_regs.min(256)` and
+                                // `copy_n + zero_regs <= num_regs`.
+                                unsafe {
+                                    let ptr = regs_vec.as_mut_ptr();
+                                    let dst_ptr = ptr.add(new_base);
+                                    if ((d >> 16) | (instr.c() as u32 ^ 1)) == 0 {
+                                        *dst_ptr = arg0;
+                                    } else {
+                                        cold_path();
+                                        prepare_call_self_regs_general(
+                                            ptr,
+                                            base + instr.b() as usize,
+                                            new_base,
+                                            copy_n,
+                                            zero_regs,
+                                        );
+                                    }
+                                    regs_top = new_top;
+                                    let frames_ptr = frames.as_mut_ptr();
+                                    (*frames_ptr.add(frame_idx)).pc = pc as u32;
+                                    frames_ptr.add(next_frame).write(CallFrame {
+                                        base: new_base as u32,
+                                        pc: 0,
+                                        proto_id: proto_id as u32,
+                                        closure_id: NONE_U32,
+                                        construct_obj: NONE_U32,
+                                        rare_idx: NONE_U16,
+                                        ret_dst: instr.a() as u16,
+                                        this_val: JsValue::UNDEFINED,
+                                    });
+                                    frames.set_len(next_frame + 1);
+                                    regs = &mut *(dst_ptr as *mut [JsValue; REG_WINDOW]);
                                 }
-                                let (new_base, new_regs) = push_simple_regs(
-                                    regs_vec,
-                                    &mut regs_top,
-                                    caller_args_start,
-                                    copy_n,
-                                    num_regs,
-                                    init_regs,
-                                );
-                                debug_assert_eq!(frame_idx + 1, frames.len());
-                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
-                                unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
-                                frames.push(CallFrame {
-                                    proto_id: proto_id as u32,
-                                    closure_id: NONE_U32,
-                                    base: new_base as u32,
-                                    pc: 0,
-                                    ret_dst,
-                                    construct_obj: NONE_U32,
-                                    rare_idx: NONE_U32,
-                                    this_val: JsValue::UNDEFINED,
-                                });
-                                frame_idx += 1;
+                                frame_idx = next_frame;
                                 base = new_base;
                                 pc = 0;
-                                regs = new_regs;
                             } else {
                                 cold_path();
                                 break InnerExit::Orig((pc - 1) as u32);
@@ -3910,14 +4022,13 @@ impl Vm {
                             // and `func_meta` only grows.
                             let meta =
                                 unsafe { *prepared.func_meta.get_unchecked(target_proto as usize) };
-                            if meta.is_simple && frames.len() < 10_000 {
+                            let next_frame = frame_idx + 1;
+                            if !HAS_LIMITS
+                                && meta.is_simple
+                                && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
+                            {
                                 let caller_args_start = base + instr.b() as usize;
-                                let ret_dst = (base + instr.a() as usize) as u32;
                                 let copy_n = (instr.c() as usize).min(meta.arity as usize);
-                                if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
-                                    cold_path();
-                                    break InnerExit::Terminated;
-                                }
                                 let (new_base, new_regs) = push_simple_regs(
                                     regs_vec,
                                     &mut regs_top,
@@ -3926,19 +4037,23 @@ impl Vm {
                                     meta.num_regs as usize,
                                     meta.init_regs as usize,
                                 );
-                                debug_assert_eq!(frame_idx + 1, frames.len());
-                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
-                                unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
-                                frames.push(CallFrame {
-                                    proto_id: target_proto,
-                                    closure_id: NONE_U32,
-                                    base: new_base as u32,
-                                    pc: 0,
-                                    ret_dst,
-                                    construct_obj: NONE_U32,
-                                    rare_idx: NONE_U32,
-                                    this_val: JsValue::UNDEFINED,
-                                });
+                                debug_assert_eq!(next_frame, frames.len());
+                                // SAFETY: `frame_idx < next_frame < frames.capacity()`.
+                                unsafe {
+                                    let frames_ptr = frames.as_mut_ptr();
+                                    (*frames_ptr.add(frame_idx)).pc = pc as u32;
+                                    frames_ptr.add(next_frame).write(CallFrame {
+                                        base: new_base as u32,
+                                        pc: 0,
+                                        proto_id: target_proto,
+                                        closure_id: NONE_U32,
+                                        construct_obj: NONE_U32,
+                                        rare_idx: NONE_U16,
+                                        ret_dst: instr.a() as u16,
+                                        this_val: JsValue::UNDEFINED,
+                                    });
+                                    frames.set_len(next_frame + 1);
+                                }
                                 let target_idx = target_proto as usize;
                                 if target_idx != proto_id {
                                     proto_id = target_idx;
@@ -3950,7 +4065,7 @@ impl Vm {
                                             prepared.vm_ics.get_unchecked(proto_id).as_ptr();
                                     }
                                 }
-                                frame_idx += 1;
+                                frame_idx = next_frame;
                                 base = new_base;
                                 pc = 0;
                                 regs = new_regs;
@@ -3970,19 +4085,16 @@ impl Vm {
                                 let cl = heap.get_closure(fid);
                                 let target_proto = cl.proto_id;
                                 let meta = prepared.func_meta[target_proto as usize];
-                                if meta.is_simple
+                                let next_frame = frame_idx + 1;
+                                if !HAS_LIMITS
+                                    && meta.is_simple
                                     && cl.module_exports.is_none()
-                                    && frames.len() < 10_000
+                                    && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
                                 {
                                     let effective_this =
                                         cl.bound_this.unwrap_or(JsValue::UNDEFINED);
                                     let caller_args_start = base + instr.c() as usize;
-                                    let ret_dst = (base + instr.a() as usize) as u32;
                                     let copy_n = (instr.d() as usize).min(meta.arity as usize);
-                                    if HAS_LIMITS && heap.before_push_frame(frames.len()).is_err() {
-                                        cold_path();
-                                        break InnerExit::Terminated;
-                                    }
                                     let (new_base, new_regs) = push_simple_regs(
                                         regs_vec,
                                         &mut regs_top,
@@ -3991,19 +4103,23 @@ impl Vm {
                                         meta.num_regs as usize,
                                         meta.init_regs as usize,
                                     );
-                                    debug_assert_eq!(frame_idx + 1, frames.len());
-                                    // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
-                                    unsafe { frames.get_unchecked_mut(frame_idx).pc = pc as u32 };
-                                    frames.push(CallFrame {
-                                        proto_id: target_proto,
-                                        closure_id: fid.0,
-                                        base: new_base as u32,
-                                        pc: 0,
-                                        ret_dst,
-                                        construct_obj: NONE_U32,
-                                        rare_idx: NONE_U32,
-                                        this_val: effective_this,
-                                    });
+                                    debug_assert_eq!(next_frame, frames.len());
+                                    // SAFETY: `frame_idx < next_frame < frames.capacity()`.
+                                    unsafe {
+                                        let frames_ptr = frames.as_mut_ptr();
+                                        (*frames_ptr.add(frame_idx)).pc = pc as u32;
+                                        frames_ptr.add(next_frame).write(CallFrame {
+                                            base: new_base as u32,
+                                            pc: 0,
+                                            proto_id: target_proto,
+                                            closure_id: fid.0,
+                                            construct_obj: NONE_U32,
+                                            rare_idx: NONE_U16,
+                                            ret_dst: instr.a() as u16,
+                                            this_val: effective_this,
+                                        });
+                                        frames.set_len(next_frame + 1);
+                                    }
                                     let target_idx = target_proto as usize;
                                     if target_idx != proto_id {
                                         proto_id = target_idx;
@@ -4018,7 +4134,7 @@ impl Vm {
                                                 prepared.vm_ics.get_unchecked(proto_id).as_ptr();
                                         }
                                     }
-                                    frame_idx += 1;
+                                    frame_idx = next_frame;
                                     base = new_base;
                                     pc = 0;
                                     regs = new_regs;
@@ -4056,84 +4172,106 @@ impl Vm {
                         OP_RETURN => {
                             let mut ret_val = regs[instr.a() as usize];
                             debug_assert_eq!(frame_idx + 1, frames.len());
-                            let (
-                                finished_base,
-                                finished_ret_dst,
-                                finished_rare_idx,
-                                finished_construct_obj,
-                                finished_closure_id,
-                            ) = {
-                                // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
-                                let f = unsafe { frames.get_unchecked(frame_idx) };
-                                (f.base, f.ret_dst, f.rare_idx, f.construct_obj, f.closure_id)
+                            regs_top = base;
+                            let frames_ptr = frames.as_ptr();
+                            // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                            let (finished_ret_dst, finished_rare_idx, finished_construct_obj) = unsafe {
+                                let f = &*frames_ptr.add(frame_idx);
+                                debug_assert_eq!(f.base as usize, base);
+                                (f.ret_dst, f.rare_idx, f.construct_obj)
                             };
-                            // SAFETY: `CallFrame: Copy` (no Drop) and `frame_idx < frames.len()`.
-                            unsafe { frames.set_len(frame_idx) };
-                            regs_top = finished_base as usize;
-                            if (finished_rare_idx & finished_construct_obj) != NONE_U32 {
+                            if ((!finished_construct_obj) | ((!finished_rare_idx) as u32)) == 0
+                                && frame_idx > min_depth
+                            {
+                                // SAFETY: `CallFrame: Copy` and `0 < frame_idx < frames.len()`.
+                                let caller_proto = unsafe {
+                                    let caller = &*frames_ptr.add(frame_idx - 1);
+                                    let caller_proto = caller.proto_id as usize;
+                                    base = caller.base as usize;
+                                    pc = caller.pc as usize;
+                                    frames.set_len(frame_idx);
+                                    caller_proto
+                                };
+                                frame_idx -= 1;
+                                if caller_proto != proto_id {
+                                    proto_id = caller_proto;
+                                    // SAFETY: Every active frame has a valid `proto_id`.
+                                    unsafe {
+                                        code_ptr =
+                                            prepared.packed_code.get_unchecked(proto_id).as_ptr();
+                                        vm_ics_ptr =
+                                            prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                    }
+                                }
+                                debug_assert_ne!(finished_ret_dst, NONE_U16);
+                                debug_assert!(base + (finished_ret_dst as usize) < regs_vec.len());
+                                // SAFETY: Every frame with `frame_idx > min_depth` has a caller-relative
+                                // `ret_dst` validated `< caller_num_regs`, and `base + REG_WINDOW <= regs_vec.len()`.
+                                unsafe {
+                                    let caller_ptr = regs_vec.as_mut_ptr().add(base);
+                                    *caller_ptr.add(finished_ret_dst as usize) = ret_val;
+                                    regs = &mut *(caller_ptr as *mut [JsValue; REG_WINDOW]);
+                                }
+                                debug_assert!(pc < prepared.packed_code[proto_id].len());
+                            } else {
                                 cold_path();
-                                if finished_rare_idx != NONE_U32 {
-                                    debug_assert_eq!(
-                                        finished_rare_idx as usize,
-                                        rare_frames.len() - 1
-                                    );
-                                    let rare = rare_frames.pop().unwrap();
-                                    if !rare.new_target.is_undefined()
-                                        && finished_closure_id != NONE_U32
-                                        && heap.get_closure(FuncId(finished_closure_id)).is_derived
-                                    {
-                                        if !ret_val.is_object_like() {
-                                            if !ret_val.is_undefined() {
-                                                break InnerExit::DerivedReturnTypeError;
-                                            }
-                                            if rare.construct_val.is_undefined() {
-                                                break InnerExit::DerivedReturnRefError;
-                                            }
-                                            ret_val = rare.construct_val;
-                                        }
-                                    } else if !rare.construct_val.is_undefined()
-                                        && !ret_val.is_object_like()
-                                    {
-                                        ret_val = rare.construct_val;
-                                    } else if finished_construct_obj != NONE_U32
+                                if finished_rare_idx != NONE_U16 {
+                                    // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
+                                    let finished_closure_id =
+                                        unsafe { frames.get_unchecked(frame_idx).closure_id };
+                                    // SAFETY: `CallFrame: Copy` (no Drop) and `frame_idx < frames.len()`.
+                                    unsafe { frames.set_len(frame_idx) };
+                                    match resolve_rare_return(
+                                        heap,
+                                        rare_frames,
+                                        finished_rare_idx,
+                                        finished_construct_obj,
+                                        finished_closure_id,
+                                        ret_val,
+                                    ) {
+                                        Ok(v) => ret_val = v,
+                                        Err(exit) => break exit,
+                                    }
+                                } else {
+                                    // SAFETY: `CallFrame: Copy` (no Drop) and `frame_idx < frames.len()`.
+                                    unsafe { frames.set_len(frame_idx) };
+                                    if finished_construct_obj != NONE_U32
                                         && !ret_val.is_object_like()
                                     {
                                         ret_val =
                                             JsValue::from_obj_id(ObjId(finished_construct_obj));
                                     }
-                                } else if !ret_val.is_object_like() {
-                                    ret_val = JsValue::from_obj_id(ObjId(finished_construct_obj));
                                 }
-                            }
-                            if frame_idx <= min_depth {
-                                break InnerExit::Returned(ret_val);
-                            }
-                            if finished_ret_dst != NONE_U32 {
-                                debug_assert!((finished_ret_dst as usize) < regs_vec.len());
-                                // SAFETY: `finished_ret_dst` was validated `< regs.len()`
-                                // on frame push and `regs_vec` never shrinks.
+                                if frame_idx <= min_depth {
+                                    break InnerExit::Returned(ret_val);
+                                }
+                                frame_idx -= 1;
+                                // SAFETY: `frame_idx` was `> min_depth >= 0`, so `frame_idx < frames.len()`.
+                                let caller = unsafe { frames.get_unchecked(frame_idx) };
+                                let caller_proto = caller.proto_id as usize;
+                                base = caller.base as usize;
+                                pc = caller.pc as usize;
+                                if caller_proto != proto_id {
+                                    proto_id = caller_proto;
+                                    // SAFETY: Every active frame has a valid `proto_id`.
+                                    unsafe {
+                                        code_ptr =
+                                            prepared.packed_code.get_unchecked(proto_id).as_ptr();
+                                        vm_ics_ptr =
+                                            prepared.vm_ics.get_unchecked(proto_id).as_ptr();
+                                    }
+                                }
+                                debug_assert_ne!(finished_ret_dst, NONE_U16);
+                                debug_assert!(base + (finished_ret_dst as usize) < regs_vec.len());
+                                // SAFETY: Every frame with `frame_idx > min_depth` has a caller-relative
+                                // `ret_dst` validated `< caller_num_regs`, and `base + REG_WINDOW <= regs_vec.len()`.
                                 unsafe {
-                                    *regs_vec.get_unchecked_mut(finished_ret_dst as usize) =
-                                        ret_val;
+                                    let caller_ptr = regs_vec.as_mut_ptr().add(base);
+                                    *caller_ptr.add(finished_ret_dst as usize) = ret_val;
+                                    regs = &mut *(caller_ptr as *mut [JsValue; REG_WINDOW]);
                                 }
+                                debug_assert!(pc < prepared.packed_code[proto_id].len());
                             }
-                            frame_idx -= 1;
-                            // SAFETY: `frame_idx` was `> min_depth >= 0`, so `frame_idx < frames.len()`.
-                            let caller = unsafe { frames.get_unchecked(frame_idx) };
-                            let caller_proto = caller.proto_id as usize;
-                            if caller_proto != proto_id {
-                                proto_id = caller_proto;
-                                // SAFETY: Every active frame has a valid `proto_id`.
-                                unsafe {
-                                    code_ptr =
-                                        prepared.packed_code.get_unchecked(proto_id).as_ptr();
-                                    vm_ics_ptr = prepared.vm_ics.get_unchecked(proto_id).as_ptr();
-                                }
-                            }
-                            base = caller.base as usize;
-                            pc = caller.pc as usize;
-                            debug_assert!(pc < prepared.packed_code[proto_id].len());
-                            regs = reg_window(regs_vec, base);
                         }
                         OP_SLOW => {
                             break InnerExit::Slow(instr.d());
