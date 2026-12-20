@@ -772,24 +772,7 @@ pub fn format_js_number(n: f64) -> String {
             "Infinity".to_owned()
         };
     }
-    let abs = n.abs();
-    if n.fract() == 0.0 && abs < 1e21 {
-        if abs <= 9_007_199_254_740_991.0 {
-            return (n as i64).to_string();
-        }
-        if abs < 1e15 {
-            return format!("{n:.0}");
-        }
-    }
-    if !(1e-6..1e21).contains(&abs) {
-        let s = format!("{n:e}");
-        if let Some((mantissa, exp)) = s.split_once('e') {
-            let sign = if exp.starts_with('-') { "" } else { "+" };
-            return format!("{mantissa}e{sign}{exp}");
-        }
-        return s;
-    }
-    n.to_string()
+    zmij_ecma::Buffer::new().format_finite(n).to_owned()
 }
 
 const DEC_DIGITS_LUT: &[u8; 200] = b"\

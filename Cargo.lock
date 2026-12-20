@@ -1184,6 +1184,7 @@ name = "sje_value"
 version = "0.0.0"
 dependencies = [
  "fearless_simd",
+ "zmij_ecma",
 ]
 
 [[package]]
