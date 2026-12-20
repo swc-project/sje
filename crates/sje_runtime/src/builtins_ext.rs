@@ -2095,9 +2095,9 @@ fn set_record_keys(
 /// after `clear()` are still visited.
 fn set_data_next(h: &Heap, sid: sje_value::SetId, idx: &mut usize) -> Option<Option<JsValue>> {
     let set = h.get_set(sid);
-    let pos = idx.saturating_sub(set.cleared_slots);
+    let pos = set.order.position(*idx);
     let entry = *set.entries.get(pos)?;
-    *idx = set.cleared_slots + pos + 1;
+    *idx = set.order.cursor(pos) + 1;
     Some(entry)
 }
 
@@ -2173,6 +2173,7 @@ fn set_remove_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
     if let Some(slot) = s.index.remove(&ck) {
         s.entries[slot] = None;
         s.len -= 1;
+        s.order.compact(&mut s.entries, &mut s.index);
     }
 }
 

@@ -1374,23 +1374,17 @@ impl Heap {
             }) => (*target, *index, *kind),
             _ => return (JsValue::UNDEFINED, true),
         };
-        let entry = {
-            let entries = &self.get_map(mid).entries;
-            let mut found = None;
-            while idx < entries.len() {
-                if let Some((k, v)) = entries[idx] {
-                    idx += 1;
-                    found = Some((k, v));
-                    break;
-                }
-                idx += 1;
-            }
-            if found.is_none() {
-                // An exhausted iterator stays done when the collection grows later.
-                idx = usize::MAX;
-            }
-            found
-        };
+        let collection = self.get_map(mid);
+        let pos = collection.order.position(idx);
+        let entry = collection
+            .entries
+            .iter()
+            .enumerate()
+            .skip(pos)
+            .find_map(|(pos, entry)| entry.map(|value| (collection.order.cursor(pos) + 1, value)));
+        // An exhausted iterator stays done when the collection grows later.
+        idx = entry.map_or(usize::MAX, |(next, _)| next);
+        let entry = entry.map(|(_, value)| value);
         if let Some(ExoticObject::MapIterator { index, .. }) = self.get_object_mut(oid).exotic_mut()
         {
             *index = idx;
@@ -1418,23 +1412,17 @@ impl Heap {
             }) => (*target, *index, *kind),
             _ => return (JsValue::UNDEFINED, true),
         };
-        let entry = {
-            let entries = &self.get_set(set_id).entries;
-            let mut found = None;
-            while idx < entries.len() {
-                if let Some(v) = entries[idx] {
-                    idx += 1;
-                    found = Some(v);
-                    break;
-                }
-                idx += 1;
-            }
-            if found.is_none() {
-                // An exhausted iterator stays done when the collection grows later.
-                idx = usize::MAX;
-            }
-            found
-        };
+        let collection = self.get_set(set_id);
+        let pos = collection.order.position(idx);
+        let entry = collection
+            .entries
+            .iter()
+            .enumerate()
+            .skip(pos)
+            .find_map(|(pos, entry)| entry.map(|value| (collection.order.cursor(pos) + 1, value)));
+        // An exhausted iterator stays done when the collection grows later.
+        idx = entry.map_or(usize::MAX, |(next, _)| next);
+        let entry = entry.map(|(_, value)| value);
         if let Some(ExoticObject::SetIterator { index, .. }) = self.get_object_mut(oid).exotic_mut()
         {
             *index = idx;

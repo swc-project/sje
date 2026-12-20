@@ -4221,6 +4221,21 @@ mod tests {
     #[test]
     fn map_and_set_for_each() {
         let out = run_js(
+            "const m = new Map(); for(let i=0;i<64;i++) m.set(i,i); const it=m.keys(); it.next(); for(let i=0;i<48;i++) m.delete(i); m.set(1,2); [it.next().value, m.get(50), m.size].join()",
+        );
+        assert_eq!(out, "48,50,17");
+
+        let out = run_js(
+            "const s = new Set([1,2]); const it = s.values(); it.next(); s.clear(); s.add(3); it.next().value",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "const s = new Set(); for(let i=0;i<64;i++) s.add(i); const it=s.values(); it.next(); for(let i=1;i<56;i++) s.delete(i); s.add(1); [...it].join()",
+        );
+        assert_eq!(out, "56,57,58,59,60,61,62,63,1");
+
+        let out = run_js(
             "const s = new Set([1, 2]); const seen = []; s.forEach((v) => { seen.push(v); if (v === 1) { s.delete(2); s.add(3); s.add(2); } }); seen.join();",
         );
         assert_eq!(out, "1,3,2");
