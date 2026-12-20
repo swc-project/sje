@@ -4304,6 +4304,21 @@ mod tests {
     }
 
     #[test]
+    fn json_unicode_escapes() {
+        let result = run_js("JSON.parse('\"\\\\uD83D\\\\uDE00\"') === '😀'");
+        assert_eq!(result, "true");
+
+        let result = run_js("JSON.parse('{\"\\\\uD800\\\\uDC00\":1}')['𐀀']");
+        assert_eq!(result, "1");
+
+        let result = run_js("JSON.parse('\"\\\\uD800\\\\u0041\"').endsWith('A')");
+        assert_eq!(result, "true");
+
+        let result = run_js_err_name("JSON.parse('\"\\\\uD800\\\\u+001\"')");
+        assert_eq!(result, "SyntaxError");
+    }
+
+    #[test]
     fn native_error_constructors_and_prototypes() {
         let desc = |target: &str, key: &str| {
             run_js(&format!(
