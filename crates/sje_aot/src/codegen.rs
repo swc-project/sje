@@ -5055,7 +5055,7 @@ fn lower_pure_i32_body(
 /// zero NaN-boxing overhead, exact hardware overflow deoptimization, wrapping
 /// bitwise-consumed arithmetic, dominating-bounds overflow elision, tail and
 /// additive-accumulator self-recursion loopification (with entry base-case
-/// leaf short-circuiting), and 1-level self-recursion inlining for other small
+/// leaf short-circuiting), and 1-level self-recursion inlining for small
 /// loop-free recursive bodies.
 fn lower_pure_i32_function(
     proto: &FunctionProto,
@@ -5202,8 +5202,7 @@ fn lower_pure_i32_function(
         cur_bounds: &mut scratch.i32_cur_bounds,
         taken_bounds: &mut scratch.i32_taken_bounds,
     };
-    let inline_scratch =
-        (can_inline_self && tail_loop.is_none()).then_some(&mut scratch.i32_inline);
+    let inline_scratch = can_inline_self.then_some(&mut scratch.i32_inline);
 
     lower_pure_i32_body(
         &mut b,

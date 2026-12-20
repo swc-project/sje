@@ -2553,7 +2553,8 @@ mod tests {
         assert!(fib_ir.contains("iconst.i64 -1"));
         assert!(!fib_ir.contains("-0x8000_0000_0000_0000"));
         assert!(fib_ir.contains("icmp slt"));
-        assert_eq!(fib_ir.matches("call fn").count(), 1);
+        assert_eq!(fib_ir.matches("call fn").count(), 2);
+        assert_eq!(fib_ir.matches("iconst.i32 4096").count(), 1);
 
         let (vm, aot) = run_both_pure_i32("function id(x) { return x; }\nid(-1);");
         assert_eq!(vm, "-1");
@@ -2761,6 +2762,28 @@ mod tests {
         );
         assert_eq!(vm, "-1294967296");
         assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function branchRec(n) { if (n < 2) return n; let x = branchRec(n - 1); if (x < 0) return x; return branchRec(n - 2); }\n[branchRec(2), branchRec(3), branchRec(4), branchRec(10)].join(',');",
+        );
+        assert_eq!(vm, "0,1,0,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function deepTail(n) { if (n < 1) return 0; return deepTail(0) + deepTail(n - 1); }\ndeepTail(5000);",
+        );
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_pure_i32(
+            "function wide(n, k) { if (n < 2) return n; return wide(k - 1, k) + wide(n - 2, k); }\nwide(4, -2147483648);",
+        );
+        assert_eq!(vm, "-4294967298");
+        assert_eq!(vm, aot);
+
+        assert_pure_i32_range_error_parity(
+            "function deepTail(n) { if (n < 1) return 0; return deepTail(0) + deepTail(n - 1); }\ndeepTail(15000);",
+        );
 
         assert_pure_i32_range_error_parity("function inf(n) { return 1 + inf(n); }\ninf(0);");
 
