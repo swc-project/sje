@@ -2,15 +2,15 @@
 //! all modern flags (`d/g/i/m/s/u/v/y`), lookbehind, named/duplicate capture
 //! groups, inline modifiers (`(?i:...)`), Unicode property escapes, and `RegExp.escape`.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, cell::Cell, sync::Arc};
 
 use sje_value::{JsValue, ObjId, StrId, simd_str};
 
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, NativeCallSlots, PropKey},
-    regexp_unicode_tables as unicode_tables,
+    heap::{Heap, JsInvoker, NativeCallSlots, PropKey, PropKind},
+    regexp_protocol, regexp_unicode_tables as unicode_tables,
 };
 
 /// Parsed RegExp flags bitmask.
@@ -3401,6 +3401,14 @@ impl Heap {
             Some(false),
         )
         .expect("RegExp lastIndex definition");
+        let shape = self.get_object(obj).shape_id;
+        if self.regexp_pristine.instance_shape.map(|(id, _)| id) != Some(shape)
+            && let Some(slot) = self
+                .shapes
+                .lookup_slot(shape, self.regexp_pristine.last_index)
+        {
+            self.regexp_pristine.instance_shape = Some((shape, slot as usize));
+        }
         obj
     }
 
@@ -3412,6 +3420,198 @@ impl Heap {
             _ => None,
         }
     }
+}
+
+/// The original `RegExp` built-ins. A RegExp object that uses only these is
+/// "pristine": the `RegExp.prototype` symbol methods can then run the matcher
+/// directly, because no step of the generic algorithms can call user code.
+#[derive(Debug, Default)]
+pub(crate) struct RegExpPristine {
+    /// The shape of a new RegExp object, which has `lastIndex` as its only own
+    /// property, and the slot of `lastIndex` in that shape.
+    instance_shape: Option<(u32, usize)>,
+    /// The `"lastIndex"` key.
+    pub(crate) last_index: StrId,
+    /// `RegExp.prototype.exec`.
+    exec: (StrId, JsValue),
+    /// `RegExp.prototype.constructor`.
+    constructor: (StrId, JsValue),
+    /// The getters of `RegExp.prototype.flags` and of each flag property.
+    flag_getters: Vec<(StrId, JsValue)>,
+    /// The getter of `RegExp[Symbol.species]`.
+    species_getter: JsValue,
+    /// The result of the last [`Heap::regexp_pristine_accessors`] check. It
+    /// stays valid while [`Heap::proto_set_version`] and the shape of
+    /// `RegExp.prototype` do not change: a change to the kind or the accessor
+    /// functions of a property bumps the version.
+    accessors_cache: Cell<Option<((u64, u32), PristineAccessors)>>,
+}
+
+impl RegExpPristine {
+    /// Returns the recorded built-ins. The collector treats them as roots,
+    /// because user code can remove every other reference to them, for example
+    /// by overwriting the global `RegExp` and `RegExp.prototype.constructor`.
+    pub(crate) fn gc_roots(&self) -> impl Iterator<Item = JsValue> + '_ {
+        [self.exec.1, self.constructor.1, self.species_getter]
+            .into_iter()
+            .chain(self.flag_getters.iter().map(|&(_, getter)| getter))
+    }
+}
+
+/// Which parts of the `RegExp` built-ins other than data property values are unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+struct PristineAccessors {
+    /// The slot of `RegExp.prototype.exec` if it is a data property in a slot.
+    exec_slot: Option<usize>,
+    /// The slot of `RegExp.prototype.constructor` if it is a data property in a slot.
+    constructor_slot: Option<usize>,
+    /// `RegExp.prototype.flags` and each flag getter are the built-ins.
+    flags: bool,
+    /// The getter of `RegExp[Symbol.species]` is the built-in.
+    species: bool,
+}
+
+/// Returns `true` if the own accessor property `key` of `obj` has the getter `expected`.
+fn own_getter_is(heap: &Heap, obj: ObjId, key: PropKey, expected: JsValue) -> bool {
+    heap.get_own_prop_attrs(obj, key)
+        .is_some_and(|a| matches!(a.kind, PropKind::Accessor { get, .. } if get == expected))
+}
+
+impl Heap {
+    /// Checks the parts of the `RegExp` built-ins other than data property values.
+    fn regexp_pristine_accessors(&self) -> PristineAccessors {
+        let pristine = &self.regexp_pristine;
+        let proto = self.protos.regexp_proto;
+        let proto_obj = self.get_object(proto);
+        let key = (self.proto_set_version, proto_obj.shape_id);
+        if let Some((cached_key, cached)) = pristine.accessors_cache.get()
+            && cached_key == key
+        {
+            return cached;
+        }
+        let data_slot = |name: StrId| {
+            let is_data = self
+                .get_own_prop_attrs(proto, PropKey::Str(name))
+                .is_some_and(|a| matches!(a.kind, PropKind::Data { .. }));
+            if !is_data || proto_obj.dict().is_some() {
+                return None;
+            }
+            self.shapes
+                .lookup_slot(proto_obj.shape_id, name)
+                .map(|slot| slot as usize)
+        };
+        let flags = pristine
+            .flag_getters
+            .iter()
+            .all(|&(key, getter)| own_getter_is(self, proto, PropKey::Str(key), getter));
+        let species = pristine.constructor.1.as_obj_id().is_some_and(|ctor| {
+            own_getter_is(
+                self,
+                ctor,
+                PropKey::Sym(self.well_known_symbols.species),
+                pristine.species_getter,
+            )
+        });
+        let res = PristineAccessors {
+            exec_slot: data_slot(pristine.exec.0),
+            constructor_slot: data_slot(pristine.constructor.0),
+            flags,
+            species,
+        };
+        pristine.accessors_cache.set(Some((key, res)));
+        res
+    }
+
+    /// Returns the matcher of `val` if `val` is a RegExp object whose `exec` is
+    /// the built-in: its prototype is `RegExp.prototype`, its only own property
+    /// is `lastIndex`, which holds a Number, and `RegExp.prototype.exec` is the
+    /// original function.
+    pub(crate) fn regexp_with_builtin_exec(&self, val: JsValue) -> Option<Arc<CompiledRegExp>> {
+        let oid = val.as_obj_id()?;
+        let obj = self.get_object(oid);
+        let Some(ExoticObject::RegExp(state)) = obj.exotic() else {
+            return None;
+        };
+        let proto = self.protos.regexp_proto;
+        let pristine = &self.regexp_pristine;
+        let (shape, last_index_slot) = pristine.instance_shape?;
+        if obj.prototype != Some(proto)
+            || obj.shape_id != shape
+            || obj.dict().is_some()
+            || !obj.get_slot(last_index_slot).is_number()
+        {
+            return None;
+        }
+        self.regexp_proto_exec_is_builtin()
+            .then(|| state.compiled.clone())
+    }
+
+    /// Returns `true` if `RegExp.prototype.exec` is the original data property,
+    /// so that a new RegExp object uses the built-in `exec`.
+    pub(crate) fn regexp_proto_exec_is_builtin(&self) -> bool {
+        self.regexp_pristine_accessors()
+            .exec_slot
+            .is_some_and(|slot| {
+                self.get_object(self.protos.regexp_proto).get_slot(slot)
+                    == self.regexp_pristine.exec.1
+            })
+    }
+
+    /// Returns the matcher of `val` if `val` is a pristine RegExp object: in
+    /// addition to [`Heap::regexp_with_builtin_exec`], `flags` and the flag
+    /// getters are the built-ins.
+    pub(crate) fn pristine_regexp(&self, val: JsValue) -> Option<Arc<CompiledRegExp>> {
+        let compiled = self.regexp_with_builtin_exec(val)?;
+        self.regexp_pristine_accessors().flags.then_some(compiled)
+    }
+
+    /// Returns the `%RegExp%` intrinsic.
+    pub(crate) fn regexp_pristine_constructor(&self) -> Option<JsValue> {
+        let ctor = self.regexp_pristine.constructor.1;
+        ctor.is_object_like().then_some(ctor)
+    }
+
+    /// Returns `true` if `SpeciesConstructor` of a pristine RegExp object returns
+    /// `%RegExp%` without calling user code.
+    pub(crate) fn regexp_species_is_pristine(&self) -> bool {
+        let accessors = self.regexp_pristine_accessors();
+        accessors.species
+            && accessors.constructor_slot.is_some_and(|slot| {
+                self.get_object(self.protos.regexp_proto).get_slot(slot)
+                    == self.regexp_pristine.constructor.1
+            })
+    }
+}
+
+/// Returns `true` if `lastIndex` of the RegExp object `re` is a writable data property.
+fn last_index_writable(heap: &Heap, re: JsValue) -> bool {
+    let Some(re_oid) = re.as_obj_id() else {
+        return false;
+    };
+    let k_last = heap.regexp_pristine.last_index;
+    let obj = heap.get_object(re_oid);
+    !obj.is_frozen()
+        && obj.dict().is_none()
+        && obj
+            .attrs()
+            .and_then(|m| m.get(&PropKey::Str(k_last)))
+            .is_some_and(|a| a.kind == PropKind::Data { writable: true })
+}
+
+/// Sets `lastIndex` of the RegExp object `re_oid` to `v`. Throws a `TypeError`
+/// if the property is not writable, as `Set(R, "lastIndex", v, true)` does.
+fn set_last_index(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    v: JsValue,
+) -> JsResult<()> {
+    let k_last = heap.regexp_pristine.last_index;
+    if last_index_writable(heap, JsValue::from_obj_id(re_oid)) {
+        heap.set_object_prop(re_oid, k_last, v);
+        return Ok(());
+    }
+    regexp_protocol::set_throw(heap, invoker, JsValue::from_obj_id(re_oid), "lastIndex", v)
 }
 
 /// Installs the global `RegExp` constructor, `RegExp.escape`, and `RegExp.prototype` methods.
@@ -3477,6 +3677,46 @@ pub fn install_regexp_builtins(heap: &mut Heap) {
         regexp_get_species,
     );
     heap.set_global("RegExp", JsValue::from_obj_id(ctor));
+    record_pristine_builtins(heap, proto, ctor);
+}
+
+/// Records the original `RegExp` built-ins for [`Heap::pristine_regexp`].
+fn record_pristine_builtins(heap: &mut Heap, proto: ObjId, ctor: ObjId) {
+    let own_getter = |heap: &Heap, obj: ObjId, key: PropKey| match heap
+        .get_own_prop_attrs(obj, key)
+        .map(|a| a.kind)
+    {
+        Some(PropKind::Accessor { get, .. }) => get,
+        _ => JsValue::UNDEFINED,
+    };
+    let k_exec = heap.intern("exec");
+    let exec = heap
+        .get_own_raw_value(proto, PropKey::Str(k_exec))
+        .unwrap_or(JsValue::UNDEFINED);
+    let k_ctor = heap.well_known.constructor;
+    let mut flag_getters = Vec::new();
+    for name in [
+        "flags",
+        "hasIndices",
+        "global",
+        "ignoreCase",
+        "multiline",
+        "dotAll",
+        "unicode",
+        "unicodeSets",
+        "sticky",
+    ] {
+        let key = heap.intern(name);
+        flag_getters.push((key, own_getter(heap, proto, PropKey::Str(key))));
+    }
+    let species_getter = own_getter(heap, ctor, PropKey::Sym(heap.well_known_symbols.species));
+    let last_index = heap.intern("lastIndex");
+    let pristine = &mut heap.regexp_pristine;
+    pristine.last_index = last_index;
+    pristine.exec = (k_exec, exec);
+    pristine.constructor = (k_ctor, JsValue::from_obj_id(ctor));
+    pristine.flag_getters = flag_getters;
+    pristine.species_getter = species_getter;
 }
 
 /// Defines a non-enumerable, configurable built-in getter named `fn_name`.
@@ -3844,7 +4084,7 @@ fn build_match_array(
 }
 
 #[inline]
-fn to_length(n: f64) -> u64 {
+pub(crate) fn to_length(n: f64) -> u64 {
     const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
     if n.is_nan() || n <= 0.0 {
         0
@@ -3855,6 +4095,8 @@ fn to_length(n: f64) -> u64 {
     }
 }
 
+/// `RegExpBuiltinExec(R, S)` up to the match result: reads `lastIndex`, runs
+/// the matcher, and updates `lastIndex`.
 fn regexp_exec_match(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -3862,38 +4104,75 @@ fn regexp_exec_match(
     compiled: &CompiledRegExp,
     input_sid: StrId,
 ) -> JsResult<Option<RegExpMatch>> {
+    let last_index = read_last_index(heap, invoker, re_oid, input_sid)?;
+    regexp_exec_match_at(heap, invoker, re_oid, compiled, input_sid, last_index)
+}
+
+/// `ToLength(? Get(R, "lastIndex"))`.
+fn read_last_index(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    input_sid: StrId,
+) -> JsResult<u64> {
+    let k_last = heap.regexp_pristine.last_index;
+    let li = heap.get_object_prop(re_oid, k_last);
+    if let Some(n) = li.as_number() {
+        return Ok(to_length(n));
+    }
+    let mark = heap.push_gc_roots(&[
+        JsValue::from_obj_id(re_oid),
+        JsValue::from_str_id(input_sid),
+    ]);
+    let num_res = heap.to_number_checked(invoker, li);
+    heap.truncate_gc_roots(mark);
+    Ok(to_length(num_res?))
+}
+
+/// `RegExpBuiltinExec(R, S)` after reading `lastIndex`.
+fn regexp_exec_match_at(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    compiled: &CompiledRegExp,
+    input_sid: StrId,
+    last_index: u64,
+) -> JsResult<Option<RegExpMatch>> {
     let stateful = compiled.flags.global || compiled.flags.sticky;
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-    let k_last = heap.intern("lastIndex");
-    let start_u64 = if stateful {
-        let li = heap.get_object_prop(re_oid, k_last);
-        let root_len = heap.temp_roots.len();
-        heap.temp_roots.push(JsValue::from_obj_id(re_oid));
-        heap.temp_roots.push(JsValue::from_str_id(input_sid));
-        let num_res = heap.to_number_checked(invoker, li);
-        heap.temp_roots.truncate(root_len);
-        to_length(num_res?)
-    } else {
-        0
-    };
+    let mut start_u64 = if stateful { last_index } else { 0 };
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let matched = {
         let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-        if stateful && start_u64 > u16_input.len() as u64 {
+        if start_u64 > u16_input.len() as u64 {
             None
         } else {
+            // A full-Unicode match starts at the code point that contains the
+            // code unit at `lastIndex`.
+            if full_unicode
+                && start_u64 > 0
+                && let Some(units) = u16_input.units
+            {
+                let i = start_u64 as usize;
+                if i < units.len()
+                    && (0xDC00..=0xDFFF).contains(&units[i])
+                    && (0xD800..=0xDBFF).contains(&units[i - 1])
+                {
+                    start_u64 -= 1;
+                }
+            }
             compiled.exec_at_input(&u16_input, start_u64 as usize)
         }
     };
     let Some(m) = matched else {
         if stateful {
-            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+            set_last_index(heap, invoker, re_oid, JsValue::from_i32(0))?;
         }
         return Ok(None);
     };
     if stateful {
         let end_u16 = m.captures[0].map(|(_, e)| e).unwrap_or(start_u64 as usize);
-        heap.set_object_prop(re_oid, k_last, JsValue::from_number(end_u16 as f64));
+        set_last_index(heap, invoker, re_oid, JsValue::from_number(end_u16 as f64))?;
     }
     Ok(Some(m))
 }
@@ -3904,12 +4183,10 @@ pub(crate) fn regexp_exec(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(re_oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "RegExp.prototype.exec called on non-RegExp",
-        ));
-    };
-    let Some(compiled) = heap.as_regexp(this_val) else {
+    let Some(re_oid) = this_val
+        .as_obj_id()
+        .filter(|_| heap.as_regexp(this_val).is_some())
+    else {
         return Err(JsError::type_error(
             "RegExp.prototype.exec called on non-RegExp",
         ));
@@ -3920,7 +4197,13 @@ pub(crate) fn regexp_exec(
     let sid_res = heap.to_string_checked(invoker, arg);
     heap.temp_roots.truncate(root_len);
     let input_sid = sid_res?;
-    match regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
+    let last_index = read_last_index(heap, invoker, re_oid, input_sid)?;
+    // `ToString(string)` and `ToLength(lastIndex)` can run user code that
+    // calls `RegExp.prototype.compile`, so read the matcher after them.
+    let compiled = heap
+        .as_regexp(this_val)
+        .expect("a RegExp object stays a RegExp object");
+    match regexp_exec_match_at(heap, invoker, re_oid, &compiled, input_sid, last_index)? {
         Some(m) => Ok(build_match_array(heap, &compiled, input_sid, &m)),
         None => Ok(JsValue::NULL),
     }
@@ -3932,24 +4215,82 @@ pub(crate) fn regexp_test(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(re_oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "RegExp.prototype.test called on non-RegExp",
-        ));
+    let input_sid = symbol_method_input(heap, invoker, this_val, args, "test")?;
+    let Some(compiled) = heap.regexp_with_builtin_exec(this_val) else {
+        let mark = heap.push_gc_root(JsValue::from_str_id(input_sid));
+        let res = regexp_protocol::test(heap, invoker, this_val, input_sid);
+        heap.truncate_gc_roots(mark);
+        return res;
     };
-    let Some(compiled) = heap.as_regexp(this_val) else {
-        return Err(JsError::type_error(
-            "RegExp.prototype.test called on non-RegExp",
-        ));
-    };
-    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let root_len = heap.temp_roots.len();
-    heap.temp_roots.push(this_val);
-    let sid_res = heap.to_string_checked(invoker, arg);
-    heap.temp_roots.truncate(root_len);
-    let input_sid = sid_res?;
+    let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
     let matched = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)?.is_some();
     Ok(JsValue::from_bool(matched))
+}
+
+/// Checks that the receiver of `RegExp.prototype.<name>` is an object and
+/// returns `ToString(args[0])`. The receiver stays rooted only during the conversion.
+fn symbol_method_input(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+    name: &str,
+) -> JsResult<StrId> {
+    if !this_val.is_object_like() {
+        return Err(JsError::type_error(format!(
+            "RegExp.prototype.{name} called on a non-object"
+        )));
+    }
+    let mark = heap.push_gc_root(this_val);
+    let sid_res =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    heap.truncate_gc_roots(mark);
+    sid_res
+}
+
+/// One step of `%RegExpStringIteratorPrototype%.next` for a matcher whose
+/// `exec` is the built-in, which [`Heap::regexp_with_builtin_exec`] checked.
+pub(crate) fn match_all_step_builtin(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    matcher: ObjId,
+    compiled: &CompiledRegExp,
+    s: StrId,
+    global: bool,
+    full_unicode: bool,
+) -> JsResult<(Option<JsValue>, bool)> {
+    let Some(m) = regexp_exec_match(heap, invoker, matcher, compiled, s)? else {
+        return Ok((None, true));
+    };
+    let arr = build_match_array(heap, compiled, s, &m);
+    if !global {
+        return Ok((Some(arr), true));
+    }
+    if m.captures[0].is_none_or(|(su, eu)| su == eu) {
+        let k_last = heap.regexp_pristine.last_index;
+        let this_index = to_length(heap.to_number(heap.get_object_prop(matcher, k_last)));
+        let next = advance_heap_string_index(heap, s, this_index, full_unicode);
+        let mark = heap.push_gc_root(arr);
+        let res = set_last_index(heap, invoker, matcher, JsValue::from_number(next as f64));
+        heap.truncate_gc_roots(mark);
+        res?;
+    }
+    Ok((Some(arr), false))
+}
+
+/// `AdvanceStringIndex(S, index, unicode)` for the heap string `sid`.
+pub(crate) fn advance_heap_string_index(
+    heap: &mut Heap,
+    sid: StrId,
+    index: u64,
+    unicode: bool,
+) -> u64 {
+    if !unicode || index >= usize::MAX as u64 - 1 {
+        return index + 1;
+    }
+    ensure_heap_input_cache(heap, sid, false);
+    let input = borrow_heap_input(heap, sid, false);
+    advance_string_index(&input, index as usize, true) as u64
 }
 
 fn advance_string_index(input: &Utf16Input<'_>, index: usize, unicode: bool) -> usize {
@@ -3975,34 +4316,38 @@ pub fn regexp_sym_match(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(re_oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "RegExp @@match requires a RegExp receiver",
-        ));
+    let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.match]")?;
+    let mark = heap.push_gc_roots(&[this_val, JsValue::from_str_id(input_sid)]);
+    let res = match heap.pristine_regexp(this_val) {
+        Some(compiled) => {
+            let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
+            sym_match_fast(heap, invoker, re_oid, &compiled, input_sid)
+        }
+        None => regexp_protocol::sym_match(heap, invoker, this_val, input_sid),
     };
-    let Some(compiled) = heap.as_regexp(this_val) else {
-        return Err(JsError::type_error(
-            "RegExp @@match requires a RegExp receiver",
-        ));
-    };
-    let root_len = heap.temp_roots.len();
-    heap.temp_roots.push(this_val);
-    let sid_res =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    heap.temp_roots.truncate(root_len);
-    let input_sid = sid_res?;
+    heap.truncate_gc_roots(mark);
+    res
+}
+
+fn sym_match_fast(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    compiled: &CompiledRegExp,
+    input_sid: StrId,
+) -> JsResult<JsValue> {
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     if !compiled.flags.global {
-        return match regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
-            Some(m) => Ok(build_match_array(heap, &compiled, input_sid, &m)),
+        return match regexp_exec_match(heap, invoker, re_oid, compiled, input_sid)? {
+            Some(m) => Ok(build_match_array(heap, compiled, input_sid, &m)),
             None => Ok(JsValue::NULL),
         };
     }
     let k_last = heap.intern("lastIndex");
-    heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+    set_last_index(heap, invoker, re_oid, JsValue::from_i32(0))?;
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let mut results = Vec::new();
-    while let Some(m) = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
+    while let Some(m) = regexp_exec_match(heap, invoker, re_oid, compiled, input_sid)? {
         let (su, eu) = m.captures[0].unwrap_or((0, 0));
         let matched = JsValue::from_str_id(alloc_heap_input_slice(
             heap,
@@ -4018,7 +4363,7 @@ pub fn regexp_sym_match(
                 let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
                 advance_string_index(&u16_input, cur, full_unicode)
             };
-            heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
+            set_last_index(heap, invoker, re_oid, JsValue::from_number(next as f64))?;
         }
     }
     if results.is_empty() {
@@ -4034,52 +4379,36 @@ pub fn regexp_sym_match_all(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(compiled) = heap.as_regexp(this_val) else {
-        return Err(JsError::type_error(
-            "RegExp @@matchAll requires a RegExp receiver",
-        ));
-    };
-    let root_len = heap.temp_roots.len();
-    heap.temp_roots.push(this_val);
-    let sid_res =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    heap.temp_roots.truncate(root_len);
-    let input_sid = sid_res?;
-    let clone_oid = heap.alloc_regexp_compiled(compiled.clone());
-    let k_last = heap.intern("lastIndex");
-    if let Some(src_oid) = this_val.as_obj_id() {
-        let li = heap.get_object_prop(src_oid, k_last);
-        heap.set_object_prop(clone_oid, k_last, li);
-    }
-    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-    let mut matches = Vec::new();
-    let loop_root_len = heap.temp_roots.len();
-    heap.temp_roots.push(JsValue::from_str_id(input_sid));
-    heap.temp_roots.push(JsValue::from_obj_id(clone_oid));
-    let loop_res = (|| -> JsResult<()> {
-        while let Some(m) = regexp_exec_match(heap, invoker, clone_oid, &compiled, input_sid)? {
-            let arr = build_match_array(heap, &compiled, input_sid, &m);
-            matches.push(arr);
-            if !compiled.flags.global {
-                break;
+    let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.matchAll]")?;
+    let mark = heap.push_gc_roots(&[this_val, JsValue::from_str_id(input_sid)]);
+    let res = (|| -> JsResult<JsValue> {
+        let (matcher, global, full_unicode) = match heap.pristine_regexp(this_val) {
+            // `Construct(%RegExp%, « R, flags »)` copies the matcher of `R`.
+            Some(compiled) if heap.regexp_species_is_pristine() => {
+                let k_last = heap.regexp_pristine.last_index;
+                let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
+                let last_index = heap.to_number(heap.get_object_prop(re_oid, k_last));
+                let clone_oid = heap.alloc_regexp_compiled(compiled.clone());
+                heap.set_object_prop(
+                    clone_oid,
+                    k_last,
+                    JsValue::from_number(to_length(last_index) as f64),
+                );
+                let flags = compiled.flags;
+                (
+                    JsValue::from_obj_id(clone_oid),
+                    flags.global,
+                    flags.unicode || flags.unicode_sets,
+                )
             }
-            let (su, eu) = m.captures[0].unwrap_or((0, 0));
-            if su == eu {
-                let cur = heap.to_number(heap.get_object_prop(clone_oid, k_last)) as usize;
-                let next = {
-                    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-                    advance_string_index(&u16_input, cur, full_unicode)
-                };
-                heap.set_object_prop(clone_oid, k_last, JsValue::from_number(next as f64));
-            }
-        }
-        Ok(())
+            _ => regexp_protocol::match_all_matcher(heap, invoker, this_val)?,
+        };
+        heap.temp_roots.push(matcher);
+        let it = heap.alloc_lazy_regexp_string_iterator(matcher, input_sid, global, full_unicode);
+        Ok(JsValue::from_obj_id(it))
     })();
-    heap.temp_roots.truncate(loop_root_len);
-    loop_res?;
-    let arr_id = heap.alloc_array(matches);
-    let it = heap.alloc_regexp_string_iterator(JsValue::from_arr_id(arr_id));
-    Ok(JsValue::from_obj_id(it))
+    heap.truncate_gc_roots(mark);
+    res
 }
 
 pub fn regexp_sym_search(
@@ -4088,13 +4417,18 @@ pub fn regexp_sym_search(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(compiled) = heap.as_regexp(this_val) else {
-        return Err(JsError::type_error(
-            "RegExp @@search requires a RegExp receiver",
-        ));
+    let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.search]")?;
+    // The generic algorithm sets `lastIndex` to 0 and back, which throws when
+    // `lastIndex` is not writable. The fast path does not touch `lastIndex`.
+    let fast = heap
+        .pristine_regexp(this_val)
+        .filter(|_| last_index_writable(heap, this_val));
+    let Some(compiled) = fast else {
+        let mark = heap.push_gc_roots(&[this_val, JsValue::from_str_id(input_sid)]);
+        let res = regexp_protocol::sym_search(heap, invoker, this_val, input_sid);
+        heap.truncate_gc_roots(mark);
+        return res;
     };
-    let input_sid =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     ensure_heap_input_cache(heap, input_sid, full_unicode);
     let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
@@ -4113,143 +4447,164 @@ pub fn regexp_sym_replace(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(re_oid) = this_val.as_obj_id() else {
-        return Err(JsError::type_error(
-            "RegExp @@replace requires a RegExp receiver",
-        ));
-    };
-    let Some(compiled) = heap.as_regexp(this_val) else {
-        return Err(JsError::type_error(
-            "RegExp @@replace requires a RegExp receiver",
-        ));
-    };
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let root_len = heap.temp_roots.len();
-    heap.temp_roots.push(this_val);
-    heap.temp_roots.push(repl_val);
+    let mark = heap.push_gc_roots(&[this_val, repl_val]);
     let res = (|| -> JsResult<JsValue> {
-        let input_sid =
-            heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+        let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.replace]")?;
         heap.temp_roots.push(JsValue::from_str_id(input_sid));
         let is_fn = heap.is_callable_val(repl_val);
-        let repl_str = if is_fn {
-            String::new()
+        let repl_sid = if is_fn {
+            None
         } else {
             let sid = heap.to_string_checked(invoker, repl_val)?;
-            heap.get_str(sid).to_owned()
+            heap.temp_roots.push(JsValue::from_str_id(sid));
+            Some(sid)
         };
-
-        let k_last = heap.intern("lastIndex");
-        if compiled.flags.global {
-            heap.set_object_prop(re_oid, k_last, JsValue::from_i32(0));
+        match heap.pristine_regexp(this_val) {
+            Some(compiled) => {
+                let re_oid = this_val.as_obj_id().expect("pristine RegExp is an object");
+                let repl_str = repl_sid.map(|sid| heap.get_str(sid).to_owned());
+                sym_replace_fast(
+                    heap, invoker, re_oid, &compiled, input_sid, repl_val, repl_str,
+                )
+            }
+            None => {
+                let template: Option<Vec<u16>> =
+                    repl_sid.map(|sid| heap.get_str(sid).encode_utf16().collect());
+                regexp_protocol::sym_replace(
+                    heap,
+                    invoker,
+                    this_val,
+                    input_sid,
+                    repl_val,
+                    template.as_deref(),
+                )
+            }
         }
+    })();
+    heap.truncate_gc_roots(mark);
+    res
+}
 
-        let mut matches = Vec::new();
-        let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
-        while let Some(m) = regexp_exec_match(heap, invoker, re_oid, &compiled, input_sid)? {
+fn sym_replace_fast(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    re_oid: ObjId,
+    compiled: &CompiledRegExp,
+    input_sid: StrId,
+    repl_val: JsValue,
+    repl_str: Option<String>,
+) -> JsResult<JsValue> {
+    let is_fn = repl_str.is_none();
+    let repl_str = repl_str.unwrap_or_default();
+    let k_last = heap.intern("lastIndex");
+    if compiled.flags.global {
+        set_last_index(heap, invoker, re_oid, JsValue::from_i32(0))?;
+    }
+
+    let mut matches = Vec::new();
+    let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
+    while let Some(m) = regexp_exec_match(heap, invoker, re_oid, compiled, input_sid)? {
+        let (su, eu) = m.captures[0].unwrap_or((0, 0));
+        matches.push(m);
+        if !compiled.flags.global {
+            break;
+        }
+        if su == eu {
+            let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
+            let next = {
+                let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+                advance_string_index(&u16_input, cur, full_unicode)
+            };
+            set_last_index(heap, invoker, re_oid, JsValue::from_number(next as f64))?;
+        }
+    }
+
+    if matches.is_empty() {
+        return Ok(JsValue::from_str_id(input_sid));
+    }
+
+    ensure_heap_input_cache(heap, input_sid, full_unicode);
+    let mut out = {
+        let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+        ReplaceOutput::for_input(&u16_input)
+    };
+    let mut last_end = 0usize;
+    if is_fn {
+        for m in matches {
             let (su, eu) = m.captures[0].unwrap_or((0, 0));
-            matches.push(m);
-            if !compiled.flags.global {
-                break;
-            }
-            if su == eu {
-                let cur = heap.to_number(heap.get_object_prop(re_oid, k_last)) as usize;
-                let next = {
-                    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-                    advance_string_index(&u16_input, cur, full_unicode)
-                };
-                heap.set_object_prop(re_oid, k_last, JsValue::from_number(next as f64));
-            }
-        }
-
-        if matches.is_empty() {
-            return Ok(JsValue::from_str_id(input_sid));
-        }
-
-        ensure_heap_input_cache(heap, input_sid, full_unicode);
-        let mut out = {
-            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-            ReplaceOutput::for_input(&u16_input)
-        };
-        let mut last_end = 0usize;
-        if is_fn {
-            for m in matches {
-                let (su, eu) = m.captures[0].unwrap_or((0, 0));
-                if su < last_end {
-                    continue;
-                }
-                ensure_heap_input_cache(heap, input_sid, full_unicode);
-                {
-                    let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-                    out.push_input_slice(&u16_input, last_end, su);
-                }
-                let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
-                for cap in &m.captures {
-                    if let Some((cs, ce)) = *cap {
-                        cb_args.push(JsValue::from_str_id(alloc_heap_input_slice(
-                            heap,
-                            input_sid,
-                            full_unicode,
-                            cs,
-                            ce,
-                        )));
-                    } else {
-                        cb_args.push(JsValue::UNDEFINED);
-                    }
-                }
-                cb_args.push(JsValue::from_number(su as f64));
-                cb_args.push(JsValue::from_str_id(input_sid));
-                if !compiled.named_groups.is_empty() {
-                    let gobj = heap.alloc_object_with_proto(None);
-                    for (name, ids) in &compiled.named_groups {
-                        let mv = ids
-                            .iter()
-                            .find_map(|&id| {
-                                m.captures
-                                    .get(id)
-                                    .copied()
-                                    .flatten()
-                                    .and_then(|_| cb_args.get(id).copied())
-                            })
-                            .unwrap_or(JsValue::UNDEFINED);
-                        let kn = heap.intern(name);
-                        heap.set_object_prop(gobj, kn, mv);
-                    }
-                    cb_args.push(JsValue::from_obj_id(gobj));
-                }
-                let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
-                let rsid = heap.to_string_checked(invoker, r)?;
-                out.push_str(heap.get_str(rsid));
-                last_end = eu;
+            if su < last_end {
+                continue;
             }
             ensure_heap_input_cache(heap, input_sid, full_unicode);
-            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-            out.push_input_slice(&u16_input, last_end, u16_input.len());
-        } else {
-            let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
-            for m in matches {
-                let (su, eu) = m.captures[0].unwrap_or((0, 0));
-                if su < last_end {
-                    continue;
-                }
+            {
+                let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
                 out.push_input_slice(&u16_input, last_end, su);
-                expand_replacement_template(
-                    &repl_str,
-                    &u16_input,
-                    su,
-                    eu,
-                    &m,
-                    &compiled.named_groups,
-                    &mut out,
-                );
-                last_end = eu;
             }
-            out.push_input_slice(&u16_input, last_end, u16_input.len());
+            let mut cb_args = Vec::with_capacity(m.captures.len() + 3);
+            for cap in &m.captures {
+                if let Some((cs, ce)) = *cap {
+                    cb_args.push(JsValue::from_str_id(alloc_heap_input_slice(
+                        heap,
+                        input_sid,
+                        full_unicode,
+                        cs,
+                        ce,
+                    )));
+                } else {
+                    cb_args.push(JsValue::UNDEFINED);
+                }
+            }
+            cb_args.push(JsValue::from_number(su as f64));
+            cb_args.push(JsValue::from_str_id(input_sid));
+            if !compiled.named_groups.is_empty() {
+                let gobj = heap.alloc_object_with_proto(None);
+                for (name, ids) in &compiled.named_groups {
+                    let mv = ids
+                        .iter()
+                        .find_map(|&id| {
+                            m.captures
+                                .get(id)
+                                .copied()
+                                .flatten()
+                                .and_then(|_| cb_args.get(id).copied())
+                        })
+                        .unwrap_or(JsValue::UNDEFINED);
+                    let kn = heap.intern(name);
+                    heap.set_object_prop(gobj, kn, mv);
+                }
+                cb_args.push(JsValue::from_obj_id(gobj));
+            }
+            let r = invoker.invoke(heap, repl_val, JsValue::UNDEFINED, &cb_args)?;
+            let rsid = heap.to_string_checked(invoker, r)?;
+            out.push_str(heap.get_str(rsid));
+            last_end = eu;
         }
-        Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
-    })();
-    heap.temp_roots.truncate(root_len);
-    res
+        ensure_heap_input_cache(heap, input_sid, full_unicode);
+        let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+        out.push_input_slice(&u16_input, last_end, u16_input.len());
+    } else {
+        let u16_input = borrow_heap_input(heap, input_sid, full_unicode);
+        for m in matches {
+            let (su, eu) = m.captures[0].unwrap_or((0, 0));
+            if su < last_end {
+                continue;
+            }
+            out.push_input_slice(&u16_input, last_end, su);
+            expand_replacement_template(
+                &repl_str,
+                &u16_input,
+                su,
+                eu,
+                &m,
+                &compiled.named_groups,
+                &mut out,
+            );
+            last_end = eu;
+        }
+        out.push_input_slice(&u16_input, last_end, u16_input.len());
+    }
+    Ok(JsValue::from_str_id(heap.alloc_string(out.into_string())))
 }
 
 fn expand_replacement_template(
@@ -4334,27 +4689,59 @@ pub fn regexp_sym_split(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(compiled) = heap.as_regexp(this_val) else {
-        return Err(JsError::type_error(
-            "RegExp @@split requires a RegExp receiver",
-        ));
-    };
-    let limit_arg = args.get(1).copied();
-    let root_len = heap.temp_roots.len();
-    if let Some(v) = limit_arg {
-        heap.temp_roots.push(v);
-    }
-    let sid_res =
-        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    heap.temp_roots.truncate(root_len);
-    let input_sid = sid_res?;
-    let limit = match limit_arg {
-        None => u32::MAX as usize,
-        Some(v) if v.is_undefined() => u32::MAX as usize,
-        Some(v) => heap.to_uint32_val(v) as usize,
-    };
+    let limit_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let mark = heap.push_gc_roots(&[this_val, limit_arg]);
+    let res = (|| -> JsResult<JsValue> {
+        let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.split]")?;
+        heap.temp_roots.push(JsValue::from_str_id(input_sid));
+        match heap.pristine_regexp(this_val) {
+            Some(compiled) if heap.regexp_species_is_pristine() => {
+                // The splitter is a copy of `this_val` with the `y` flag, so
+                // later changes to `this_val` do not affect it. It is created
+                // only when needed: user code cannot observe it before then.
+                let limit = if limit_arg.is_undefined() {
+                    u32::MAX
+                } else {
+                    let n = heap.to_number_checked(invoker, limit_arg)?;
+                    heap.to_uint32_val(JsValue::from_number(n))
+                };
+                // `ToUint32(limit)` can run user code that replaces
+                // `RegExp.prototype.exec`, which the splitter inherits.
+                if heap.regexp_proto_exec_is_builtin() {
+                    return Ok(sym_split_fast(heap, &compiled, input_sid, limit as usize));
+                }
+                let flags = compiled.flags;
+                let mut new_flags = flags.canonical_string();
+                if !flags.sticky {
+                    new_flags.push('y');
+                }
+                let splitter =
+                    JsValue::from_obj_id(heap.alloc_regexp(&compiled.source, &new_flags)?);
+                heap.temp_roots.push(splitter);
+                regexp_protocol::split_with_splitter(
+                    heap,
+                    invoker,
+                    splitter,
+                    input_sid,
+                    limit,
+                    flags.unicode || flags.unicode_sets,
+                )
+            }
+            _ => regexp_protocol::sym_split(heap, invoker, this_val, input_sid, limit_arg),
+        }
+    })();
+    heap.truncate_gc_roots(mark);
+    res
+}
+
+fn sym_split_fast(
+    heap: &mut Heap,
+    compiled: &CompiledRegExp,
+    input_sid: StrId,
+    limit: usize,
+) -> JsValue {
     if limit == 0 {
-        return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
+        return JsValue::from_arr_id(heap.alloc_array(Vec::new()));
     }
     let full_unicode = compiled.flags.unicode || compiled.flags.unicode_sets;
     ensure_heap_input_cache(heap, input_sid, full_unicode);
@@ -4364,7 +4751,7 @@ pub fn regexp_sym_split(
         cloned.flags.sticky = false;
         Cow::Owned(cloned)
     } else {
-        Cow::Borrowed(&compiled)
+        Cow::Borrowed(compiled)
     };
 
     if input_len == 0 {
@@ -4377,7 +4764,7 @@ pub fn regexp_sym_split(
         } else {
             vec![JsValue::from_str_id(heap.well_known.empty)]
         };
-        return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+        return JsValue::from_arr_id(heap.alloc_array(parts));
     }
 
     let mut parts = Vec::new();
@@ -4410,7 +4797,7 @@ pub fn regexp_sym_split(
         ));
         parts.push(seg);
         if parts.len() >= limit {
-            return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+            return JsValue::from_arr_id(heap.alloc_array(parts));
         }
         for cap in m.captures.iter().skip(1) {
             let v = match *cap {
@@ -4425,7 +4812,7 @@ pub fn regexp_sym_split(
             };
             parts.push(v);
             if parts.len() >= limit {
-                return Ok(JsValue::from_arr_id(heap.alloc_array(parts)));
+                return JsValue::from_arr_id(heap.alloc_array(parts));
             }
         }
         last_end = eu;
@@ -4443,5 +4830,5 @@ pub fn regexp_sym_split(
         input_len,
     ));
     parts.push(tail);
-    Ok(JsValue::from_arr_id(heap.alloc_array(parts)))
+    JsValue::from_arr_id(heap.alloc_array(parts))
 }

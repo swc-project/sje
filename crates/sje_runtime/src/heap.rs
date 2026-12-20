@@ -1556,6 +1556,8 @@ pub struct Heap {
     free_strings: Vec<u32>,
     /// Cached UTF-16 code units and `u`/`v`-mode table for one non-ASCII string.
     pub(crate) regexp_input_cache: crate::regexp::RegExpInputCache,
+    /// The original `RegExp` built-ins that the RegExp fast paths check for.
+    pub(crate) regexp_pristine: crate::regexp::RegExpPristine,
 
     objects: Vec<Option<JsObject>>,
     pub fast_objects: Vec<FastObjectView>,
@@ -1831,6 +1833,7 @@ impl Heap {
             intern_map,
             free_strings: Vec::new(),
             regexp_input_cache: crate::regexp::RegExpInputCache::default(),
+            regexp_pristine: crate::regexp::RegExpPristine::default(),
             objects,
             fast_objects,
             free_objects: Vec::new(),
@@ -5502,6 +5505,7 @@ impl Heap {
         ));
         worklist.push(JsValue::from_obj_id(self.protos.promise_proto));
         worklist.push(JsValue::from_obj_id(self.protos.regexp_proto));
+        worklist.extend(self.regexp_pristine.gc_roots());
         worklist.push(JsValue::from_obj_id(self.protos.weak_map_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_set_proto));
         worklist.push(JsValue::from_obj_id(self.protos.weak_ref_proto));
@@ -5659,6 +5663,10 @@ impl Heap {
                                     }
                                     ExoticObject::StringIterator { target, .. } => {
                                         marked.strs.insert(target.0);
+                                    }
+                                    ExoticObject::RegExpStringIterator(state) => {
+                                        worklist.push(state.matcher);
+                                        marked.strs.insert(state.string.0);
                                     }
                                     ExoticObject::MapIterator { target, .. } => {
                                         worklist.push(JsValue::from_map_id(*target));

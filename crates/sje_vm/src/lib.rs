@@ -3109,6 +3109,115 @@ mod tests {
     }
 
     #[test]
+    fn regexp_symbol_methods_generic_protocol() {
+        assert_eq!(
+            run_js(
+                "const re = /a/; re.exec = () => ({ 0: 'x', length: 1, index: 1 }); 'abc'.replace(re, '-')"
+            ),
+            "a-c"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; re.exec = () => ({ 0: 'a', length: 1, index: 0, groups: { n: 'N' } }); 'ab'.replace(re, '[$<n>]')"
+            ),
+            "[N]b"
+        );
+
+        assert_eq!(
+            run_js(
+                "String(RegExp.prototype[Symbol.match].call({ flags: '', exec: () => null }, 'a'))"
+            ),
+            "null"
+        );
+
+        assert_eq!(
+            run_js(
+                "let seen = ''; const re = /b/; re.constructor = { [Symbol.species]: function (src, flags) { seen = flags; return new RegExp(src.source, flags); } }; 'abc'.split(re).join() + ':' + seen"
+            ),
+            "a,c:y"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /b/g; re.exec = function (s) { return RegExp.prototype.exec.call(this, s); }; re.lastIndex = 2; [re[Symbol.search]('abc'), re.lastIndex].join()"
+            ),
+            "1,2"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/g; Object.defineProperty(re, 'flags', { value: '' }); 'aa'.replace(re, 'b')"
+            ),
+            "ba"
+        );
+
+        assert_eq!(
+            run_js(
+                "const it = 'ab'.matchAll(/./g); let n = 0; const exec = RegExp.prototype.exec; RegExp.prototype.exec = function (s) { n++; return exec.call(this, s); }; [...it].length + ':' + n"
+            ),
+            "2:3"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /(?:)/g; Object.defineProperty(re, 'lastIndex', { writable: false }); let err = ''; try { 'a'.match(re); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "'a,b'.split(/,/, { valueOf() { RegExp.prototype.exec = () => null; return 10; } }).length"
+            ),
+            "1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const it = 'a'.matchAll(/a/g); const exec = RegExp.prototype.exec; RegExp.prototype.exec = () => { throw new Error('x'); }; try { it.next(); } catch (e) {}\nRegExp.prototype.exec = exec; const r = it.next(); [r.value[0], r.done].join()"
+            ),
+            "a,false"
+        );
+    }
+
+    #[test]
+    fn regexp_exec_last_index() {
+        assert_eq!(
+            run_js(
+                "const re = /a/y; Object.defineProperty(re, 'lastIndex', { writable: false, value: 0 }); let err = ''; try { re.exec('b'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /./gu; re.lastIndex = 1; const m = re.exec('\\u{1F600}'); [m.index, re.lastIndex].join()"
+            ),
+            "0,2"
+        );
+
+        assert_eq!(
+            run_js(
+                "let reads = 0; const re = /a/; re.lastIndex = { valueOf() { reads++; return 0; } }; re.exec('a'); reads"
+            ),
+            "1"
+        );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; Object.defineProperty(re, 'lastIndex', { writable: false, value: 1 }); let err = ''; try { re[Symbol.search]('a'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("const re = /a/; re.exec({ toString() { re.compile('b'); return 'ab'; } })[0]"),
+            "b"
+        );
+    }
+
+    #[test]
     fn regexp_matching_and_string_methods() {
         assert_eq!(run_js("/(?i:a(?s:b.c))/.test('aB\\nC')"), "true");
 
@@ -8845,6 +8954,20 @@ mod tests {
 
         let out = run_js("'CAFÉ'.toLowerCase();");
         assert_eq!(out, "café");
+
+        let out = run_js("'abc'.replace('b', \"[$&$'$`$$]\");");
+        assert_eq!(out, "a[bca$]c");
+
+        let out = run_js("'\u{e9}\u{1F600}x\u{1F600}'.replaceAll('\u{1F600}', (m, p) => p);");
+        assert_eq!(out, "\u{e9}1x4");
+
+        let out = run_js("Number.prototype[Symbol.split] = () => 'custom'; 'a1b'.split(1).join();");
+        assert_eq!(out, "a,b");
+
+        let out = run_js(
+            "let log = ''; 'ab'.split({ toString() { log += 's'; return 'b'; } }, { valueOf() { log += 'l'; return 5; } }); log;",
+        );
+        assert_eq!(out, "ls");
 
         let (out, gcs) = run_js_gc(
             "const parts = []; for (let i = 0; i < 400; i++) parts.push('token-' + i);\nconst text = parts.join(',');\nconst upper = text.toUpperCase();\nlet found = 0;\nfor (let i = 0; i < 40; i++) if (text.indexOf('token-' + (i * 7)) >= 0) found++;\n[found, upper.toLowerCase().length, text.split(',').length].join(',');",

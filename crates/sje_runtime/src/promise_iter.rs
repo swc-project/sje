@@ -634,16 +634,26 @@ impl Heap {
         )
     }
 
-    /// Allocates a RegExp String Iterator over the already collected `matches` array.
-    pub fn alloc_regexp_string_iterator(&mut self, matches: JsValue) -> ObjId {
+    /// Allocates a RegExp String Iterator that calls `exec` of `matcher` on each step.
+    pub(crate) fn alloc_lazy_regexp_string_iterator(
+        &mut self,
+        matcher: JsValue,
+        string: StrId,
+        global: bool,
+        full_unicode: bool,
+    ) -> ObjId {
         let proto = self.protos.iterator_kind_protos.regexp_string;
         self.alloc_exotic_object(
             Some(proto),
-            ExoticObject::ArrayIterator {
-                target: matches,
-                index: 0,
-                kind: IterKind::Values,
-            },
+            ExoticObject::RegExpStringIterator(Box::new(
+                crate::exotic::RegExpStringIteratorState {
+                    matcher,
+                    string,
+                    global,
+                    full_unicode,
+                    done: false,
+                },
+            )),
         )
     }
 
@@ -853,10 +863,8 @@ impl Heap {
         let fns = self.builtin_iter_fns.next_fns;
         let obj = self.get_object(oid);
         Some(match obj.exotic()? {
-            ExoticObject::ArrayIterator { .. } if obj.prototype == Some(protos.regexp_string) => {
-                (protos.regexp_string, fns.regexp_string)
-            }
             ExoticObject::ArrayIterator { .. } => (protos.array, fns.array),
+            ExoticObject::RegExpStringIterator(_) => (protos.regexp_string, fns.regexp_string),
             ExoticObject::StringIterator { .. } => (protos.string, fns.string),
             ExoticObject::MapIterator { .. } => (protos.map, fns.map),
             ExoticObject::SetIterator { .. } => (protos.set, fns.set),
@@ -908,6 +916,9 @@ impl Heap {
                 Some(self.step_array_iterator(invoker, oid))
             }
             Some(ExoticObject::StringIterator { .. }) => Some(Ok(self.step_string_iterator(oid))),
+            Some(ExoticObject::RegExpStringIterator(_)) => {
+                Some(crate::regexp_protocol::step_iterator(self, invoker, oid))
+            }
             Some(ExoticObject::MapIterator { .. }) => Some(Ok(self.step_map_iterator(oid))),
             Some(ExoticObject::SetIterator { .. }) => Some(Ok(self.step_set_iterator(oid))),
             Some(ExoticObject::IteratorHelper(_)) => {
@@ -2237,9 +2248,9 @@ fn regexp_string_iterator_next(
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let accepts = |e: &ExoticObject| matches!(e, ExoticObject::ArrayIterator { .. });
+    let accepts = |e: &ExoticObject| matches!(e, ExoticObject::RegExpStringIterator(_));
     let oid = require_iterator_kind(heap, this_val, accepts, "RegExp String Iterator")?;
-    let (val, done) = heap.step_array_iterator(invoker, oid)?;
+    let (val, done) = crate::regexp_protocol::step_iterator(heap, invoker, oid)?;
     Ok(make_iter_result(heap, val, done))
 }
 
