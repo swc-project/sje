@@ -4283,7 +4283,6 @@ fn lower_pure_i32_body(
     b: &mut FunctionBuilder<'_>,
     shared: &mut PureI32Shared<'_>,
     frame: &mut PureI32Frame<'_>,
-    entry_block_opt: Option<Block>,
     init_params: &[Value],
     init_bounds: &[I32Range],
     mut inline_scratch: Option<&mut PureI32BodyScratch>,
@@ -4295,7 +4294,8 @@ fn lower_pure_i32_body(
 
     frame.pc_blocks.clear();
     frame.pc_blocks.resize(code_len + 1, None);
-    frame.pc_blocks[0] = entry_block_opt;
+    // A back edge to PC 0 must enter the loop after parameter initialization.
+    // Cranelift reserves the function entry block for the caller.
     for &instr in &proto.code {
         if let Some(t) = instr_jump_target(instr) {
             let t = t as usize;
@@ -4313,7 +4313,7 @@ fn lower_pure_i32_body(
     frame.block_init.clear();
     frame.block_init.resize(shared.target_count, false);
     if return_merge.is_none() {
-        for pc in 1..code_len {
+        for pc in 0..code_len {
             if shared.has_backedge[pc] {
                 let slot = shared.target_slot[pc] as usize;
                 let base = slot * num_regs;
@@ -4411,9 +4411,7 @@ fn lower_pure_i32_body(
     let mut pc = 0usize;
     while pc < code_len {
         let instr = proto.code[pc];
-        if pc > 0
-            && let Some(blk) = frame.pc_blocks[pc]
-        {
+        if let Some(blk) = frame.pc_blocks[pc] {
             if !terminated {
                 if cur_feasible {
                     merge_target_bounds(
@@ -4962,7 +4960,6 @@ fn lower_pure_i32_body(
                             b,
                             shared,
                             &mut inl_frame,
-                            None,
                             &call_args[..argc as usize],
                             &call_arg_bounds[..argc as usize],
                             None,
@@ -5095,7 +5092,7 @@ fn lower_pure_i32_function(
             let t = t as usize;
             if t < code_len {
                 entry_prefix_end = entry_prefix_end.min(t);
-                if t > 0 && target_slot[t] == u32::MAX {
+                if target_slot[t] == u32::MAX {
                     target_slot[t] = target_count;
                     target_count += 1;
                 }
@@ -5217,7 +5214,6 @@ fn lower_pure_i32_function(
         &mut b,
         &mut shared,
         &mut outer_frame,
-        Some(entry_block),
         &entry_params[..proto.arity as usize],
         &entry_bounds[..proto.arity as usize],
         inline_scratch,
