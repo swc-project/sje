@@ -20,6 +20,7 @@ use sje_runtime::{
 use sje_value::{FuncId, JsValue, NativeFnId, ObjId, StrId};
 use smallvec::SmallVec;
 
+use crate::module_record::{ModuleLinkRecord, ModuleRecords, SourceRecord};
 use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND,
     OP_BIT_NOT, OP_BIT_OR, OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD,
@@ -886,6 +887,7 @@ pub struct Vm {
     module_stack: Vec<String>,
     temp_roots: Vec<ObjId>,
     module_states: HashMap<String, ModuleEvalState>,
+    module_records: ModuleRecords,
 }
 
 impl Vm {
@@ -920,6 +922,7 @@ impl Vm {
             module_stack: Vec::new(),
             temp_roots: Vec::new(),
             module_states: HashMap::new(),
+            module_records: ModuleRecords::default(),
         }
     }
 
@@ -1093,6 +1096,10 @@ impl Vm {
         let ns = self.alloc_module_namespace(heap);
         self.module_cache.insert(key.clone(), ns);
         self.module_key_by_ns.insert(ns, key.clone());
+        self.module_records.insert(
+            &key,
+            ModuleLinkRecord::Source(SourceRecord::from_compiled(&self.prepared.module)),
+        );
         let mut newly_cached = vec![(key.clone(), ns)];
         let mut linked = Vec::new();
         let dep_keys =
@@ -1109,6 +1116,10 @@ impl Vm {
             init_proto: 0,
             deps: dep_keys,
         });
+        if let Err(err) = self.check_module_links(&linked) {
+            self.rollback_modules(&newly_cached);
+            return Err(err);
+        }
         self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
         if heap.has_pending_microtask_work() {
             heap.drain_microtasks(self)?;
@@ -1148,7 +1159,16 @@ impl Vm {
             self.module_cache.remove(key);
             self.module_key_by_ns.remove(ns);
             self.module_states.remove(key);
+            self.module_records.remove(key);
         }
+    }
+
+    /// Resolves the imports and indirect exports of each newly linked module before any module
+    /// code runs (ECMA-262 InitializeEnvironment steps 1 and 7).
+    fn check_module_links(&self, linked: &[LinkedModule]) -> JsResult<()> {
+        linked
+            .iter()
+            .try_for_each(|m| self.module_records.check_links(&m.key))
     }
 
     fn link_module_deps(
@@ -1161,12 +1181,15 @@ impl Vm {
     ) -> JsResult<Vec<String>> {
         let mut dep_keys = Vec::with_capacity(deps.len());
         let mut imports = HashMap::with_capacity(deps.len());
+        let mut requests = HashMap::with_capacity(deps.len());
         for (spec, is_json) in deps {
             let dep_key = self.resolve_module_key(spec, Some(referrer))?;
             let ns = self.link_module_recursive(heap, &dep_key, *is_json, linked, newly_cached)?;
             imports.insert(spec.clone(), ns);
+            requests.insert(spec.clone(), dep_key.clone());
             dep_keys.push(dep_key);
         }
+        self.module_records.set_requests(referrer, requests);
         self.module_states
             .insert(referrer.to_owned(), ModuleEvalState::Linked { imports });
         Ok(dep_keys)
@@ -1201,16 +1224,22 @@ impl Vm {
                 let parsed = sje_runtime::json::json_parse(heap, &text)?;
                 let def_key = heap.intern("default");
                 heap.set_object_prop(ns, def_key, parsed);
+                self.module_records
+                    .insert(key, ModuleLinkRecord::Synthetic(vec!["default".to_owned()]));
                 self.module_states
                     .insert(key.to_owned(), ModuleEvalState::Evaluated);
                 return Ok(ns);
             }
             ModuleSource::Compiled(module) => module,
             ModuleSource::Host(init) => {
+                let mut names = Vec::new();
                 for (name, value) in init(heap)? {
-                    let name = heap.intern(&name);
-                    heap.set_object_prop(ns, name, value);
+                    let name_id = heap.intern(&name);
+                    heap.set_object_prop(ns, name_id, value);
+                    names.push(name);
                 }
+                self.module_records
+                    .insert(key, ModuleLinkRecord::Synthetic(names));
                 self.module_states
                     .insert(key.to_owned(), ModuleEvalState::Evaluated);
                 return Ok(ns);
@@ -1221,6 +1250,10 @@ impl Vm {
             .iter()
             .map(|d| (compiled.strings[d.spec as usize].clone(), d.is_json))
             .collect();
+        self.module_records.insert(
+            key,
+            ModuleLinkRecord::Source(SourceRecord::from_compiled(&compiled)),
+        );
         let init_proto = self.append_module(compiled, heap);
 
         let dep_keys = self.link_module_deps(heap, key, &deps, linked, newly_cached)?;
@@ -1325,6 +1358,10 @@ impl Vm {
                     return Err(err);
                 }
             };
+        if let Err(err) = self.check_module_links(&linked) {
+            self.rollback_modules(&newly_cached);
+            return Err(err);
+        }
         if !linked.is_empty() {
             self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
         }

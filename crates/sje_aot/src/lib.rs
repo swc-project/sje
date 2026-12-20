@@ -806,6 +806,15 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
 
+        // A primitive `this` becomes a wrapper object that the callee roots itself.
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "const h = { churn() { let x; for (let i = 0; i < 100; i++) x = { v: i }; return x.v; } };\nfunction m() { h.churn(); return this.toFixed(1); }\nNumber.prototype.m = m;\nlet s = ''; for (let i = 0; i < 3; i++) s += i.m(); s;",
+            1,
+        );
+        assert_eq!(out, "0.01.02.0");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
         let (out, mut heap) = run_all_native_with_gc_threshold(
             "function churn(n) { let x; for (let i = 0; i < n; i++) x = { v: i }; return x.v; }\nconst o = { m: churn }; o.m(2000);",
             32,

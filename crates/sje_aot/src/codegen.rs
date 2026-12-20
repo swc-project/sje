@@ -161,6 +161,10 @@ fn may_gc(pc: usize, instr: Instr) -> bool {
 /// When every such point has an empty root set, no frame is allocated or linked.
 struct RootFrame<'a> {
     slot: Option<StackSlot>,
+    /// The address of the heap's root frame list head and its value at function
+    /// entry, when the function can link a [`ThisRoot`] frame. Unlinking
+    /// restores this value, which also removes that frame.
+    entry_head: Option<(Value, Value)>,
     vars: &'a [Variable],
     ptr_ty: types::Type,
     head_offset: i32,
@@ -188,6 +192,7 @@ impl<'a> RootFrame<'a> {
         b: &mut FunctionBuilder<'_>,
         call_roots: Option<&'a RegSetTable>,
         max_call_roots: usize,
+        entry_head: Option<(Value, Value)>,
         vars: &'a [Variable],
         values: &'a mut Vec<Value>,
         ptr_ty: types::Type,
@@ -208,6 +213,7 @@ impl<'a> RootFrame<'a> {
         };
         Self {
             slot,
+            entry_head,
             vars,
             ptr_ty,
             head_offset: 7 * ptr_ty.bytes() as i32,
@@ -240,6 +246,10 @@ impl<'a> RootFrame<'a> {
 
     /// Pops the frame from the heap's root frame list. Emit before every return.
     fn unlink(&self, b: &mut FunctionBuilder<'_>, ctx: Value) {
+        if let Some((head, entry_head)) = self.entry_head {
+            b.ins().store(MachMemFlags::trusted(), entry_head, head, 0);
+            return;
+        }
         let Some(slot) = self.slot else {
             return;
         };
@@ -6460,6 +6470,51 @@ pub(crate) fn estimate_native_frame_bytes(proto: &FunctionProto) -> u32 {
         .saturating_add(spill_bytes)
 }
 
+/// GC root frame for the coerced `this` of a non-strict function.
+///
+/// The caller roots only the `this` value that it passes. When ToObject converts
+/// a primitive to a new wrapper object, the function links this one-slot frame,
+/// so that the wrapper stays rooted until the function returns. The frame is
+/// linked only on that cold path; [`RootFrame::unlink`] removes it on return.
+struct ThisRoot {
+    slot: StackSlot,
+    head: Value,
+    entry_head: Value,
+}
+
+impl ThisRoot {
+    /// Reads the root frame list head at function entry and reserves the frame.
+    fn new(b: &mut FunctionBuilder<'_>, ctx: Value, ptr_ty: types::Type) -> Self {
+        let head_offset = 7 * ptr_ty.bytes() as i32;
+        let head = b
+            .ins()
+            .load(ptr_ty, MachMemFlags::trusted(), ctx, head_offset);
+        let entry_head = b.ins().load(ptr_ty, MachMemFlags::trusted(), head, 0);
+        let slot = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            RootFrame::HEADER as u32 + 8,
+            3,
+        ));
+        Self {
+            slot,
+            head,
+            entry_head,
+        }
+    }
+
+    /// Links the frame with `value` as its only root.
+    fn link(&self, b: &mut FunctionBuilder<'_>, value: Value, ptr_ty: types::Type) {
+        b.ins()
+            .stack_store(ptr_ty, self.entry_head, self.slot, RootFrame::PREV);
+        let len = b.ins().iconst(ptr_ty, 1);
+        b.ins().stack_store(ptr_ty, len, self.slot, RootFrame::LEN);
+        b.ins()
+            .stack_store(ptr_ty, value, self.slot, RootFrame::HEADER);
+        let addr = b.ins().stack_addr(ptr_ty, self.slot, 0);
+        b.ins().store(MachMemFlags::trusted(), addr, self.head, 0);
+    }
+}
+
 fn max_call_roots_for_proto(
     proto: &FunctionProto,
     call_roots: Option<&RegSetTable>,
@@ -6627,10 +6682,18 @@ fn lower_function(
         b.switch_to_block(init_block);
     }
 
+    let may_gc_any = proto
+        .code
+        .iter()
+        .enumerate()
+        .any(|(pc, &instr)| may_gc(pc, instr));
+
     // `CoerceThis` (ECMA-262 OrdinaryCallBindThis for a non-strict function) is the first
     // instruction, so bind the coerced `this` once here. Only a `this` that is not an object
-    // calls the runtime.
+    // calls the runtime. A function that can collect garbage roots the result there.
+    let mut this_root = None;
     let this_val = if proto.code.contains(&Instr::CoerceThis) {
+        let root = may_gc_any.then(|| ThisRoot::new(&mut b, ctx_val, ptr_ty));
         let rel = b
             .ins()
             .iadd_imm_s(this_val, (OBJECT_TAG as i64).wrapping_neg());
@@ -6649,8 +6712,12 @@ fn lower_function(
         let h = refs.helper(b.func, Helper::CoerceThis)?;
         let call = b.ins().call(h, &[ctx_val, this_val]);
         let coerced = b.inst_results(call)[0];
+        if let Some(root) = &root {
+            root.link(&mut b, coerced, ptr_ty);
+        }
         b.ins().jump(bound_blk, &[coerced.into()]);
         b.switch_to_block(bound_blk);
+        this_root = root.map(|root| (root.head, root.entry_head));
         bound_this
     } else {
         this_val
@@ -6673,11 +6740,6 @@ fn lower_function(
     }
     let vars: &[Variable] = scratch.vars.as_slice();
 
-    let may_gc_any = proto
-        .code
-        .iter()
-        .enumerate()
-        .any(|(pc, &instr)| may_gc(pc, instr));
     let need_live_out = has_fusable_cond_branch(&proto.code, pc_blocks);
     let (call_roots, live_out) =
         scratch
@@ -6696,6 +6758,7 @@ fn lower_function(
         &mut b,
         call_roots,
         max_call_roots,
+        this_root,
         vars,
         &mut scratch.root_values,
         ptr_ty,

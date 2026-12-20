@@ -862,10 +862,18 @@ unsafe extern "C" fn sje_rt_get_global(ctx: *mut AotContext, name_idx: u32) -> u
 }
 
 /// Returns the `this` value that a non-strict function binds for the call `this` value
-/// `this_val` (ECMA-262 OrdinaryCallBindThis).
+/// `this_val` (ECMA-262 OrdinaryCallBindThis). A primitive becomes a new wrapper object,
+/// which the calling function keeps in its root frame.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_coerce_this(ctx: *mut AotContext, this_val: u64) -> u64 {
-    unsafe { (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits() }
+    unsafe {
+        let res = (*ctx).heap().coerce_sloppy_this(v(this_val)).raw_bits();
+        if res != this_val {
+            // Boxing a primitive allocates and can relocate the object slabs.
+            (*ctx).refresh_views();
+        }
+        res
+    }
 }
 
 #[unsafe(no_mangle)]
