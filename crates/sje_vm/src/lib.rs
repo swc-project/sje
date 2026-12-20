@@ -3693,6 +3693,26 @@ mod tests {
         assert_eq!(out, "11,12");
 
         let out = run_js(
+            "Array.fromAsync({ length: 2, 0: 'a', 1: Promise.resolve('b') }).then(a => console.log(a.join(',')));",
+        );
+        assert_eq!(out, "a,b");
+
+        let out = run_js(
+            "Array.fromAsync({ async *[Symbol.asyncIterator]() { yield 1; yield 2; } }).then(a => console.log(a.join(',')));",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "function C() { this.made = true; } Array.fromAsync.call(C, [1]).then(a => console.log(a.made + ':' + a.length + ':' + a[0]));",
+        );
+        assert_eq!(out, "true:1:1");
+
+        let out = run_js(
+            "const log = []; const it = { [Symbol.asyncIterator]() { return { next() { return Promise.resolve({ value: 1, done: false }); }, return() { log.push('close'); return Promise.resolve({}); } }; } }; Array.fromAsync(it, () => { throw 'm'; }).catch(e => console.log(e + ':' + log.join(',')));",
+        );
+        assert_eq!(out, "m:close");
+
+        let out = run_js(
             "const raw = String.raw`a\\nb${42}`; ['hi'.isWellFormed(), 'hi'.toWellFormed(), 'a'.localeCompare('b'), 'abcdef'.substr(2, 3), raw, (123.456).toPrecision(4), (123).toExponential(2), true.toString()].join('|');",
         );
         assert_eq!(out, "true|hi|-1|cde|a\\nb42|123.5|1.23e+2|true");

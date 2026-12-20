@@ -131,18 +131,18 @@ pub(crate) fn alloc_closure(heap: &mut Heap, func: NativeFn, state: ObjId, lengt
     JsValue::from_obj_id(f)
 }
 
-fn arg(args: &[JsValue], i: usize) -> JsValue {
+pub(super) fn arg(args: &[JsValue], i: usize) -> JsValue {
     args.get(i).copied().unwrap_or(JsValue::UNDEFINED)
 }
 
-fn state_get(heap: &mut Heap, state: JsValue, key: &str) -> JsValue {
+pub(super) fn state_get(heap: &mut Heap, state: JsValue, key: &str) -> JsValue {
     let k = heap.intern(key);
     state
         .as_obj_id()
         .map_or(JsValue::UNDEFINED, |oid| heap.get_object_prop(oid, k))
 }
 
-fn state_set(heap: &mut Heap, state: ObjId, key: &str, value: JsValue) {
+pub(super) fn state_set(heap: &mut Heap, state: ObjId, key: &str, value: JsValue) {
     let k = heap.intern(key);
     heap.set_object_prop(state, k, value);
 }
