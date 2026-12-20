@@ -1115,6 +1115,40 @@ struct ReturnUnwindEntry {
     exit_jumps: Vec<usize>,
 }
 
+struct ColdFnStacks<B> {
+    finally_stack: Vec<FinallyEntry<B>>,
+    try_exclusions: Vec<Vec<(u32, u32)>>,
+    return_unwind_stack: Vec<ReturnUnwindEntry>,
+    using_scopes: Vec<UsingScope>,
+    /// Object environments of the `with` statements whose bodies are being compiled in this
+    /// function, outermost first.
+    with_scopes: Vec<WithScope>,
+    /// For a derived class constructor that contains arrow functions, the synthetic binding
+    /// that holds the constructor function. The constructor then also keeps its `this` value
+    /// in the `<this>` binding and its `new.target` value in the `<new.target>` binding, so
+    /// that its arrow functions can read `this` and call `super()`.
+    derived_ctor_fn_var: Option<String>,
+}
+
+impl<B> Default for ColdFnStacks<B> {
+    fn default() -> Self {
+        Self {
+            finally_stack: Vec::new(),
+            try_exclusions: Vec::new(),
+            return_unwind_stack: Vec::new(),
+            using_scopes: Vec::new(),
+            with_scopes: Vec::new(),
+            derived_ctor_fn_var: None,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_cold_fn_stacks<B>() -> Box<ColdFnStacks<B>> {
+    Box::new(ColdFnStacks::default())
+}
+
 struct FunctionBuilder<'a, B> {
     name_str: u32,
     arity: u16,
@@ -1145,13 +1179,8 @@ struct FunctionBuilder<'a, B> {
     locals: Vec<LocalBinding<'a>>,
     scope_depth: u32,
     loops: Vec<LoopContext<'a>>,
-    finally_stack: Vec<FinallyEntry<B>>,
-    try_exclusions: Vec<Vec<(u32, u32)>>,
-    return_unwind_stack: Vec<ReturnUnwindEntry>,
-    using_scopes: Vec<UsingScope>,
-    /// Object environments of the `with` statements whose bodies are being compiled in this
-    /// function, outermost first.
-    with_scopes: Vec<WithScope>,
+    /// Lazily allocated stacks for `try`/`finally`, `for-of`, `using`, and `with`.
+    cold: Option<Box<ColdFnStacks<B>>>,
     /// Register holding the last top-level expression statement result (for script eval).
     completion_reg: Option<u16>,
     /// Whether the formal parameters of this function are being compiled.
@@ -1168,11 +1197,6 @@ struct FunctionBuilder<'a, B> {
     /// Whether this function is the explicit constructor of a derived class. Its `this`
     /// binding is uninitialized until `super()` runs.
     derived_ctor: bool,
-    /// For a derived class constructor that contains arrow functions, the synthetic binding
-    /// that holds the constructor function. The constructor then also keeps its `this` value
-    /// in the `<this>` binding and its `new.target` value in the `<new.target>` binding, so
-    /// that its arrow functions can read `this` and call `super()`.
-    derived_ctor_fn_var: Option<String>,
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
@@ -1226,11 +1250,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             locals,
             scope_depth: 0,
             loops,
-            finally_stack: Vec::new(),
-            try_exclusions: Vec::new(),
-            return_unwind_stack: Vec::new(),
-            using_scopes: Vec::new(),
-            with_scopes: Vec::new(),
+            cold: None,
             completion_reg: None,
             in_formal_params: false,
             is_field_init: false,
@@ -1238,9 +1258,26 @@ impl<'a, B> FunctionBuilder<'a, B> {
             uses_this: false,
             in_loop_head: false,
             derived_ctor: false,
-            derived_ctor_fn_var: None,
             this_initialized: false,
         }
+    }
+
+    #[inline]
+    fn cold(&self) -> Option<&ColdFnStacks<B>> {
+        self.cold.as_deref()
+    }
+
+    #[inline]
+    fn cold_mut(&mut self) -> &mut ColdFnStacks<B> {
+        if self.cold.is_none() {
+            self.cold = Some(alloc_cold_fn_stacks());
+        }
+        self.cold.as_deref_mut().unwrap()
+    }
+
+    #[inline]
+    fn derived_ctor_fn_var(&self) -> Option<&str> {
+        self.cold().and_then(|c| c.derived_ctor_fn_var.as_deref())
     }
 
     #[inline]
@@ -1822,15 +1859,57 @@ enum SemanticData<'a, 's> {
     },
 }
 
+#[derive(Default)]
+struct ColdModuleState<'a> {
+    template_sites: Vec<(Vec<u32>, Vec<u32>)>,
+    /// Lexically nested class private name tables (`(brand_var, #name -> unique slot_id)`).
+    private_scopes: Vec<(String, FxHashMap<&'a str, u32>)>,
+    /// Map from imported local identifier -> `(namespace_local_name, exported_name)` for live bindings.
+    imported_bindings: FxHashMap<&'a str, (String, Cow<'a, str>)>,
+    /// Map from module-level exported local identifier -> exported names for live updates.
+    exported_locals: FxHashMap<Cow<'a, str>, Vec<Cow<'a, str>>>,
+    /// Static ES module dependencies recorded in source order during compilation.
+    module_deps: Vec<ModuleDep>,
+    /// Static import and export entries of a module.
+    module_record: ModuleRecord,
+    /// Name nodes of function declarations already instantiated at the start of their
+    /// block, which their statement only re-evaluates for Annex B.3.2.
+    hoisted_block_fns: FxHashSet<NodeId>,
+    /// Identifier nodes of the references to `let`, `const`, and `class` bindings that can run
+    /// while the binding is in its temporal dead zone. Each one gets a `CheckTdz`.
+    tdz_refs: FxHashSet<NodeId>,
+    /// Binding identifier nodes of the lexical declarations whose bindings are created
+    /// uninitialized before the declaration runs (see [`ModuleCompiler::predeclare_tdz_binding`]).
+    tdz_bindings: FxHashSet<NodeId>,
+    /// `with` scopes that contain a function, a class, or a static block, whose code can
+    /// capture the binding object. Computed when the first `with` statement is compiled.
+    with_closure_scopes: Option<FxHashSet<ScopeId>>,
+    /// Identifier nodes of the references to a parameter that run before the parameter is
+    /// initialized: references in the same parameter or an earlier one, outside nested
+    /// functions. Each one throws a `ReferenceError`.
+    param_tdz_refs: FxHashSet<NodeId>,
+    /// The [`ArgumentsUse`] of each function scope index whose code references the implicit
+    /// `arguments` object of the function. It is collected on first use.
+    arguments_fn_scopes: Option<FxHashMap<usize, ArgumentsUse>>,
+    /// Set while the explicit constructor of a derived class is being compiled, to its
+    /// [`ColdFnStacks::derived_ctor_fn_var`]. The constructor's builder takes it.
+    pending_derived_ctor: Option<Option<String>>,
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_cold_module_state<'a>() -> Box<ColdModuleState<'a>> {
+    Box::new(ColdModuleState::default())
+}
+
 struct ModuleCompiler<'a, 's, B> {
     ast: &'a Ast<'a, B>,
     semantic: SemanticData<'a, 's>,
-    strings: Vec<String>,
+    strings: Vec<Cow<'a, str>>,
     string_map: FxHashMap<Cow<'a, str>, u32>,
     constants: Vec<ConstValue>,
     const_map: FxHashMap<ConstKey, u32>,
     functions: Vec<FunctionProto>,
-    template_sites: Vec<(Vec<u32>, Vec<u32>)>,
     fn_stack: Vec<FunctionBuilder<'a, B>>,
     recycled_locals: Vec<LocalBinding<'a>>,
     recycled_loops: Vec<LoopContext<'a>>,
@@ -1843,31 +1922,15 @@ struct ModuleCompiler<'a, 's, B> {
     known_functions: KnownFunctions<'a>,
     /// Top-level `const` bindings that throw TypeError on reassignment.
     const_globals: ConstGlobals<'a>,
-    /// Lexically nested class private name tables (`(brand_var, #name -> unique slot_id)`).
-    private_scopes: Vec<(String, FxHashMap<&'a str, u32>)>,
     next_private_slot: u32,
     /// Whether this compilation unit is an ES Module.
     is_module: bool,
-    /// Map from imported local identifier -> `(namespace_local_name, exported_name)` for live bindings.
-    imported_bindings: FxHashMap<&'a str, (String, Cow<'a, str>)>,
-    /// Map from module-level exported local identifier -> exported names for live updates.
-    exported_locals: FxHashMap<Cow<'a, str>, Vec<Cow<'a, str>>>,
     /// Counter for synthetic module namespace locals.
     next_ns_id: u32,
     /// Counter for synthetic compiler-internal locals (computed class keys, private brands).
     next_synth_id: u32,
-    /// Static ES module dependencies recorded in source order during compilation.
-    module_deps: Vec<ModuleDep>,
-    /// Static import and export entries of a module.
-    module_record: ModuleRecord,
     /// Number of classes being compiled. All parts of a class are strict mode code.
     class_depth: u32,
-    /// Name nodes of function declarations already instantiated at the start of their
-    /// block, which their statement only re-evaluates for Annex B.3.2.
-    hoisted_block_fns: FxHashSet<NodeId>,
-    /// The [`ArgumentsUse`] of each function scope index whose code references the implicit
-    /// `arguments` object of the function. It is collected on first use.
-    arguments_fn_scopes: Option<FxHashMap<usize, ArgumentsUse>>,
     /// Whether the fast path compiled a reference to `arguments` in an arrow function,
     /// which needs the full path.
     fast_arrow_arguments: bool,
@@ -1893,26 +1956,12 @@ struct ModuleCompiler<'a, 's, B> {
     /// Whether this eval code is strict mode code, which keeps its `var` and function
     /// declarations in its own variable environment.
     local_var_env: bool,
-    /// Identifier nodes of the references to `let`, `const`, and `class` bindings that can run
-    /// while the binding is in its temporal dead zone. Each one gets a `CheckTdz`.
-    tdz_refs: FxHashSet<NodeId>,
-    /// Binding identifier nodes of the lexical declarations whose bindings are created
-    /// uninitialized before the declaration runs (see [`Self::predeclare_tdz_binding`]).
-    tdz_bindings: FxHashSet<NodeId>,
     /// Number of `with` statements whose bodies are being compiled, in all functions of
     /// `fn_stack`. While it is zero, no identifier reference can resolve to an object
     /// environment.
     active_withs: u32,
-    /// `with` scopes that contain a function, a class, or a static block, whose code can
-    /// capture the binding object. Computed when the first `with` statement is compiled.
-    with_closure_scopes: Option<FxHashSet<ScopeId>>,
-    /// Identifier nodes of the references to a parameter that run before the parameter is
-    /// initialized: references in the same parameter or an earlier one, outside nested
-    /// functions. Each one throws a `ReferenceError`.
-    param_tdz_refs: FxHashSet<NodeId>,
-    /// Set while the explicit constructor of a derived class is being compiled, to its
-    /// [`FunctionBuilder::derived_ctor_fn_var`]. The constructor's builder takes it.
-    pending_derived_ctor: Option<Option<String>>,
+    /// Lazily allocated state for modules, private fields, template sites, TDZ, and `with`.
+    cold: Option<Box<ColdModuleState<'a>>>,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -1925,7 +1974,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             constants: Vec::new(),
             const_map: FxHashMap::default(),
             functions: Vec::with_capacity(1 + fn_scope_count),
-            template_sites: Vec::new(),
             fn_stack: Vec::with_capacity((fn_scope_count + 1).min(4)),
             recycled_locals: Vec::new(),
             recycled_loops: Vec::new(),
@@ -1933,18 +1981,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             fn_scope_count,
             known_functions: KnownFunctions::new(),
             const_globals: ConstGlobals::new(),
-            private_scopes: Vec::new(),
             next_private_slot: 1,
             is_module: false,
-            imported_bindings: FxHashMap::default(),
-            exported_locals: FxHashMap::default(),
             next_ns_id: 0,
             next_synth_id: 0,
-            module_deps: Vec::new(),
-            module_record: ModuleRecord::default(),
             class_depth: 0,
-            hoisted_block_fns: FxHashSet::default(),
-            arguments_fn_scopes: None,
             fast_arrow_arguments: false,
             is_eval: false,
             added_strict_directive: false,
@@ -1952,12 +1993,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             eval_has_nested_eval: false,
             eval_top_scope: false,
             local_var_env: false,
-            tdz_refs: FxHashSet::default(),
-            tdz_bindings: FxHashSet::default(),
             active_withs: 0,
-            with_closure_scopes: None,
-            param_tdz_refs: FxHashSet::default(),
-            pending_derived_ctor: None,
+            cold: None,
         }
     }
 
@@ -1986,7 +2023,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             constants: Vec::new(),
             const_map: FxHashMap::default(),
             functions: Vec::with_capacity(1 + usize::from(is_module) + fn_scope_count),
-            template_sites: Vec::new(),
             fn_stack: Vec::with_capacity((fn_scope_count + 1).min(4)),
             recycled_locals: Vec::new(),
             recycled_loops: Vec::new(),
@@ -1994,18 +2030,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             fn_scope_count,
             known_functions: KnownFunctions::new(),
             const_globals: ConstGlobals::new(),
-            private_scopes: Vec::new(),
             next_private_slot: 1,
             is_module,
-            imported_bindings: FxHashMap::default(),
-            exported_locals: FxHashMap::default(),
             next_ns_id: 0,
             next_synth_id: 0,
-            module_deps: Vec::new(),
-            module_record: ModuleRecord::default(),
             class_depth: 0,
-            hoisted_block_fns: FxHashSet::default(),
-            arguments_fn_scopes: None,
             fast_arrow_arguments: false,
             is_eval: false,
             added_strict_directive: false,
@@ -2013,13 +2042,40 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             eval_has_nested_eval: false,
             eval_top_scope: false,
             local_var_env: false,
-            tdz_refs: FxHashSet::default(),
-            tdz_bindings: FxHashSet::default(),
             active_withs: 0,
-            with_closure_scopes: None,
-            param_tdz_refs: FxHashSet::default(),
-            pending_derived_ctor: None,
+            cold: None,
         }
+    }
+
+    #[inline]
+    fn cold_mut(&mut self) -> &mut ColdModuleState<'a> {
+        if self.cold.is_none() {
+            self.cold = Some(alloc_cold_module_state());
+        }
+        self.cold.as_deref_mut().unwrap()
+    }
+
+    #[inline]
+    fn has_imported_binding(&self, name: &str) -> bool {
+        self.cold.as_deref().is_some_and(|c| {
+            !c.imported_bindings.is_empty() && c.imported_bindings.contains_key(name)
+        })
+    }
+
+    #[inline]
+    fn get_imported_binding(&self, name: &str) -> Option<(String, Cow<'a, str>)> {
+        let cold = self.cold.as_deref()?;
+        if cold.imported_bindings.is_empty() {
+            return None;
+        }
+        cold.imported_bindings.get(name).cloned()
+    }
+
+    #[inline]
+    fn is_exported_local(&self, name: &str) -> bool {
+        self.cold
+            .as_deref()
+            .is_some_and(|c| !c.exported_locals.is_empty() && c.exported_locals.contains_key(name))
     }
 
     #[inline]
@@ -2133,7 +2189,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn resolve_private_slot(&self, name: &str) -> Option<(String, u32)> {
-        for (brand_var, scope) in self.private_scopes.iter().rev() {
+        let cold = self.cold.as_deref()?;
+        for (brand_var, scope) in cold.private_scopes.iter().rev() {
             if let Some(&slot) = scope.get(name) {
                 return Some((brand_var.clone(), slot));
             }
@@ -2152,7 +2209,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn alloc_private_slot(&mut self, name: &'a str) -> u32 {
         let id = self.next_private_slot;
         self.next_private_slot += 1;
-        if let Some((_, top)) = self.private_scopes.last_mut() {
+        if let Some(cold) = self.cold.as_deref_mut()
+            && let Some((_, top)) = cold.private_scopes.last_mut()
+        {
             top.insert(name, id);
         }
         id
@@ -2241,20 +2300,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn spill_string_map(&mut self) {
         self.string_map.reserve(self.strings.len());
         for (idx, existing) in self.strings.iter().enumerate() {
-            self.string_map
-                .insert(Cow::Owned(existing.clone()), idx as u32);
+            self.string_map.insert(existing.clone(), idx as u32);
         }
     }
 
     fn intern_str(&mut self, s: &'a str) -> u32 {
         if self.string_map.is_empty() {
             for (idx, existing) in self.strings.iter().enumerate() {
-                if existing.as_str() == s {
+                if existing.as_ref() == s {
                     return idx as u32;
                 }
             }
             let id = self.strings.len() as u32;
-            self.strings.push(s.to_owned());
+            self.strings.push(Cow::Borrowed(s));
             if self.strings.len() > STRING_POOL_LINEAR_THRESHOLD {
                 self.spill_string_map();
             }
@@ -2263,7 +2321,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             id
         } else {
             let id = self.strings.len() as u32;
-            self.strings.push(s.to_owned());
+            self.strings.push(Cow::Borrowed(s));
             self.string_map.insert(Cow::Borrowed(s), id);
             id
         }
@@ -2273,12 +2331,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if self.string_map.is_empty() {
             let s_ref = s.as_ref();
             for (idx, existing) in self.strings.iter().enumerate() {
-                if existing.as_str() == s_ref {
+                if existing.as_ref() == s_ref {
                     return idx as u32;
                 }
             }
             let id = self.strings.len() as u32;
-            self.strings.push(s.into_owned());
+            self.strings.push(s);
             if self.strings.len() > STRING_POOL_LINEAR_THRESHOLD {
                 self.spill_string_map();
             }
@@ -2287,16 +2345,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             id
         } else {
             let id = self.strings.len() as u32;
-            match s {
-                Cow::Borrowed(b) => {
-                    self.strings.push(b.to_owned());
-                    self.string_map.insert(Cow::Borrowed(b), id);
-                }
-                Cow::Owned(o) => {
-                    self.strings.push(o.clone());
-                    self.string_map.insert(Cow::Owned(o), id);
-                }
-            }
+            self.string_map.insert(s.clone(), id);
+            self.strings.push(s);
             id
         }
     }
@@ -2338,13 +2388,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn finish(self) -> CompiledModule {
         debug_assert!(self.functions.iter().all(|f| !f.code.is_empty()));
+        let (module_record, template_sites, module_deps) = match self.cold {
+            Some(cold) => (cold.module_record, cold.template_sites, cold.module_deps),
+            None => (ModuleRecord::default(), Vec::new(), Vec::new()),
+        };
         CompiledModule {
-            module_record: self.module_record,
-            strings: self.strings,
+            module_record,
+            strings: self.strings.into_iter().map(Cow::into_owned).collect(),
             constants: self.constants,
             functions: self.functions,
-            template_sites: self.template_sites,
-            module_deps: self.module_deps,
+            template_sites,
+            module_deps,
         }
     }
 
@@ -2630,12 +2684,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let body_ret = self.cur().completion_reg.unwrap();
             self.cur_mut().emit(Instr::Return { val: body_ret });
             let body_proto = self.pop_builder();
-            self.module_record.has_top_level_await |= body_proto.code.iter().any(|instr| {
+            if body_proto.code.iter().any(|instr| {
                 matches!(
                     instr,
                     Instr::Await { .. } | Instr::Dispose { is_async: true, .. }
                 )
-            });
+            }) {
+                self.cold_mut().module_record.has_top_level_await = true;
+            }
             self.functions[eval_proto_id as usize] = body_proto;
 
             let eval_reg = self.cur_mut().alloc_reg();
@@ -2789,7 +2845,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let name = self.intern_str("this");
                 self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
             }
-        } else if ctor.derived_ctor_fn_var.is_some() {
+        } else if ctor.derived_ctor_fn_var().is_some() {
             self.emit_load_lexical_var(dst, "<this>");
             let name = self.intern_str("this");
             self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
@@ -2805,7 +2861,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return;
         };
         if (!self.cur().is_arrow && ctor.this_initialized)
-            || (self.cur().is_arrow && ctor.derived_ctor_fn_var.is_none())
+            || (self.cur().is_arrow && ctor.derived_ctor_fn_var().is_none())
         {
             return;
         }
@@ -2816,15 +2872,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Starts the explicit constructor of a derived class in the current builder (see
-    /// [`FunctionBuilder::derived_ctor_fn_var`]).
+    /// [`ColdFnStacks::derived_ctor_fn_var`]).
     fn begin_derived_ctor(&mut self, fn_var: Option<String>) {
-        let has_cells = fn_var.is_some();
         let builder = self.cur_mut();
         builder.derived_ctor = true;
-        builder.derived_ctor_fn_var = fn_var;
-        if !has_cells {
+        let Some(fn_var) = fn_var else {
             return;
-        }
+        };
+        builder.cold_mut().derived_ctor_fn_var = Some(fn_var);
         let tmp = self.cur_mut().alloc_reg();
         // `Instr::SuperCallFrom` stores `this` in local cell 0 of the constructor frame.
         let this_cell = self.cur_mut().declare_local(Cow::Borrowed("<this>"), true);
@@ -2847,7 +2902,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if self.cur().is_arrow
             && self
                 .enclosing_derived_ctor()
-                .is_some_and(|b| b.derived_ctor_fn_var.is_some())
+                .is_some_and(|b| b.derived_ctor_fn_var().is_some())
         {
             debug_assert!(self.cur().upvalues.is_empty());
             let _ = self.resolve_variable("<this>");
@@ -2936,11 +2991,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .lookup_local_with_depth(name)
                 .map(|(_, d)| d)
                 .or_else(|| (name == "arguments" && !fb.is_arrow && !fb.is_top_level).then_some(0));
-            for (with_idx, scope) in fb.with_scopes.iter().enumerate().rev() {
-                if binding_depth.is_some_and(|d| scope.depth <= d) {
-                    break;
+            if let Some(cold) = fb.cold() {
+                for (with_idx, scope) in cold.with_scopes.iter().enumerate().rev() {
+                    if binding_depth.is_some_and(|d| scope.depth <= d) {
+                        break;
+                    }
+                    out.push((fn_idx, with_idx));
                 }
-                out.push((fn_idx, with_idx));
             }
             if binding_depth.is_some() {
                 break;
@@ -2979,7 +3036,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let count = scopes.len() as u16;
         let objs = self.cur_mut().alloc_regs(count);
         for (i, (fn_idx, with_idx)) in scopes.into_iter().enumerate() {
-            let binding = self.fn_stack[fn_idx].with_scopes[with_idx].binding.clone();
+            let binding = self.fn_stack[fn_idx].cold().unwrap().with_scopes[with_idx]
+                .binding
+                .clone();
             self.emit_load_lexical_var(objs + i as u16, &binding);
         }
         let name_id = self.intern_str(name);
@@ -3106,9 +3165,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::LoadArguments { dst });
                     return;
                 }
-                if !self.imported_bindings.is_empty()
-                    && let Some((ns_var, exp_name)) = self.imported_bindings.get(name).cloned()
-                {
+                if let Some((ns_var, exp_name)) = self.get_imported_binding(name) {
                     self.emit_load_lexical_var(dst, &ns_var);
                     let key = self.intern_cow(exp_name);
                     let ic = self.cur_mut().alloc_ic();
@@ -3140,7 +3197,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// global binding.
     fn emit_delete_declarative_var(&mut self, dst: u16, name: &'a str) {
         if self.resolve_variable(name).is_some()
-            || self.imported_bindings.contains_key(name)
+            || self.has_imported_binding(name)
             || (name == "arguments" && !self.cur().is_arrow && !self.cur().is_top_level)
         {
             // A declarative binding cannot be deleted.
@@ -3210,7 +3267,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         if (!self.const_globals.is_empty() && self.const_globals.contains(name))
-            || (!self.imported_bindings.is_empty() && self.imported_bindings.contains_key(name))
+            || self.has_imported_binding(name)
         {
             let msg = self.intern_str("Assignment to constant variable.");
             self.cur_mut().emit(Instr::ThrowTypeError { msg });
@@ -3230,10 +3287,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     fn emit_live_export_sync(&mut self, local_name: &str, val_reg: u16) {
-        if self.exported_locals.is_empty() {
+        let Some(cold) = self.cold.as_deref() else {
+            return;
+        };
+        if cold.exported_locals.is_empty() {
             return;
         }
-        if let Some(exp_names) = self.exported_locals.get(local_name).cloned() {
+        if let Some(exp_names) = cold.exported_locals.get(local_name).cloned() {
             for exp_name in exp_names {
                 let id = self.intern_cow(exp_name);
                 self.cur_mut().emit(Instr::ExportBinding {
@@ -3365,7 +3425,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let mut undef_reg = None;
             for HoistedVar { name, .. } in hoisted_vars {
                 self.cur_mut().declare_local(Cow::Borrowed(name), true);
-                if self.exported_locals.contains_key(name) {
+                if self.is_exported_local(name) {
                     let reg = *undef_reg.get_or_insert_with(|| {
                         let r = self.cur_mut().alloc_reg();
                         self.cur_mut().emit(Instr::LoadUndef { dst: r });
@@ -3391,7 +3451,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let local = f
                     .id(self.ast)
                     .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast)));
-                self.exported_locals
+                self.cold_mut()
+                    .exported_locals
                     .entry(Cow::Borrowed(local))
                     .or_default()
                     .push(Cow::Borrowed("default"));
@@ -3405,7 +3466,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 let mut names = Vec::new();
                                 self.collect_pat_idents(d.id(self.ast), &mut names);
                                 for HoistedVar { name: n, .. } in names {
-                                    self.exported_locals
+                                    self.cold_mut()
+                                        .exported_locals
                                         .entry(Cow::Borrowed(n))
                                         .or_default()
                                         .push(Cow::Borrowed(n));
@@ -3415,7 +3477,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         DeclData::Function(f) => {
                             if let Some(id) = f.id(self.ast) {
                                 let n = self.ast.get_utf8(id.name(self.ast));
-                                self.exported_locals
+                                self.cold_mut()
+                                    .exported_locals
                                     .entry(Cow::Borrowed(n))
                                     .or_default()
                                     .push(Cow::Borrowed(n));
@@ -3424,7 +3487,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         DeclData::Class(c) => {
                             if let Some(id) = c.id(self.ast) {
                                 let n = self.ast.get_utf8(id.name(self.ast));
-                                self.exported_locals
+                                self.cold_mut()
+                                    .exported_locals
                                     .entry(Cow::Borrowed(n))
                                     .or_default()
                                     .push(Cow::Borrowed(n));
@@ -3437,7 +3501,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         let sp = self.ast.get_node_in_sub_range(id);
                         let local = self.module_export_name_str(sp.local(self.ast));
                         let exported = self.module_export_name_str(sp.exported(self.ast));
-                        self.exported_locals
+                        self.cold_mut()
+                            .exported_locals
                             .entry(local)
                             .or_default()
                             .push(exported);
@@ -3490,10 +3555,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if is_source_phase {
                     continue;
                 }
-                self.module_record.imports.push(ModuleImportEntry {
-                    request,
-                    import_name,
-                });
+                self.cold_mut()
+                    .module_record
+                    .imports
+                    .push(ModuleImportEntry {
+                        request,
+                        import_name,
+                    });
                 imports.insert(local, (request, import_name));
             }
         }
@@ -3529,10 +3597,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                         for name in names {
                             let name = self.intern_str(name);
-                            self.module_record.local_exports.push(ModuleLocalExport {
-                                export_name: name,
-                                local_name: name,
-                            });
+                            self.cold_mut()
+                                .module_record
+                                .local_exports
+                                .push(ModuleLocalExport {
+                                    export_name: name,
+                                    local_name: name,
+                                });
                         }
                     } else if let Some(src_lit) = exp.source(self.ast) {
                         let spec = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
@@ -3543,13 +3614,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             let export_name = self.module_export_name_str(sp.exported(self.ast));
                             let import_name = self.intern_cow(import_name);
                             let export_name = self.intern_cow(export_name);
-                            self.module_record
-                                .indirect_exports
-                                .push(ModuleIndirectExport {
+                            self.cold_mut().module_record.indirect_exports.push(
+                                ModuleIndirectExport {
                                     export_name,
                                     request,
                                     import_name,
-                                });
+                                },
+                            );
                         }
                     } else {
                         for id in exp.specifiers(self.ast).iter() {
@@ -3561,7 +3632,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 // A re-export of an imported binding or namespace object
                                 // forwards the binding of the imported module.
                                 Some(&(request, import_name)) => {
-                                    self.module_record.indirect_exports.push(
+                                    self.cold_mut().module_record.indirect_exports.push(
                                         ModuleIndirectExport {
                                             export_name,
                                             request,
@@ -3571,10 +3642,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 }
                                 _ => {
                                     let local_name = self.intern_cow(local);
-                                    self.module_record.local_exports.push(ModuleLocalExport {
-                                        export_name,
-                                        local_name,
-                                    });
+                                    self.cold_mut().module_record.local_exports.push(
+                                        ModuleLocalExport {
+                                            export_name,
+                                            local_name,
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -3595,10 +3668,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     };
                     let export_name = self.intern_str("default");
                     let local_name = self.intern_str(local.unwrap_or("*default*"));
-                    self.module_record.local_exports.push(ModuleLocalExport {
-                        export_name,
-                        local_name,
-                    });
+                    self.cold_mut()
+                        .module_record
+                        .local_exports
+                        .push(ModuleLocalExport {
+                            export_name,
+                            local_name,
+                        });
                 }
                 StmtData::ExportAllDeclaration(exp) => {
                     let spec = self
@@ -3609,7 +3685,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     if let Some(exported) = exp.exported(self.ast) {
                         let export_name = self.module_export_name_str(exported);
                         let export_name = self.intern_cow(export_name);
-                        self.module_record
+                        self.cold_mut()
+                            .module_record
                             .indirect_exports
                             .push(ModuleIndirectExport {
                                 export_name,
@@ -3617,7 +3694,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 import_name: MODULE_NAME_ALL,
                             });
                     } else {
-                        self.module_record.star_exports.push(request);
+                        self.cold_mut().module_record.star_exports.push(request);
                     }
                 }
                 _ => {}
@@ -3633,7 +3710,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let is_json = self.has_json_import_attr(imp.attributes(self.ast));
         let is_defer = imp.phase(self.ast) == Some(ImportPhase::Defer);
         let spec_id = self.intern_cow(spec_str);
-        self.module_deps.push(ModuleDep {
+        self.cold_mut().module_deps.push(ModuleDep {
             spec: spec_id,
             is_json,
             is_defer,
@@ -3667,12 +3744,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 ImportDeclarationSpecifierData::ImportSpecifier(is) => {
                     let imported = self.module_export_name_str(is.imported(self.ast));
                     let local = self.ast.get_utf8(is.local(self.ast).name(self.ast));
-                    self.imported_bindings
+                    self.cold_mut()
+                        .imported_bindings
                         .insert(local, (ns_local_name.clone(), imported));
                 }
                 ImportDeclarationSpecifierData::ImportDefaultSpecifier(ids) => {
                     let local = self.ast.get_utf8(ids.local(self.ast).name(self.ast));
-                    self.imported_bindings
+                    self.cold_mut()
+                        .imported_bindings
                         .insert(local, (ns_local_name.clone(), Cow::Borrowed("default")));
                 }
                 ImportDeclarationSpecifierData::ImportNamespaceSpecifier(ins) => {
@@ -3699,7 +3778,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let spec_str = self.ast.get_wtf8(src_lit.value(self.ast)).to_string_lossy();
             let is_json = self.has_json_import_attr(exp.attributes(self.ast));
             let spec = self.intern_cow(spec_str);
-            self.module_deps.push(ModuleDep {
+            self.cold_mut().module_deps.push(ModuleDep {
                 spec,
                 is_json,
                 is_defer: false,
@@ -3754,7 +3833,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .to_string_lossy();
         let is_json = self.has_json_import_attr(exp.attributes(self.ast));
         let spec = self.intern_cow(spec_str);
-        self.module_deps.push(ModuleDep {
+        self.cold_mut().module_deps.push(ModuleDep {
             spec,
             is_json,
             is_defer: false,
@@ -3770,25 +3849,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if is_async && self.is_module && self.cur().is_top_level {
             // An `await using` declaration in the module body is a top-level `await`, also
             // when the module scope emits no disposal for it.
-            self.module_record.has_top_level_await = true;
+            self.cold_mut().module_record.has_top_level_await = true;
         }
         let depth = self.cur().scope_depth;
         let start_pc = self.cur().current_pc();
-        let cur = self.cur_mut();
-        if cur
+        let cold = self.cur_mut().cold_mut();
+        if cold
             .using_scopes
             .last()
             .is_none_or(|scope| scope.depth != depth)
         {
-            let try_depth = cur.try_exclusions.len();
-            cur.using_scopes.push(UsingScope {
+            let try_depth = cold.try_exclusions.len();
+            cold.using_scopes.push(UsingScope {
                 depth,
                 try_depth,
                 resources: Vec::new(),
                 exclusions: Vec::new(),
             });
         }
-        cur.using_scopes
+        cold.using_scopes
             .last_mut()
             .unwrap()
             .resources
@@ -3802,13 +3881,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn emit_using_scope_exit(&mut self, depth: u32) {
         if self
             .cur()
-            .using_scopes
-            .last()
+            .cold()
+            .and_then(|c| c.using_scopes.last())
             .is_none_or(|scope| scope.depth != depth)
         {
             return;
         }
-        let scope = self.cur_mut().using_scopes.pop().unwrap();
+        let scope = self.cur_mut().cold_mut().using_scopes.pop().unwrap();
         if scope.resources.is_empty() {
             return;
         }
@@ -4089,7 +4168,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !self.collect_tdz_refs(var.node, init_end, safe, every_ref) {
             return;
         }
-        self.tdz_bindings.insert(var.node);
+        self.cold_mut().tdz_bindings.insert(var.node);
         let storage = self.cur_mut().declare_local_with_const(
             Cow::Borrowed(var.name),
             var.captured,
@@ -4146,7 +4225,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 || start < init_end
                 || runs_before(semantic, raw_ast, reference.scope, decl_scope, init_end)
             {
-                self.tdz_refs.insert(reference.node);
+                self.cold_mut().tdz_refs.insert(reference.node);
                 found = true;
             }
         }
@@ -4157,7 +4236,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// parameter before the parameter is initialized (see [`Self::collect_param_tdz_refs`]).
     /// The code after the throw does not run.
     fn emit_param_tdz_throw(&mut self, node: NodeId, name: &str) {
-        if self.param_tdz_refs.is_empty() || !self.param_tdz_refs.contains(&node) {
+        let has_param_tdz = self
+            .cold
+            .as_deref()
+            .is_some_and(|c| !c.param_tdz_refs.is_empty() && c.param_tdz_refs.contains(&node));
+        if !has_param_tdz {
             return;
         }
         let msg = self.intern_cow(Cow::Owned(format!(
@@ -4169,7 +4252,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Returns whether the reference at `node` can use a binding in its temporal dead zone.
     #[inline]
     fn needs_tdz_check(&self, node: NodeId) -> bool {
-        !self.tdz_refs.is_empty() && self.tdz_refs.contains(&node)
+        self.cold
+            .as_deref()
+            .is_some_and(|c| !c.tdz_refs.is_empty() && c.tdz_refs.contains(&node))
     }
 
     /// Emits a check that throws a `ReferenceError` if `reg`, which holds the value of the
@@ -4260,7 +4345,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .emit(Instr::MakeClosure { dst: tmp, proto_id });
         self.emit_store_storage(storage, tmp);
         self.cur_mut().next_reg = tmp;
-        self.hoisted_block_fns.insert(id.node_id().into_raw());
+        self.cold_mut()
+            .hoisted_block_fns
+            .insert(id.node_id().into_raw());
         Ok(())
     }
 
@@ -4369,11 +4456,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Disposes the active `using` scopes whose depth is at least `min_depth` and
     /// less than `max_depth`, innermost first.
     fn emit_active_disposals_between(&mut self, min_depth: u32, max_depth: u32) {
-        if self.cur().using_scopes.is_empty() {
+        let Some(cold) = self.cur().cold() else {
+            return;
+        };
+        if cold.using_scopes.is_empty() {
             return;
         }
-        let matching_indices: Vec<usize> = self
-            .cur()
+        let matching_indices: Vec<usize> = cold
             .using_scopes
             .iter()
             .enumerate()
@@ -4383,7 +4472,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             })
             .collect();
         for idx in matching_indices {
-            let resources: Vec<UsingResource> = self.cur().using_scopes[idx].resources.clone();
+            let resources: Vec<UsingResource> = self.cur().cold().unwrap().using_scopes[idx]
+                .resources
+                .clone();
             let k = resources.len();
             if k == 0 {
                 continue;
@@ -4446,13 +4537,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             let disp_end = self.cur().current_pc();
-            let cur = self.cur_mut();
-            for scope in &mut cur.using_scopes[idx..] {
+            let cold = self.cur_mut().cold_mut();
+            for scope in &mut cold.using_scopes[idx..] {
                 scope.exclusions.push((disp_start, disp_end));
             }
             // The `try` statements inside the scope have already been left.
-            let try_depth = cur.using_scopes[idx].try_depth;
-            for ex in &mut cur.try_exclusions[try_depth..] {
+            let try_depth = cold.using_scopes[idx].try_depth;
+            for ex in &mut cold.try_exclusions[try_depth..] {
                 ex.push((disp_start, disp_end));
             }
         }
@@ -4470,6 +4561,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         min_loop_depth: usize,
         dispose: bool,
     ) -> CompileResult {
+        if self.cur().loops.len() <= loop_from && self.cur().cold().is_none() {
+            return Ok(());
+        }
         let mut popped = PoppedCleanup {
             finallies: Vec::new(),
             unwinds: Vec::new(),
@@ -4479,9 +4573,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_abrupt_cleanup_steps(loop_from, min_loop_depth, dispose, &mut popped);
         let cur = self.cur_mut();
         cur.loops.extend(popped.loops.into_iter().rev());
-        cur.return_unwind_stack
-            .extend(popped.unwinds.into_iter().rev());
-        cur.finally_stack.extend(popped.finallies.into_iter().rev());
+        if !popped.unwinds.is_empty() || !popped.finallies.is_empty() {
+            let cold = cur.cold_mut();
+            cold.return_unwind_stack
+                .extend(popped.unwinds.into_iter().rev());
+            cold.finally_stack
+                .extend(popped.finallies.into_iter().rev());
+        }
         result
     }
 
@@ -4518,11 +4616,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // The handlers of a disposed scope must not catch errors from the cleanup
         // code that follows its disposal.
         let end = self.cur().current_pc();
-        for (min_depth, after_pc) in disposals.steps {
-            if after_pc < end {
-                for scope in &mut self.cur_mut().using_scopes {
-                    if scope.depth >= min_depth {
-                        scope.exclusions.push((after_pc, end));
+        if let Some(cold) = self.cur_mut().cold.as_deref_mut() {
+            for (min_depth, after_pc) in disposals.steps {
+                if after_pc < end {
+                    for scope in &mut cold.using_scopes {
+                        if scope.depth >= min_depth {
+                            scope.exclusions.push((after_pc, end));
+                        }
                     }
                 }
             }
@@ -4553,16 +4653,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> CompileResult {
         while self
             .cur()
-            .finally_stack
-            .last()
+            .cold()
+            .and_then(|c| c.finally_stack.last())
             .is_some_and(|top| top.loop_depth >= min_loop_depth)
         {
-            let entry = self.cur_mut().finally_stack.pop().unwrap();
+            let entry = self.cur_mut().cold_mut().finally_stack.pop().unwrap();
             if let Some(disposals) = disposals.as_deref_mut() {
                 self.emit_disposals_down_to(entry.scope_depth + 1, disposals);
             }
             if self.cur().is_generator {
-                while let Some(unwind) = self.cur_mut().return_unwind_stack.pop() {
+                while let Some(unwind) = self.cur_mut().cold_mut().return_unwind_stack.pop() {
                     let is_finally = unwind.is_finally;
                     popped.unwinds.push(unwind);
                     if is_finally {
@@ -4579,8 +4679,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.restore_hidden_scopes(hidden);
             res?;
             let fin_end = self.cur().current_pc();
-            let cur = self.cur_mut();
-            for ex in &mut cur.try_exclusions[entry.try_depth..] {
+            let cold = self.cur_mut().cold_mut();
+            for ex in &mut cold.try_exclusions[entry.try_depth..] {
                 ex.push((fin_start, fin_end));
             }
         }
@@ -4604,12 +4704,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 !hide
             });
         }
-        let keep = cur
-            .with_scopes
-            .iter()
-            .position(|w| w.depth > depth)
-            .unwrap_or(cur.with_scopes.len());
-        let withs = cur.with_scopes.split_off(keep);
+        let withs = if let Some(cold) = cur.cold.as_deref_mut() {
+            let keep = cold
+                .with_scopes
+                .iter()
+                .position(|w| w.depth > depth)
+                .unwrap_or(cold.with_scopes.len());
+            cold.with_scopes.split_off(keep)
+        } else {
+            Vec::new()
+        };
         self.active_withs -= withs.len() as u32;
         HiddenScopes { locals, withs }
     }
@@ -4619,14 +4723,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn restore_hidden_scopes(&mut self, hidden: HiddenScopes<'a>) {
         self.active_withs += hidden.withs.len() as u32;
         let cur = self.cur_mut();
-        cur.with_scopes.extend(hidden.withs);
+        if !hidden.withs.is_empty() {
+            cur.cold_mut().with_scopes.extend(hidden.withs);
+        }
         for (idx, binding) in hidden.locals {
             cur.locals.insert(idx, binding);
         }
     }
 
     fn emit_generator_return_exit(&mut self, ret_reg: u16) {
-        if let Some(outer) = self.cur().return_unwind_stack.last() {
+        if let Some(outer) = self.cur().cold().and_then(|c| c.return_unwind_stack.last()) {
             let outer_ret_reg = outer.ret_reg;
             let outer_scope_depth = outer.scope_depth;
             self.emit_active_disposals_above(outer_scope_depth + 1);
@@ -4636,6 +4742,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
             let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
             self.cur_mut()
+                .cold_mut()
                 .return_unwind_stack
                 .last_mut()
                 .unwrap()
@@ -4650,7 +4757,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Emits a return completion with the value in `val`, running the enclosing
     /// cleanup code (iterator closing, disposals, and `finally` blocks) first.
     fn emit_return_completion(&mut self, val: u16) -> CompileResult {
-        if self.cur().is_generator && !self.cur().return_unwind_stack.is_empty() {
+        if self.cur().is_generator
+            && self
+                .cur()
+                .cold()
+                .is_some_and(|c| !c.return_unwind_stack.is_empty())
+        {
             self.emit_generator_return_exit(val);
             return Ok(());
         }
@@ -4671,8 +4783,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().emit(Instr::IterClose { iter: close.iter });
         }
         let close_end = self.cur().current_pc();
-        for ex in &mut self.cur_mut().try_exclusions[close.try_depth..] {
-            ex.push((close_start, close_end));
+        if let Some(cold) = self.cur_mut().cold.as_deref_mut() {
+            for ex in &mut cold.try_exclusions[close.try_depth..] {
+                ex.push((close_start, close_end));
+            }
         }
     }
 
@@ -4981,12 +5095,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         );
         self.emit_store_storage(storage, obj_reg);
         self.cur_mut()
+            .cold_mut()
             .with_scopes
             .push(WithScope { depth, binding });
         self.active_withs += 1;
         let res = self.compile_stmt(with_stmt.body(self.ast));
         self.active_withs -= 1;
-        self.cur_mut().with_scopes.pop();
+        self.cur_mut().cold_mut().with_scopes.pop();
         self.leave_scope();
         self.cur_mut().next_reg = save;
         res
@@ -5002,7 +5117,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let Some(with_scope) = semantic.scope_of(with_stmt.node_id().into_raw()) else {
             return true;
         };
-        let scopes = self.with_closure_scopes.get_or_insert_with(|| {
+        let scopes = self.cold_mut().with_closure_scopes.get_or_insert_with(|| {
             let mut scopes = FxHashSet::default();
             for entry in semantic.iter_scopes() {
                 if matches!(entry.scope.kind, ScopeKind::Block | ScopeKind::With) {
@@ -5193,7 +5308,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     return Err(CompileFailure::Bail);
                 }
                 if let Some(id) = func.id(self.ast)
-                    && self.hoisted_block_fns.contains(&id.node_id().into_raw())
+                    && self.cold.as_deref().is_some_and(|c| {
+                        !c.hoisted_block_fns.is_empty()
+                            && c.hoisted_block_fns.contains(&id.node_id().into_raw())
+                    })
                 {
                     self.emit_annex_b_function_update(id);
                     return Ok(());
@@ -5380,7 +5498,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init
-                                && self.tdz_bindings.contains(&ident.node_id().into_raw())
+                                && self.cold.as_deref().is_some_and(|c| {
+                                    !c.tdz_bindings.is_empty()
+                                        && c.tdz_bindings.contains(&ident.node_id().into_raw())
+                                })
                             {
                                 // `r` holds the uninitialized sentinel, which the initializer
                                 // can read, so compile it into a temporary register.
@@ -5428,7 +5549,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 } else {
                                     self.cur_mut().next_reg = save;
                                 }
-                            } else if sync_export && self.exported_locals.contains_key(name) {
+                            } else if sync_export && self.is_exported_local(name) {
                                 let save = self.cur().next_reg;
                                 let tmp = self.cur_mut().alloc_reg();
                                 self.cur_mut().emit(Instr::GetLocalCell { dst: tmp, slot });
@@ -6124,15 +6245,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let gen_unwind_pushed = self.cur().is_generator;
         if gen_unwind_pushed {
             let ret_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
-                ret_reg,
-                scope_depth: outer_scope_depth,
-                is_finally: false,
-                exit_jumps: Vec::new(),
-            });
+            self.cur_mut()
+                .cold_mut()
+                .return_unwind_stack
+                .push(ReturnUnwindEntry {
+                    ret_reg,
+                    scope_depth: outer_scope_depth,
+                    is_finally: false,
+                    exit_jumps: Vec::new(),
+                });
         }
-        let try_depth = self.cur().try_exclusions.len();
-        self.cur_mut().try_exclusions.push(Vec::new());
+        let try_depth = {
+            let try_exclusions = &mut self.cur_mut().cold_mut().try_exclusions;
+            let depth = try_exclusions.len();
+            try_exclusions.push(Vec::new());
+            depth
+        };
         self.bind_for_left_per_iteration(fof.left(self.ast), item_reg, head_end)?;
 
         self.cur_mut().loops.push(LoopContext {
@@ -6149,10 +6277,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         });
         self.compile_stmt(fof.body(self.ast))?;
         let body_try_end = self.cur().current_pc();
-        let body_exclusions = self.cur_mut().try_exclusions.pop().unwrap();
+        let body_exclusions = self.cur_mut().cold_mut().try_exclusions.pop().unwrap();
 
         let gen_unwind = if gen_unwind_pushed {
-            self.cur_mut().return_unwind_stack.pop()
+            self.cur_mut().cold_mut().return_unwind_stack.pop()
         } else {
             None
         };
@@ -6507,13 +6635,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let finalizer = try_stmt.finalizer(self.ast);
         let fin_stmts: Option<SubRange<Stmt<B>>> = finalizer.map(|fin| fin.body(self.ast));
 
-        let try_depth = self.cur().try_exclusions.len();
-        self.cur_mut().try_exclusions.push(Vec::new());
+        let try_depth = {
+            let try_exclusions = &mut self.cur_mut().cold_mut().try_exclusions;
+            let depth = try_exclusions.len();
+            try_exclusions.push(Vec::new());
+            depth
+        };
 
         if let Some(stmts) = fin_stmts {
             let loop_depth = self.cur().loops.len();
             let scope_depth = self.cur().scope_depth;
-            self.cur_mut().finally_stack.push(FinallyEntry {
+            self.cur_mut().cold_mut().finally_stack.push(FinallyEntry {
                 stmts,
                 loop_depth,
                 try_depth,
@@ -6522,12 +6654,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if self.cur().is_generator {
                 let ret_reg = self.cur_mut().alloc_reg();
                 let scope_depth = self.cur().scope_depth;
-                self.cur_mut().return_unwind_stack.push(ReturnUnwindEntry {
-                    ret_reg,
-                    scope_depth,
-                    is_finally: true,
-                    exit_jumps: Vec::new(),
-                });
+                self.cur_mut()
+                    .cold_mut()
+                    .return_unwind_stack
+                    .push(ReturnUnwindEntry {
+                        ret_reg,
+                        scope_depth,
+                        is_finally: true,
+                        exit_jumps: Vec::new(),
+                    });
             }
         }
 
@@ -6541,7 +6676,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let catch_pc = self.cur().current_pc();
             let catch_reg = self.cur_mut().alloc_reg();
 
-            let catch_exclusions = self.cur().try_exclusions[try_depth].clone();
+            let catch_exclusions = self.cur().cold().unwrap().try_exclusions[try_depth].clone();
             self.cur_mut().push_handlers_excluding(
                 try_start,
                 try_end,
@@ -6564,12 +6699,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let outer_try_end = self.cur().current_pc();
-        let exclusions = self.cur_mut().try_exclusions.pop().unwrap();
+        let exclusions = self.cur_mut().cold_mut().try_exclusions.pop().unwrap();
 
         if let Some(stmts) = fin_stmts {
-            self.cur_mut().finally_stack.pop();
+            self.cur_mut().cold_mut().finally_stack.pop();
             let gen_unwind = if self.cur().is_generator {
-                self.cur_mut().return_unwind_stack.pop()
+                self.cur_mut().cold_mut().return_unwind_stack.pop()
             } else {
                 None
             };
@@ -6742,7 +6877,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let saved_functions_len = self.functions.len();
-        let saved_template_sites_len = self.template_sites.len();
+        let saved_template_sites_len = self.cold.as_deref().map_or(0, |c| c.template_sites.len());
         match self.compile_callable_body_once(
             proto_id,
             name_str,
@@ -6758,7 +6893,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 debug_assert_eq!(self.fn_stack.len(), 2);
                 let _ = self.pop_builder();
                 self.functions.truncate(saved_functions_len);
-                self.template_sites.truncate(saved_template_sites_len);
+                if let Some(cold) = self.cold.as_deref_mut() {
+                    cold.template_sites.truncate(saved_template_sites_len);
+                }
                 self.scan_fast_fn_captures(params, FastFnBody::Block(body))?;
                 if let SemanticData::Fast(fast) = &mut self.semantic {
                     fast.in_capture_scanned_fn = true;
@@ -6810,7 +6947,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // The optimizer removes it otherwise.
             builder.emit(Instr::Nop);
         }
-        if !is_arrow && let Some(fn_var) = self.pending_derived_ctor.take() {
+        if !is_arrow
+            && let Some(fn_var) = self
+                .cold
+                .as_deref_mut()
+                .and_then(|c| c.pending_derived_ctor.take())
+        {
             self.begin_derived_ctor(fn_var);
         }
         self.capture_derived_ctor_this();
@@ -7016,14 +7158,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// `arguments` object of the function, or `None` if it does not. Always `None` on the
     /// fast path.
     fn arguments_use(&mut self, fn_node: NodeId) -> Option<ArgumentsUse> {
-        let SemanticData::Full {
-            semantic, raw_ast, ..
-        } = &self.semantic
-        else {
-            return None;
+        let (semantic, raw_ast) = match &self.semantic {
+            SemanticData::Full {
+                semantic, raw_ast, ..
+            } => (*semantic, *raw_ast),
+            SemanticData::Fast(_) => return None,
         };
         let scope = semantic.scope_of(fn_node)?.index();
-        let scopes = self.arguments_fn_scopes.get_or_insert_with(|| {
+        let scopes = self.cold_mut().arguments_fn_scopes.get_or_insert_with(|| {
             let mut scopes = FxHashMap::default();
             for entry in semantic.iter_references() {
                 let reference = entry.reference;
@@ -7399,7 +7541,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         let saved_functions_len = self.functions.len();
-        let saved_template_sites_len = self.template_sites.len();
+        let saved_template_sites_len = self.cold.as_deref().map_or(0, |c| c.template_sites.len());
         match self
             .compile_callable_body_expr_once(proto_id, name_str, params, expr, is_arrow, is_async)
         {
@@ -7408,7 +7550,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 debug_assert_eq!(self.fn_stack.len(), 2);
                 let _ = self.pop_builder();
                 self.functions.truncate(saved_functions_len);
-                self.template_sites.truncate(saved_template_sites_len);
+                if let Some(cold) = self.cold.as_deref_mut() {
+                    cold.template_sites.truncate(saved_template_sites_len);
+                }
                 self.scan_fast_fn_captures(params, FastFnBody::Expr(expr))?;
                 if let SemanticData::Fast(fast) = &mut self.semantic {
                     fast.in_capture_scanned_fn = true;
@@ -7480,7 +7624,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         res
     }
 
-    /// Records in [`Self::param_tdz_refs`] the references in the formal parameters `items` and
+    /// Records in [`ColdModuleState::param_tdz_refs`] the references in the formal parameters `items` and
     /// `rest` that use a parameter binding before it is initialized (ECMA-262
     /// IteratorBindingInitialization of FormalParameters). The parameters bind their names in
     /// source order, so such a reference is before the binding identifier, or in the
@@ -7576,7 +7720,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         scope = parent;
                     }
                     if !nested {
-                        self.param_tdz_refs.insert(reference.node);
+                        self.cold_mut().param_tdz_refs.insert(reference.node);
                     }
                 }
             }
@@ -7873,14 +8017,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
             self.cur_mut().next_reg = brand_save;
 
-            self.private_scopes.push((brand_var, FxHashMap::default()));
+            self.cold_mut()
+                .private_scopes
+                .push((brand_var, FxHashMap::default()));
             for id in elements.iter() {
                 let elem = self.ast.get_node_in_sub_range(id);
                 match self.ast.class_element_data(elem) {
                     ClassElementData::MethodDefinition(md) => {
                         if !md.computed(self.ast)
                             && let Some(pname) = self.private_key_name(md.key(self.ast))
-                            && !self.private_scopes.last().unwrap().1.contains_key(pname)
+                            && !self
+                                .cold
+                                .as_deref()
+                                .unwrap()
+                                .private_scopes
+                                .last()
+                                .unwrap()
+                                .1
+                                .contains_key(pname)
                         {
                             self.alloc_private_slot(pname);
                         }
@@ -7888,7 +8042,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     ClassElementData::PropertyDefinition(pd) => {
                         if !pd.computed(self.ast)
                             && let Some(pname) = self.private_key_name(pd.key(self.ast))
-                            && !self.private_scopes.last().unwrap().1.contains_key(pname)
+                            && !self
+                                .cold
+                                .as_deref()
+                                .unwrap()
+                                .private_scopes
+                                .last()
+                                .unwrap()
+                                .1
+                                .contains_key(pname)
                         {
                             self.alloc_private_slot(pname);
                         }
@@ -8042,10 +8204,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         let ctor_proto_id = if let Some(cf) = ctor_fn {
             if has_super {
-                self.pending_derived_ctor = Some(derived_ctor_fn_var.clone());
+                self.cold_mut().pending_derived_ctor = Some(derived_ctor_fn_var.clone());
             }
             let res = self.compile_function_into(cf, None, false, Some(class_name));
-            self.pending_derived_ctor = None;
+            if let Some(cold) = self.cold.as_deref_mut() {
+                cold.pending_derived_ctor = None;
+            }
             res?
         } else {
             let id = self.functions.len() as u32;
@@ -8422,7 +8586,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         if has_private_members {
-            self.private_scopes.pop();
+            self.cold_mut().private_scopes.pop();
         }
         if entered_class_scope {
             self.leave_scope();
@@ -8868,7 +9032,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 return Ok(());
                             }
                             if self.resolve_variable(name).is_none()
-                                && !self.imported_bindings.contains_key(name)
+                                && !self.has_imported_binding(name)
                                 && !(name == "arguments"
                                     && !self.cur().is_arrow
                                     && !self.cur().is_top_level)
@@ -10416,8 +10580,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let raw = self.ast.get_utf8(q.raw(self.ast));
             raw_ids.push(self.intern_str(raw));
         }
-        let site_id = self.template_sites.len() as u32;
-        self.template_sites.push((cooked_ids, raw_ids));
+        let template_sites = &mut self.cold_mut().template_sites;
+        let site_id = template_sites.len() as u32;
+        template_sites.push((cooked_ids, raw_ids));
 
         let argc = (1 + exprs.len()) as u16;
         let args_start = self.cur_mut().alloc_regs(argc);
@@ -10520,7 +10685,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // then also stores `this` in that binding, before the field initializers run.
             let ctor_fn_var = self
                 .enclosing_derived_ctor()
-                .and_then(|b| b.derived_ctor_fn_var.clone());
+                .and_then(|b| b.derived_ctor_fn_var().map(str::to_owned));
             let from_func = ctor_fn_var.map(|fn_var| {
                 let func = self.cur_mut().alloc_regs(2);
                 self.emit_load_lexical_var(func, &fn_var);
