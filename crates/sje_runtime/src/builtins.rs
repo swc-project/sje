@@ -3349,11 +3349,16 @@ fn object_values(
                 vals = heap.get_array(aid).elements.clone();
             }
         } else {
-            let keys = heap.extra_props_enumerable_keys(target)?;
+            // ECMA-262 EnumerableOwnProperties checks each property when it reaches it, so
+            // a getter can remove or hide a later property.
+            let keys = heap.extra_props_own_str_keys(target)?;
             for &k in &keys {
                 heap.push_temp_root(JsValue::from_str_id(k));
             }
             for k in keys {
+                if !heap.extra_prop_is_enumerable(target, k) {
+                    continue;
+                }
                 let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                 heap.push_temp_root(v);
                 vals.push(v);
@@ -3441,11 +3446,15 @@ fn object_entries(
                 }
             }
         } else {
-            let keys = heap.extra_props_enumerable_keys(target)?;
+            // ECMA-262 EnumerableOwnProperties checks each property when it reaches it.
+            let keys = heap.extra_props_own_str_keys(target)?;
             for &k in &keys {
                 heap.push_temp_root(JsValue::from_str_id(k));
             }
             for k in keys {
+                if !heap.extra_prop_is_enumerable(target, k) {
+                    continue;
+                }
                 let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                 let pair = JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
                 heap.push_temp_root(pair);

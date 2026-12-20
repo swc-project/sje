@@ -703,6 +703,11 @@ mod tests {
         let out =
             run_js("const m = new Map(); m.x = 0; m[2] = 2; m[1] = 1; Object.keys(m).join();");
         assert_eq!(out, "1,2,x");
+
+        let out = run_js(
+            "function f() {}\nObject.defineProperty(f, 'a', { enumerable: true, get() { delete f.b; return 1; } });\nf.b = 2;\nJSON.stringify([Object.values(f), Object.entries(f)]);",
+        );
+        assert_eq!(out, "[[1],[[\"a\",1]]]");
     }
 
     #[test]
