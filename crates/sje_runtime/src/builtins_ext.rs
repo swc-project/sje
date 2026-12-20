@@ -9,7 +9,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::{Timestamp, tz::TimeZone};
-use sje_value::{JsValue, ObjId};
+use sje_value::{JsValue, ObjId, StrId};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
     error::{JsError, JsResult},
     exotic::{BoundFunctionState, ExoticObject, IteratorRecord},
     heap::{Heap, JsInvoker, JsSet, NativeCallSlots, NativeFn, PropKey},
-    json::{JsonParseNode, json_parse, json_parse_with_nodes},
+    json::{JsonParseNode, JsonSource, json_parse, write_json_string},
     ops::PrimitiveHint,
 };
 
@@ -3219,10 +3219,11 @@ fn json_parse_full(
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let text = heap.get_str(sid).to_owned();
     let reviver = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !heap.is_callable_val(reviver) {
-        return json_parse(heap, &text);
-    }
-    let (parsed, root_node) = json_parse_with_nodes(heap, &text)?;
+    let text = JsonSource::new(&text, heap.unpaired_units(sid));
+    let (parsed, root_node) = text.parse(heap, heap.is_callable_val(reviver))?;
+    let Some(root_node) = root_node else {
+        return Ok(parsed);
+    };
     let root = heap.alloc_object();
     let empty_key = heap.well_known.empty;
     heap.set_object_prop(root, empty_key, parsed);
@@ -3247,7 +3248,7 @@ fn json_parse_full(
 fn internalize_json_property(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
-    text: &str,
+    text: &JsonSource<'_>,
     holder: JsValue,
     name: sje_value::StrId,
     reviver: JsValue,
@@ -3313,7 +3314,7 @@ fn internalize_json_property(
             && heap.same_value(val, *orig)
         {
             let k_src = heap.intern("source");
-            let sv = JsValue::from_str_id(heap.alloc_string(text[span.clone()].to_owned()));
+            let sv = JsValue::from_str_id(text.alloc_span(heap, span.clone(), false));
             heap.set_object_prop(ctx, k_src, sv);
         }
         invoker.invoke(
@@ -3334,7 +3335,7 @@ fn internalize_json_property(
 fn internalize_json_element(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
-    text: &str,
+    text: &JsonSource<'_>,
     val: JsValue,
     key: sje_value::StrId,
     reviver: JsValue,
@@ -3361,7 +3362,7 @@ fn internalize_json_element(
 enum JsonReplacer {
     None,
     Func(JsValue),
-    AllowList(Vec<String>),
+    AllowList(Vec<StrId>),
 }
 
 /// Invokes the original JSON.stringify implementation even if a script replaced it.
@@ -3387,16 +3388,11 @@ pub fn json_stringify_full(
             let is_wrapper = heap
                 .primitive_wrapper_value(e)
                 .is_some_and(|p| p.is_string() || p.is_number());
-            if is_wrapper {
+            if is_wrapper || e.is_string() || e.is_number() {
                 let sid = heap.to_string_checked(invoker, e)?;
-                let s = heap.get_str(sid).to_owned();
-                if !list.contains(&s) {
-                    list.push(s);
-                }
-            } else if e.is_string() || e.is_number() {
-                let s = heap.value_to_string(e);
-                if !list.contains(&s) {
-                    list.push(s);
+                let key = heap.intern_str_id(sid);
+                if !list.contains(&key) {
+                    list.push(key);
                 }
             }
         }
@@ -3433,7 +3429,7 @@ pub fn json_stringify_full(
         heap,
         invoker,
         wrapper_val,
-        "",
+        JsValue::from_str_id(empty_key),
         value,
         &replacer,
         &gap,
@@ -3452,7 +3448,7 @@ fn serialize_json_prop(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     holder: JsValue,
-    key: &str,
+    key: JsValue,
     mut val: JsValue,
     replacer: &JsonReplacer,
     gap: &str,
@@ -3466,13 +3462,13 @@ fn serialize_json_prop(
             let k_to_json = heap.intern("toJSON");
             let to_json_fn = heap.get_property_invoker(invoker, val, k_to_json)?;
             if heap.is_callable_val(to_json_fn) {
-                let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
+                let k_val = JsValue::from_str_id(heap.to_string_checked(invoker, key)?);
                 val = invoker.invoke(heap, to_json_fn, val, &[k_val])?;
                 heap.temp_roots[val_slot] = val;
             }
         }
         if let JsonReplacer::Func(rf) = replacer {
-            let k_val = JsValue::from_str_id(heap.alloc_string(key.to_owned()));
+            let k_val = JsValue::from_str_id(heap.to_string_checked(invoker, key)?);
             val = invoker.invoke(heap, *rf, holder, &[k_val, val])?;
             heap.temp_roots[val_slot] = val;
         }
@@ -3502,7 +3498,7 @@ fn serialize_json_prop(
             return Ok(Some(heap.value_to_string(val)));
         }
         if let Some(sid) = val.as_str_id() {
-            return Ok(Some(quote_json_string(heap.get_str(sid))));
+            return Ok(Some(quote_json_string(heap, sid)));
         }
         if val.is_bigint() {
             return Err(JsError::type_error("Do not know how to serialize a BigInt"));
@@ -3542,12 +3538,12 @@ fn serialize_json_prop(
                     } else {
                         raw_elem
                     };
-                    let ik = i.to_string();
+                    let ik = JsValue::from_number(i as f64);
                     let ser = serialize_json_prop(
                         heap,
                         invoker,
                         val,
-                        &ik,
+                        ik,
                         elem,
                         replacer,
                         gap,
@@ -3570,11 +3566,11 @@ fn serialize_json_prop(
                 }
             }
         } else if let Some(oid) = val.as_obj_id() {
-            let keys: Vec<String> = match replacer {
+            let keys = match replacer {
                 JsonReplacer::AllowList(list) => list.clone(),
                 _ => {
                     heap.module_namespace_evaluate(invoker, oid, None)?;
-                    let ks = if heap.is_proxy_obj(oid) {
+                    if heap.is_proxy_obj(oid) {
                         // EnumerableOwnProperties(val, key)
                         let mut ks = Vec::new();
                         for k in heap.proxy_own_keys(invoker, oid)? {
@@ -3592,19 +3588,17 @@ fn serialize_json_prop(
                         ks
                     } else {
                         heap.object_own_keys_mut(oid)
-                    };
-                    ks.into_iter().map(|s| heap.get_str(s).to_owned()).collect()
+                    }
                 }
             };
             let mut pairs = Vec::new();
             for k in keys {
-                let k_id = heap.intern(&k);
-                let prop_v = heap.get_property_invoker(invoker, val, k_id)?;
+                let prop_v = heap.get_property_invoker(invoker, val, k)?;
                 if let Some(ser) = serialize_json_prop(
                     heap,
                     invoker,
                     val,
-                    &k,
+                    JsValue::from_str_id(k),
                     prop_v,
                     replacer,
                     gap,
@@ -3612,7 +3606,7 @@ fn serialize_json_prop(
                     stack,
                 )? {
                     let colon = if gap.is_empty() { ":" } else { ": " };
-                    pairs.push(format!("{}{colon}{ser}", quote_json_string(&k)));
+                    pairs.push(format!("{}{colon}{ser}", quote_json_string(heap, k)));
                 }
             }
             if pairs.is_empty() {
@@ -3639,22 +3633,8 @@ fn serialize_json_prop(
     res
 }
 
-fn quote_json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0C' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+fn quote_json_string(heap: &Heap, sid: StrId) -> String {
+    let mut out = String::with_capacity(heap.get_str(sid).len() + 2);
+    write_json_string(heap, sid, &mut out);
     out
 }

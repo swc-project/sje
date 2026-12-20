@@ -1,6 +1,6 @@
 //! Fast `JSON.parse` and `fearless_simd`-accelerated `JSON.stringify`.
 
-use std::ops::Range;
+use std::{fmt::Write, ops::Range};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sje_value::{ArrId, JsValue, ObjId, StrId, format_js_i32, format_js_number, simd_str};
@@ -19,46 +19,100 @@ pub enum JsonParseNode {
     Object(ObjId, FxHashMap<StrId, JsonParseNode>),
 }
 
-/// Parses a JSON string into a heap `JsValue`.
-pub fn json_parse(heap: &mut Heap, input: &str) -> JsResult<JsValue> {
-    let mut parser = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-        track_nodes: false,
-    };
-    parser.skip_ws();
-    let (val, _) = parser.parse_value(heap)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(JsError::syntax_error(format!(
-            "Unexpected token in JSON at position {}",
-            parser.pos
-        )));
-    }
-    Ok(val)
+/// UTF-8 parser input with the exact locations of any unpaired code units.
+#[derive(Default)]
+pub(crate) struct JsonSource<'a> {
+    text: &'a str,
+    surrogates: FxHashMap<usize, u16>,
 }
 
-/// Parses a JSON string into a heap `JsValue` together with its parse-node tree
-/// for `JSON.parse` reviver `context.source` tracking.
-pub fn json_parse_with_nodes(heap: &mut Heap, input: &str) -> JsResult<(JsValue, JsonParseNode)> {
-    let mut parser = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-        track_nodes: true,
-    };
-    parser.skip_ws();
-    let (val, node) = parser.parse_value(heap)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(JsError::syntax_error(format!(
-            "Unexpected token in JSON at position {}",
-            parser.pos
-        )));
+impl<'a> JsonSource<'a> {
+    pub fn new(text: &'a str, units: Option<&[u16]>) -> Self {
+        let mut source = Self {
+            text,
+            ..Default::default()
+        };
+        if let Some(units) = units {
+            let mut byte = 0;
+            for decoded in char::decode_utf16(units.iter().copied()) {
+                byte += match decoded {
+                    Ok(c) => c.len_utf8(),
+                    Err(error) => {
+                        source.surrogates.insert(byte, error.unpaired_surrogate());
+                        char::REPLACEMENT_CHARACTER.len_utf8()
+                    }
+                };
+            }
+        }
+        source
     }
-    Ok((val, node.expect("track_nodes always produces a node")))
+
+    pub fn alloc_span(&self, heap: &mut Heap, span: Range<usize>, intern: bool) -> StrId {
+        let text = &self.text[span.clone()];
+        if self.surrogates.is_empty() || !text.contains(char::REPLACEMENT_CHARACTER) {
+            return if intern {
+                heap.intern(text)
+            } else {
+                heap.alloc_str(text)
+            };
+        }
+        let mut units = Vec::new();
+        self.append_units(span, &mut units);
+        let id = heap.alloc_utf16(&units);
+        if intern { heap.intern_str_id(id) } else { id }
+    }
+
+    fn append_units(&self, span: Range<usize>, out: &mut Vec<u16>) {
+        let text = &self.text[span.clone()];
+        if self.surrogates.is_empty() {
+            out.extend(text.encode_utf16());
+            return;
+        }
+        for (i, ch) in text.char_indices() {
+            if let Some(&unit) = self.surrogates.get(&(span.start + i)) {
+                out.push(unit);
+            } else {
+                out.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            }
+        }
+    }
+
+    pub fn parse(
+        &self,
+        heap: &mut Heap,
+        track_nodes: bool,
+    ) -> JsResult<(JsValue, Option<JsonParseNode>)> {
+        let mut parser = JsonParser {
+            source: self,
+            bytes: self.text.as_bytes(),
+            pos: 0,
+            track_nodes,
+        };
+        let result = parser.parse_value(heap)?;
+        parser.skip_ws();
+        if parser.pos != parser.bytes.len() {
+            return Err(JsError::syntax_error(format!(
+                "Unexpected token in JSON at position {}",
+                parser.pos
+            )));
+        }
+        Ok(result)
+    }
+}
+
+/// Parses a JSON string into a heap value.
+pub fn json_parse(heap: &mut Heap, input: &str) -> JsResult<JsValue> {
+    Ok(JsonSource::new(input, None).parse(heap, false)?.0)
+}
+
+/// Parses JSON and tracks original token spans for reviver callbacks.
+pub fn json_parse_with_nodes(heap: &mut Heap, input: &str) -> JsResult<(JsValue, JsonParseNode)> {
+    let (value, node) = JsonSource::new(input, None).parse(heap, true)?;
+    Ok((value, node.expect("track_nodes always produces a node")))
 }
 
 struct JsonParser<'a> {
+    source: &'a JsonSource<'a>,
     bytes: &'a [u8],
     pos: usize,
     track_nodes: bool,
@@ -109,8 +163,7 @@ impl<'a> JsonParser<'a> {
                 Ok((val, node))
             }
             b'"' => {
-                let s = self.parse_string()?;
-                let val = JsValue::from_str_id(heap.alloc_string(s));
+                let val = JsValue::from_str_id(self.parse_string(heap, false)?);
                 let node = self
                     .track_nodes
                     .then_some(JsonParseNode::Primitive(val, start..self.pos));
@@ -155,84 +208,52 @@ impl<'a> JsonParser<'a> {
         Ok(u16::from_str_radix(hex, 16).unwrap())
     }
 
-    fn parse_string(&mut self) -> JsResult<String> {
-        self.pos += 1; // skip opening '"'
-        let start = self.pos;
-        // Fast scan for unescaped closing quote.
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| JsError::syntax_error("Invalid UTF-8 in JSON string"))?
-                    .to_owned();
+    fn parse_string(&mut self, heap: &mut Heap, intern: bool) -> JsResult<StrId> {
+        self.pos += 1;
+        let mut units = Vec::new();
+        loop {
+            let start = self.pos;
+            while self
+                .peek()
+                .is_some_and(|b| b >= 0x20 && !matches!(b, b'"' | b'\\'))
+            {
                 self.pos += 1;
-                return Ok(s);
             }
-            if b == b'\\' || b < 0x20 {
-                break;
-            }
-            self.pos += 1;
-        }
-
-        let mut out = String::from(
-            std::str::from_utf8(&self.bytes[start..self.pos])
-                .map_err(|_| JsError::syntax_error("Invalid UTF-8 in JSON string"))?,
-        );
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b < 0x20 {
-                return Err(JsError::syntax_error(
-                    "Bad control character in JSON string",
-                ));
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| JsError::syntax_error("Unterminated escape in JSON string"))?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let first = self.unicode_escape()?;
-                        let mut ch = char::from_u32(u32::from(first));
-                        if (0xd800..=0xdbff).contains(&first)
-                            && self.bytes[self.pos..].starts_with(b"\\u")
-                        {
-                            let next = self.pos;
-                            self.pos += 2;
-                            let second = self.unicode_escape()?;
-                            if (0xdc00..=0xdfff).contains(&second) {
-                                ch = char::decode_utf16([first, second]).next().unwrap().ok();
-                            } else {
-                                self.pos = next;
-                            }
-                        }
-                        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+            let end = self.pos;
+            match self.peek() {
+                Some(b'"') => {
+                    self.pos += 1;
+                    if units.is_empty() {
+                        return Ok(self.source.alloc_span(heap, start..end, intern));
                     }
-                    _ => return Err(JsError::syntax_error("Invalid escape sequence in JSON")),
+                    self.source.append_units(start..end, &mut units);
+                    let id = heap.alloc_utf16(&units);
+                    return Ok(if intern { heap.intern_str_id(id) } else { id });
                 }
-            } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| JsError::syntax_error("Invalid UTF-8 in JSON string"))?;
-                let ch = rest.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                Some(b'\\') => self.pos += 1,
+                Some(_) => {
+                    return Err(JsError::syntax_error(
+                        "Bad control character in JSON string",
+                    ));
+                }
+                None => return Err(JsError::syntax_error("Unterminated string in JSON")),
             }
+            self.source.append_units(start..end, &mut units);
+            let esc = self
+                .peek()
+                .ok_or_else(|| JsError::syntax_error("Unterminated escape in JSON string"))?;
+            self.pos += 1;
+            units.push(match esc {
+                b'"' | b'\\' | b'/' => u16::from(esc),
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => 10,
+                b'r' => 13,
+                b't' => 9,
+                b'u' => self.unicode_escape()?,
+                _ => return Err(JsError::syntax_error("Invalid escape sequence in JSON")),
+            });
         }
-        Err(JsError::syntax_error("Unterminated string in JSON"))
     }
 
     fn parse_digits(&mut self) -> JsResult<()> {
@@ -346,8 +367,7 @@ impl<'a> JsonParser<'a> {
                     self.pos
                 )));
             }
-            let key_str = self.parse_string()?;
-            let key_id = heap.intern(&key_str);
+            let key_id = self.parse_string(heap, true)?;
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(JsError::syntax_error(format!(
@@ -399,14 +419,8 @@ pub fn json_stringify(heap: &Heap, val: JsValue, indent: Option<&str>) -> JsResu
     Ok(Some(out))
 }
 
-fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
-    if !simd_str::needs_json_escape(s.as_bytes()) {
-        out.push_str(s);
-        out.push('"');
-        return;
-    }
-    for ch in s.chars() {
+pub(crate) fn write_json_string(heap: &Heap, sid: StrId, out: &mut String) {
+    fn write_char(ch: char, out: &mut String) {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -415,10 +429,27 @@ fn write_json_string(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
+            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32).unwrap(),
             c => out.push(c),
+        }
+    }
+
+    out.push('"');
+    if let Some(units) = heap.unpaired_units(sid) {
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            match decoded {
+                Ok(ch) => write_char(ch, out),
+                Err(error) => write!(out, "\\u{:04x}", error.unpaired_surrogate()).unwrap(),
+            }
+        }
+    } else {
+        let s = heap.get_str(sid);
+        if simd_str::needs_json_escape(s.as_bytes()) {
+            for ch in s.chars() {
+                write_char(ch, out);
+            }
+        } else {
+            out.push_str(s);
         }
     }
     out.push('"');
@@ -445,7 +476,7 @@ fn write_json_value(
             out.push_str("null");
         }
     } else if let Some(sid) = val.as_str_id() {
-        write_json_string(heap.get_str(sid), out);
+        write_json_string(heap, sid, out);
     } else if let Some(aid) = val.as_arr_id() {
         if !seen.insert(val.raw_bits()) {
             return Err(JsError::type_error("Converting circular structure to JSON"));
@@ -500,7 +531,7 @@ fn write_json_value(
                     out.push_str(ind);
                 }
             }
-            write_json_string(heap.get_str(key), out);
+            write_json_string(heap, key, out);
             out.push(':');
             if indent.is_some() {
                 out.push(' ');

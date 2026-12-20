@@ -11544,6 +11544,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     let computed = p.computed(self.ast);
                     let static_key = if computed {
                         None
+                    } else if let PropertyKeyData::Expr(e) = self.ast.property_key_data(key)
+                        && let ExprData::StringLiteral(s) = self.ast.expr_data(e)
+                    {
+                        // A lone surrogate needs the exact string literal path.
+                        self.ast
+                            .get_wtf8(s.value(self.ast))
+                            .as_str()
+                            .map(Cow::Borrowed)
                     } else {
                         self.static_property_key_name(key)
                     };

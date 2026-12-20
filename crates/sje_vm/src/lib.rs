@@ -7053,6 +7053,19 @@ mod tests {
 
     #[test]
     fn json_unicode_escapes() {
+        let result = run_js(r"JSON.stringify('😀'.charAt(0))");
+        assert_eq!(result, r#""\ud83d""#);
+
+        let result =
+            run_js(r"JSON.parse(JSON.stringify({'\ud800':'\udc00'}))['\ud800'] === '\udc00'");
+        assert_eq!(result, "true");
+
+        let result = run_js(r"JSON.stringify({'\ud800':1,'\udc00':2}, ['\udc00'])");
+        assert_eq!(result, r#"{"\udc00":2}"#);
+
+        let result = run_js(r#"JSON.parse('"\ud800"', (k,v,c) => c.source.charCodeAt(1))"#);
+        assert_eq!(result, "55296");
+
         let result = run_js("JSON.parse('\"\\\\uD83D\\\\uDE00\"') === '😀'");
         assert_eq!(result, "true");
 
