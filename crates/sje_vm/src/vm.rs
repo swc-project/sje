@@ -24,21 +24,22 @@ use crate::module_record::{ModuleLinkRecord, ModuleRecords, SourceRecord};
 use crate::packed::{
     OP_ADD, OP_ADD_INT_IMM, OP_ADD_LE_BACK, OP_ADD_UPVAL_INT_IMM, OP_ARRAY_PUSH, OP_BIT_AND,
     OP_BIT_NOT, OP_BIT_OR, OP_BIT_OR_INT_IMM, OP_BIT_XOR, OP_CALL, OP_CALL_KNOWN, OP_CALL_METHOD,
-    OP_CALL_PUSH_1, OP_CALL_SELF, OP_COERCE_THIS, OP_CONSTRUCT, OP_DEC, OP_DEFINE_OWN_PROP, OP_DIV,
-    OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD, OP_GET_ELEM, OP_GET_GLOBAL,
-    OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
+    OP_CALL_PUSH_1, OP_CALL_SELF, OP_CHECK_TDZ, OP_COERCE_THIS, OP_CONSTRUCT, OP_DEC,
+    OP_DEFINE_OWN_PROP, OP_DIV, OP_EQ, OP_GE, OP_GE_JUMP_FALSE_BACK, OP_GE_JUMP_FALSE_FWD,
+    OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_LENGTH, OP_GET_LOCAL_CELL, OP_GET_PROP, OP_GET_UPVAL, OP_GT,
     OP_GT_INT_IMM_JUMP_FALSE_BACK, OP_GT_INT_IMM_JUMP_FALSE_FWD, OP_GT_JUMP_FALSE_BACK,
     OP_GT_JUMP_FALSE_FWD, OP_INC, OP_INC_LE_BACK, OP_INC_LT_BACK, OP_INC_LT_INT_IMM_BACK,
     OP_JUMP_BACK, OP_JUMP_FWD, OP_JUMP_IF_FALSE_BACK, OP_JUMP_IF_FALSE_FWD,
     OP_JUMP_IF_NOT_NULLISH_BACK, OP_JUMP_IF_NOT_NULLISH_FWD, OP_JUMP_IF_NULLISH_BACK,
     OP_JUMP_IF_NULLISH_FWD, OP_JUMP_IF_TRUE_BACK, OP_JUMP_IF_TRUE_FWD, OP_LE,
-    OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD, OP_LOAD_CONST, OP_LOAD_FALSE, OP_LOAD_INT,
-    OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE, OP_LOAD_UNDEF, OP_LT, OP_LT_INT_IMM_JUMP_FALSE_BACK,
-    OP_LT_INT_IMM_JUMP_FALSE_FWD, OP_LT_JUMP_FALSE_BACK, OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL,
-    OP_MUL_INT_IMM, OP_NE, OP_NEG, OP_NEW_ARRAY, OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM,
-    OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_LOCAL_CELL, OP_SET_PROP,
-    OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM, OP_SLOW, OP_STRICT_EQ, OP_STRICT_NE, OP_SUB,
-    OP_SUB_INT_IMM, OP_USHR, PackedInstr, compute_needs_reg_init, lower_function,
+    OP_LE_JUMP_FALSE_BACK, OP_LE_JUMP_FALSE_FWD, OP_LOAD_CONST, OP_LOAD_EMPTY, OP_LOAD_FALSE,
+    OP_LOAD_INT, OP_LOAD_NULL, OP_LOAD_THIS, OP_LOAD_TRUE, OP_LOAD_UNDEF, OP_LT,
+    OP_LT_INT_IMM_JUMP_FALSE_BACK, OP_LT_INT_IMM_JUMP_FALSE_FWD, OP_LT_JUMP_FALSE_BACK,
+    OP_LT_JUMP_FALSE_FWD, OP_MOVE, OP_MUL, OP_MUL_INT_IMM, OP_NE, OP_NEG, OP_NEW_ARRAY,
+    OP_NEW_OBJECT, OP_NOP, OP_NOT, OP_REM, OP_REM_INT_IMM, OP_RETURN, OP_SET_ELEM, OP_SET_GLOBAL,
+    OP_SET_LOCAL_CELL, OP_SET_PROP, OP_SET_UPVAL, OP_SHL, OP_SHR, OP_SHR_INT_IMM, OP_SLOW,
+    OP_STRICT_EQ, OP_STRICT_NE, OP_SUB, OP_SUB_INT_IMM, OP_USHR, PackedInstr,
+    compute_needs_reg_init, lower_function,
 };
 use crate::{FileSystemLoader, MemoryLoader, ModuleLoader, ModuleSource};
 
@@ -2647,6 +2648,14 @@ impl Vm {
                             // SAFETY: `frame_idx == frames.len() - 1 < frames.len()`.
                             regs[instr.a() as usize] =
                                 unsafe { frames.get_unchecked(frame_idx).this_val };
+                        }
+                        OP_LOAD_EMPTY => {
+                            regs[instr.a() as usize] = JsValue::EMPTY;
+                        }
+                        OP_CHECK_TDZ => {
+                            if regs[instr.a() as usize].is_empty() {
+                                break InnerExit::Orig((pc - 1) as u32);
+                            }
                         }
                         OP_COERCE_THIS => {
                             debug_assert_eq!(frame_idx + 1, frames.len());
@@ -5314,6 +5323,19 @@ impl Vm {
                 let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
                 Err(JsError::type_error(text))
             }
+            Instr::LoadEmpty { dst } => {
+                self.regs[base + dst as usize] = JsValue::EMPTY;
+                Ok(None)
+            }
+            Instr::CheckTdz { src, name } => {
+                if self.regs[base + src as usize].is_empty() {
+                    let name = heap.get_str(self.prepared.str_ids[name as usize]);
+                    return Err(JsError::reference_error(format!(
+                        "Cannot access '{name}' before initialization"
+                    )));
+                }
+                Ok(None)
+            }
             Instr::CallSpread {
                 dst,
                 callee,
@@ -5886,7 +5908,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         | Instr::DefineOwnProp { key, .. }
         | Instr::CallMethod { key, .. }
         | Instr::GetSuperProp { key, .. } => *key += str_off,
-        Instr::ThrowTypeError { msg } => *msg += str_off,
+        Instr::ThrowTypeError { msg } | Instr::CheckTdz { name: msg, .. } => *msg += str_off,
         Instr::DirectEval { ctx, .. } => *ctx += str_off,
         Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
             *proto_id += fn_off;

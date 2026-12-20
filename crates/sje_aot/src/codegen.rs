@@ -429,6 +429,8 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             }
             Instr::GetGlobalOrUndef { .. }
             | Instr::ReboxLocalCell { .. }
+            | Instr::LoadEmpty { .. }
+            | Instr::CheckTdz { .. }
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
@@ -8626,6 +8628,8 @@ fn lower_function(
             | Instr::SetLocalCell { .. }
             | Instr::GetGlobalOrUndef { .. }
             | Instr::ReboxLocalCell { .. }
+            | Instr::LoadEmpty { .. }
+            | Instr::CheckTdz { .. }
             | Instr::LoadNewTarget { .. }
             | Instr::LoadArguments { .. }
             | Instr::FreezeObject { .. }
