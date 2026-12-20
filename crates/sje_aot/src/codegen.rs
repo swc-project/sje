@@ -630,6 +630,53 @@ pub(crate) fn should_use_noopt_ion(compiled: &CompiledModule, proto: &FunctionPr
     !has_loop || all_call_loops || (any_call_loop && !proto_uses_floats(compiled, proto))
 }
 
+/// Returns `true` if a non-escaping, non-loop-called function whose loops all
+/// combine a statically known string concatenation with a general runtime
+/// method call should use [`CompileProfile::Fast`] (single-pass register
+/// allocation) instead of [`CompileProfile::NoOptIon`].
+///
+/// Expects `known` to have already run [`KnownValScratch::analyze`] on `proto`.
+fn should_use_fast_string_loop(
+    compiled: &CompiledModule,
+    proto: &FunctionProto,
+    called_in_loop_or_escaped: bool,
+    has_loop: bool,
+    known: &mut KnownValScratch,
+) -> bool {
+    !called_in_loop_or_escaped
+        && has_loop
+        && known.every_loop_has_string_concat_and_method_call(compiled, proto)
+}
+
+#[cfg(test)]
+pub(crate) fn should_use_fast_string_loop_profile(
+    compiled: &CompiledModule,
+    proto: &FunctionProto,
+    called_in_loop_or_escaped: bool,
+) -> bool {
+    let has_loop = has_backward_jump(proto);
+    if called_in_loop_or_escaped || !has_loop {
+        return false;
+    }
+    let mut is_block = vec![false; proto.code.len()];
+    for &instr in &proto.code {
+        if let Some(t) = instr_jump_target(instr)
+            && (t as usize) < is_block.len()
+        {
+            is_block[t as usize] = true;
+        }
+    }
+    let mut known = KnownValScratch::default();
+    known.analyze_with_targets(proto, &compiled.constants, |pc| is_block[pc]);
+    should_use_fast_string_loop(
+        compiled,
+        proto,
+        called_in_loop_or_escaped,
+        has_loop,
+        &mut known,
+    )
+}
+
 /// Returns `true` if `proto` is a pure field-initializer constructor whose
 /// `new` calls are intercepted at runtime by `try_construct_pure_ctor_fast`.
 ///
@@ -1606,7 +1653,8 @@ enum CompileProfile {
     NoOptIon,
     /// Fast compilation (`opt_level = none`, single-pass register allocator)
     /// for cold one-shot entry scripts, pure field-initializer constructors,
-    /// and thin twin wrappers.
+    /// thin twin wrappers, and non-escaping functions whose loops all combine
+    /// string concatenation with a general runtime method call.
     Fast,
 }
 
@@ -1898,6 +1946,17 @@ impl KnownValScratch {
         constants: &[ConstValue],
         pc_blocks: &[Option<Block>],
     ) {
+        self.analyze_with_targets(proto, constants, |pc| {
+            pc_blocks.get(pc).is_some_and(Option::is_some)
+        });
+    }
+
+    fn analyze_with_targets(
+        &mut self,
+        proto: &FunctionProto,
+        constants: &[ConstValue],
+        is_block_start: impl Fn(usize) -> bool,
+    ) {
         let code = &proto.code;
         let num_regs = proto.num_regs as usize;
         self.num_regs = num_regs;
@@ -1912,7 +1971,7 @@ impl KnownValScratch {
 
         self.pc_to_block.resize(code.len(), u32::MAX);
         for pc in 0..code.len() {
-            if pc == 0 || pc_blocks.get(pc).is_some_and(Option::is_some) {
+            if pc == 0 || is_block_start(pc) {
                 self.pc_to_block[pc] = self.block_pcs.len() as u32;
                 self.block_pcs.push(pc);
             }
@@ -2021,6 +2080,81 @@ impl KnownValScratch {
         if self.num_regs != 0 {
             transfer_known_val(instr, constants, &mut self.cur);
         }
+    }
+
+    /// Returns `true` if `proto` contains at least one backward-jump loop and
+    /// every backward-jump loop contains both a statically known string
+    /// concatenation (`Add` or `AddIntImm` with a known string operand) and a
+    /// general runtime method call (excluding single-argument `.push`, which
+    /// lowers to the inline array-push fast path).
+    ///
+    /// Expects [`Self::analyze`] to have already run on `proto`.
+    fn every_loop_has_string_concat_and_method_call(
+        &mut self,
+        compiled: &CompiledModule,
+        proto: &FunctionProto,
+    ) -> bool {
+        if self.num_regs == 0 {
+            return false;
+        }
+        let constants = &compiled.constants;
+        let mut has_loop = false;
+        let mut last_string_concat_pc: Option<usize> = None;
+        let mut last_method_call_pc: Option<usize> = None;
+        let mut reachable = true;
+        for (pc, &instr) in proto.code.iter().enumerate() {
+            if let Some(&blk_idx) = self.pc_to_block.get(pc)
+                && blk_idx != u32::MAX
+            {
+                let start = blk_idx as usize * self.num_regs;
+                if self.block_states[start] == KnownVal::Uninit {
+                    reachable = false;
+                } else {
+                    reachable = true;
+                    self.cur
+                        .copy_from_slice(&self.block_states[start..start + self.num_regs]);
+                }
+            }
+            if !reachable {
+                continue;
+            }
+            match instr {
+                Instr::Add { lhs, rhs, .. }
+                    if self.get(lhs).is_string() || self.get(rhs).is_string() =>
+                {
+                    last_string_concat_pc = Some(pc);
+                }
+                Instr::AddIntImm { lhs, .. } if self.get(lhs).is_string() => {
+                    last_string_concat_pc = Some(pc);
+                }
+                Instr::CallMethod { key, argc, .. }
+                    if !(argc == 1
+                        && compiled.strings.get(key as usize).map(String::as_str)
+                            == Some("push")) =>
+                {
+                    last_method_call_pc = Some(pc);
+                }
+                _ => {}
+            }
+            if let Some(target) = instr_jump_target(instr)
+                && (target as usize) <= pc
+            {
+                has_loop = true;
+                if !last_string_concat_pc.is_some_and(|p| p >= target as usize)
+                    || !last_method_call_pc.is_some_and(|p| p >= target as usize)
+                {
+                    return false;
+                }
+            }
+            self.step(instr, constants);
+            if matches!(
+                instr,
+                Instr::Return { .. } | Instr::Throw { .. } | Instr::Jump { .. }
+            ) {
+                reachable = false;
+            }
+        }
+        has_loop
     }
 }
 
@@ -3937,7 +4071,15 @@ fn compile_to_cranelift_inner(
                     scratch,
                     ptr_ty,
                 )?;
-                if cold_fallback {
+                if cold_fallback
+                    || should_use_fast_string_loop(
+                        compiled,
+                        proto,
+                        called_in_loop_or_escaped[proto_id],
+                        has_loop,
+                        &mut scratch.known_vals,
+                    )
+                {
                     CompileProfile::Fast
                 } else if should_use_noopt_ion(compiled, proto) {
                     CompileProfile::NoOptIon
