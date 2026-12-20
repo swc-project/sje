@@ -3069,6 +3069,13 @@ mod tests {
             ),
             "1"
         );
+
+        assert_eq!(
+            run_js(
+                "const re = /a/; Object.defineProperty(re, 'lastIndex', { writable: false, value: 1 }); let err = ''; try { re[Symbol.search]('a'); } catch (e) { err = e.name; }\nerr"
+            ),
+            "TypeError"
+        );
     }
 
     #[test]

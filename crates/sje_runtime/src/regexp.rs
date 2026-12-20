@@ -3583,6 +3583,21 @@ impl Heap {
     }
 }
 
+/// Returns `true` if `lastIndex` of the RegExp object `re` is a writable data property.
+fn last_index_writable(heap: &Heap, re: JsValue) -> bool {
+    let Some(re_oid) = re.as_obj_id() else {
+        return false;
+    };
+    let k_last = heap.regexp_pristine.last_index;
+    let obj = heap.get_object(re_oid);
+    !obj.is_frozen()
+        && obj.dict().is_none()
+        && obj
+            .attrs()
+            .and_then(|m| m.get(&PropKey::Str(k_last)))
+            .is_some_and(|a| a.kind == PropKind::Data { writable: true })
+}
+
 /// Sets `lastIndex` of the RegExp object `re_oid` to `v`. Throws a `TypeError`
 /// if the property is not writable, as `Set(R, "lastIndex", v, true)` does.
 fn set_last_index(
@@ -3592,14 +3607,7 @@ fn set_last_index(
     v: JsValue,
 ) -> JsResult<()> {
     let k_last = heap.regexp_pristine.last_index;
-    let obj = heap.get_object(re_oid);
-    let writable = !obj.is_frozen()
-        && obj.dict().is_none()
-        && obj
-            .attrs()
-            .and_then(|m| m.get(&PropKey::Str(k_last)))
-            .is_some_and(|a| a.kind == PropKind::Data { writable: true });
-    if writable {
+    if last_index_writable(heap, JsValue::from_obj_id(re_oid)) {
         heap.set_object_prop(re_oid, k_last, v);
         return Ok(());
     }
@@ -4386,7 +4394,12 @@ pub fn regexp_sym_search(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let input_sid = symbol_method_input(heap, invoker, this_val, args, "[Symbol.search]")?;
-    let Some(compiled) = heap.pristine_regexp(this_val) else {
+    // The generic algorithm sets `lastIndex` to 0 and back, which throws when
+    // `lastIndex` is not writable. The fast path does not touch `lastIndex`.
+    let fast = heap
+        .pristine_regexp(this_val)
+        .filter(|_| last_index_writable(heap, this_val));
+    let Some(compiled) = fast else {
         let mark = heap.push_gc_roots(&[this_val, JsValue::from_str_id(input_sid)]);
         let res = regexp_protocol::sym_search(heap, invoker, this_val, input_sid);
         heap.truncate_gc_roots(mark);
