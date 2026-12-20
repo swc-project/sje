@@ -3520,24 +3520,43 @@ fn object_create(
 
 fn object_from_entries(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let obj_id = heap.alloc_object();
-    if let Some(aid) = args.first().copied().and_then(JsValue::as_arr_id) {
+    let obj_val = JsValue::from_obj_id(obj_id);
+    let Some(aid) = args.first().copied().and_then(JsValue::as_arr_id) else {
+        return Ok(obj_val);
+    };
+    let root_mark = heap.temp_roots_mark();
+    heap.push_temp_root(obj_val);
+    heap.push_temp_root(JsValue::from_arr_id(aid));
+    let res = (|| -> JsResult<()> {
         let pairs = heap.get_array(aid).elements.clone();
         for pair in pairs {
-            if let Some(pid) = pair.as_arr_id() {
-                let elems = heap.get_array(pid).elements.clone();
-                let k = elems.first().copied().unwrap_or(JsValue::UNDEFINED);
-                let v = elems.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+            let Some(pid) = pair.as_arr_id() else {
+                continue;
+            };
+            let pair_mark = heap.temp_roots_mark();
+            heap.push_temp_root(pair);
+            // A hole in an entry reads through the prototype chain.
+            let entry = (|| -> JsResult<()> {
+                let k = heap.array_read_index(invoker, pid, 0)?;
+                heap.push_temp_root(k);
+                let v = heap.array_read_index(invoker, pid, 1)?;
+                heap.push_temp_root(v);
                 let pkey = heap.to_prop_key(k);
                 heap.force_set_own_raw_value(obj_id, pkey, v);
-            }
+                Ok(())
+            })();
+            heap.truncate_temp_roots(pair_mark);
+            entry?;
         }
-    }
-    Ok(JsValue::from_obj_id(obj_id))
+        Ok(())
+    })();
+    heap.truncate_temp_roots(root_mark);
+    res.map(|()| obj_val)
 }
 
 fn object_has_own(

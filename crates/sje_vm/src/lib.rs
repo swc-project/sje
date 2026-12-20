@@ -6194,6 +6194,15 @@ mod tests {
             "Array.prototype[1] = 'p';\nconst a = [0, , 2].slice();\ndelete Array.prototype[1];\n[a[1], a.hasOwnProperty(1)].join(',');",
         );
         assert_eq!(out, "p,true");
+
+        let out =
+            run_js("const e = ['x', 1];\ndelete e[1];\nObject.fromEntries([e]).x === undefined;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "Array.prototype[1] = 'p';\nconst o = Object.fromEntries([['x', , 2]]);\ndelete Array.prototype[1];\no.x;",
+        );
+        assert_eq!(out, "p");
     }
 
     #[test]
