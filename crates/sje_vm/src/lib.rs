@@ -6974,6 +6974,11 @@ mod tests {
         assert_eq!(out, "true");
 
         let out = run_js(
+            "[Array.of.call(async function () {}, 1).length, Array.isArray(Array.from.call(function* () {}, [1]))].join();",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js(
             "let called = false; function C() { called = true; } let name = ''; try { Array.from.call(C, { [Symbol.iterator]: 1 }); } catch (e) { name = e.name; } [name, called].join();",
         );
         assert_eq!(out, "TypeError,false");
@@ -7682,6 +7687,7 @@ mod tests {
                 prototype_writable: true,
                 bound_this: None,
                 is_arrow: false,
+                is_constructor: true,
                 extra_props: None,
                 home_object: None,
                 super_ctor: None,

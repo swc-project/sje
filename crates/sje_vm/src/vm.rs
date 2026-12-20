@@ -4754,6 +4754,7 @@ impl Vm {
                     prototype_writable: true,
                     bound_this,
                     is_arrow: child.is_arrow,
+                    is_constructor: !child.is_arrow && !child.is_generator && !child.is_async,
                     extra_props: None,
                     home_object,
                     super_ctor: None,
