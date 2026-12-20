@@ -3284,6 +3284,11 @@ mod tests {
         assert_eq!(out, "1,3");
 
         let out = run_js(
+            "const m = new Map([[1, 1], [2, 2]]); const seen = []; m.forEach((v, k) => { seen.push(k); if (k === 1) { m.clear(); m.set(2, 2); } }); seen.join();",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
             "const t = {}; let ok = false; new Map([[1, 1]]).forEach(function () { ok = this === t; }, t); ok;",
         );
         assert_eq!(out, "true");

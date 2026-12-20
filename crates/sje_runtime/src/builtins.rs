@@ -4568,6 +4568,7 @@ fn map_clear(
 ) -> JsResult<JsValue> {
     let mid = require_map(this_val)?;
     let map = heap.get_map_mut(mid);
+    map.cleared_slots += map.entries.len();
     map.entries.clear();
     map.index.clear();
     map.len = 0;
@@ -4588,10 +4589,16 @@ fn map_for_each(
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    // The callback may delete and add entries; entries added during the loop are visited.
-    let mut pos = 0;
-    while let Some(&entry) = heap.get_map(mid).entries.get(pos) {
-        pos += 1;
+    // `idx` is an index into the spec's `[[MapData]]` list, so entries that the callback
+    // adds, also after `clear()`, are visited.
+    let mut idx: usize = 0;
+    loop {
+        let map = heap.get_map(mid);
+        let pos = idx.saturating_sub(map.cleared_slots);
+        let Some(&entry) = map.entries.get(pos) else {
+            break;
+        };
+        idx = map.cleared_slots + pos + 1;
         if let Some((k, v)) = entry {
             invoker.invoke(heap, cb, this_arg, &[v, k, this_val])?;
         }

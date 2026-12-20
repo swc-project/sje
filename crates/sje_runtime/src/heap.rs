@@ -1291,6 +1291,11 @@ pub struct JsMap {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub index: FxHashMap<CollectionKey, usize>,
     pub len: usize,
+    /// Number of slots that `clear()` removed from the front of `entries`.
+    ///
+    /// The spec keeps cleared slots as empty entries, so a slot's index in the
+    /// spec's `[[MapData]]` list is `cleared_slots + <index in entries>`.
+    pub cleared_slots: usize,
     pub extra_props: Option<ObjId>,
 }
 
