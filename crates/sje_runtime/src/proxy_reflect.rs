@@ -296,10 +296,13 @@ impl Heap {
         }
         match attrs.kind {
             PropKind::Data { writable: false } => {
-                let target_val = self
-                    .string_wrapper_index_value(oid, key)
-                    .or_else(|| self.get_own_raw_value(oid, key))
-                    .unwrap_or(JsValue::UNDEFINED);
+                let target_val = match self.typed_array_own_index(oid, key) {
+                    Some(idx) => self.typed_array_get_elem(oid, idx),
+                    None => self
+                        .string_wrapper_index_value(oid, key)
+                        .or_else(|| self.get_own_raw_value(oid, key))
+                        .unwrap_or(JsValue::UNDEFINED),
+                };
                 if !self.same_value(trap_result, target_val) {
                     return Err(JsError::type_error(
                         "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value",
@@ -383,14 +386,16 @@ impl Heap {
                 )
                 && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
             {
+                if self.typed_array_is_immutable(oid) {
+                    return Ok(false);
+                }
                 if receiver == target {
-                    self.typed_array_set_elem(
+                    return self.typed_array_set_elem(
                         invoker,
                         oid,
                         numeric_idx.unwrap_or(usize::MAX),
                         val,
-                    )?;
-                    return Ok(true);
+                    );
                 }
                 if numeric_idx.is_none_or(|idx| idx >= self.typed_array_len(oid)) {
                     return Ok(true);
@@ -441,9 +446,14 @@ impl Heap {
                 )
                 && let Some(numeric_idx) = canonical_numeric_index(self.get_str(s))
             {
+                let mutable = !self.typed_array_is_immutable(oid);
                 return numeric_idx
                     .filter(|&idx| idx < self.typed_array_len(oid))
-                    .map(|_| PropAttrs::default());
+                    .map(|_| PropAttrs {
+                        kind: PropKind::Data { writable: mutable },
+                        enumerable: true,
+                        configurable: mutable,
+                    });
             }
             return self.get_own_prop_attrs(oid, key);
         }
@@ -996,8 +1006,7 @@ impl Heap {
                 if let Some(idx) = numeric_idx
                     && idx < self.typed_array_len(recv_oid)
                 {
-                    self.typed_array_set_elem(invoker, recv_oid, idx, val)?;
-                    return Ok(true);
+                    return self.typed_array_set_elem(invoker, recv_oid, idx, val);
                 }
                 return Ok(false);
             }
@@ -2329,8 +2338,9 @@ impl Heap {
                 return Ok(JsValue::UNDEFINED);
             };
             let val = self.typed_array_get_elem(oid, idx);
+            let mutable = !self.typed_array_is_immutable(oid);
             return Ok(JsValue::from_obj_id(
-                self.alloc_data_descriptor_obj(val, true, true, true),
+                self.alloc_data_descriptor_obj(val, mutable, true, mutable),
             ));
         }
         let Some(attrs) = self.get_own_prop_attrs(oid, key) else {
@@ -3193,7 +3203,8 @@ fn reflect_get(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "get")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let receiver = args.get(2).copied().unwrap_or(target);
     heap.get_prop_key_with_receiver_invoker(invoker, target, key, receiver)
 }
@@ -3206,7 +3217,8 @@ fn reflect_set(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "set")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(3).copied().unwrap_or(target);
     let ok = heap.ordinary_set(invoker, target, key, val, receiver)?;
@@ -3247,7 +3259,8 @@ fn reflect_define_property(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "defineProperty")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let desc = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let ok = heap.define_property_from_desc(invoker, target, key, desc)?;
     Ok(JsValue::from_bool(ok))
@@ -3261,7 +3274,8 @@ fn reflect_get_own_property_descriptor(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "getOwnPropertyDescriptor")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     heap.get_own_property_descriptor_val(invoker, target, key)
 }
 
