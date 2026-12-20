@@ -64,7 +64,7 @@ pub const METHOD_KIND_SET: u16 = 2;
 
 /// Register-based bytecode instruction.
 ///
-/// Discriminants match `.sjec` wire opcodes (`0..=121` and `210..=212`) and the `#[repr(C, u8)]`
+/// Discriminants match `.sjec` wire opcodes (`0..=121` and `210..=213`) and the `#[repr(C, u8)]`
 /// layout enables direct tag reads and shape-driven `.sjec` serialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, u8)]
@@ -591,6 +591,11 @@ pub enum Instr {
         val: u16,
         strict: u16,
     } = 212,
+    /// Throws a `ReferenceError` with the message `msg`, an index into
+    /// `CompiledModule::strings`.
+    ThrowReferenceError {
+        msg: u32,
+    } = 213,
     CallMethod {
         dst: u16,
         obj: u16,

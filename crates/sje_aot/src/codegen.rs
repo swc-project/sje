@@ -446,6 +446,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
             | Instr::IterStep { .. }
@@ -8595,6 +8596,7 @@ fn lower_function(
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }
             | Instr::GetIterator { .. }
             | Instr::IterStep { .. }
@@ -9224,6 +9226,7 @@ fn instr_falls_through(instr: Instr) -> bool {
             | Instr::Return { .. }
             | Instr::Throw { .. }
             | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. }
     )
 }
 

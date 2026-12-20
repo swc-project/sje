@@ -717,7 +717,7 @@ fn decode_function_tables_and_code_len(
 /// Opcodes are `0..LOW_OPCODE_COUNT` and `HIGH_OPCODE_START..HIGH_OPCODE_END`.
 const LOW_OPCODE_COUNT: usize = 122;
 const HIGH_OPCODE_START: usize = 210;
-const HIGH_OPCODE_END: usize = 213;
+const HIGH_OPCODE_END: usize = 214;
 const OPCODE_COUNT: usize = LOW_OPCODE_COUNT + (HIGH_OPCODE_END - HIGH_OPCODE_START);
 
 /// Returns the opcode at index `i` of the valid opcodes in ascending order.
@@ -753,7 +753,7 @@ enum InstrShape {
 /// Dispatches an `.sjec` wire opcode (`u8`) to a handler per payload shape.
 ///
 /// Explicit integer literals (rather than `a..=b` range patterns) ensure rustc lowers the
-/// entire `0..=212` dispatch into a single dense jump table pointing directly at the 15
+/// entire `0..=213` dispatch into a single dense jump table pointing directly at the 15
 /// compact shape blocks, without peeling ranges into a multi-branch fallback chain.
 macro_rules! dispatch_op_shape {
     (
@@ -780,7 +780,7 @@ macro_rules! dispatch_op_shape {
             73 | 92 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 | 210 => $u16,
-            45 | 96 => $u32,
+            45 | 96 | 213 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 => $u16x2,
             14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37
@@ -831,7 +831,7 @@ macro_rules! dispatch_le_decode_shape {
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
             | 113 | 210 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
-            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 => $payload4,
+            | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 213 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 | 211 => $payload6,
@@ -1131,6 +1131,7 @@ const _: () = {
                 val,
                 strict,
             } => check_u16x4(&instr, 212, base, key, val, strict),
+            Instr::ThrowReferenceError { msg } => check_u32(&instr, 213, msg),
             Instr::Not { dst, src } => check_u16x2(&instr, 33, dst, src),
             Instr::TypeOf { dst, src } => check_u16x2(&instr, 34, dst, src),
             Instr::StrictEq { dst, lhs, rhs } => check_u16x3(&instr, 35, dst, lhs, rhs),
@@ -1715,6 +1716,7 @@ const _: () = {
             val: 0,
             strict: 0,
         },
+        Instr::ThrowReferenceError { msg: 0 },
     ];
 
     let mut i = 0;
@@ -3436,6 +3438,7 @@ mod tests {
                 val: 3,
                 strict: 1,
             },
+            Instr::ThrowReferenceError { msg: 803 },
             Instr::DefinePrivate {
                 obj: 1,
                 brand: 2,

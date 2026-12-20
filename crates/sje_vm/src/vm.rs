@@ -5305,6 +5305,10 @@ impl Vm {
                 let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
                 Err(JsError::type_error(text))
             }
+            Instr::ThrowReferenceError { msg } => {
+                let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
+                Err(JsError::reference_error(text))
+            }
             Instr::CallSpread {
                 dst,
                 callee,
@@ -5920,7 +5924,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         | Instr::DefineOwnProp { key, .. }
         | Instr::CallMethod { key, .. }
         | Instr::GetSuperProp { key, .. } => *key += str_off,
-        Instr::ThrowTypeError { msg } => *msg += str_off,
+        Instr::ThrowTypeError { msg } | Instr::ThrowReferenceError { msg } => *msg += str_off,
         Instr::DirectEval { ctx, .. } => *ctx += str_off,
         Instr::MakeClosure { proto_id, .. } | Instr::CallKnown { proto_id, .. } => {
             *proto_id += fn_off;

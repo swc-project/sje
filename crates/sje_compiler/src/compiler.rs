@@ -6932,7 +6932,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if self.is_fast() {
                             return Err(CompileFailure::Bail);
                         }
-                        if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg) {
+                        if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg)
+                            && self.is_super_member(mem)
+                        {
+                            // ECMA-262 `delete`: evaluating the super property reference
+                            // evaluates a computed key, but does not convert it.
+                            let save = self.cur().next_reg;
+                            if mem.computed(self.ast) {
+                                let key_reg = self.cur_mut().alloc_reg();
+                                self.compile_property_key_expr(mem.property(self.ast), key_reg)?;
+                            }
+                            let msg = self.intern_str("Unsupported reference to 'super'");
+                            self.cur_mut().emit(Instr::ThrowReferenceError { msg });
+                            self.cur_mut().next_reg = save;
+                        } else if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg) {
                             let save = self.cur().next_reg;
                             let obj_reg = self.cur_mut().alloc_reg();
                             let key_reg = self.cur_mut().alloc_reg();

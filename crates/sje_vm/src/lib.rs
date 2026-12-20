@@ -1657,6 +1657,9 @@ mod tests {
             "const o = { m() { super.x = 1; } };\nObject.setPrototypeOf(o, null);\no.m();",
         );
         assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("const o = { m() { delete super.x; } };\no.m();");
+        assert_eq!(out, "ReferenceError");
     }
 
     #[test]

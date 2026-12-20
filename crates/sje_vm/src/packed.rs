@@ -1363,6 +1363,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
         | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
@@ -1760,7 +1761,10 @@ pub(crate) fn compute_needs_reg_init(func: &FunctionProto, is_simple: bool) -> b
         };
 
         match instr {
-            Instr::Return { .. } | Instr::Throw { .. } | Instr::ThrowTypeError { .. } => {}
+            Instr::Return { .. }
+            | Instr::Throw { .. }
+            | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. } => {}
             Instr::Jump { target } => {
                 if !push_succ(target as usize) {
                     return true;
@@ -1840,6 +1844,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
         | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
@@ -2211,6 +2216,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::CoerceThis
         | Instr::Dispose { .. }
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
         | Instr::SetSuperRef { .. }
         | Instr::Return { .. }
         | Instr::Throw { .. }
