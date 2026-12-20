@@ -1109,6 +1109,39 @@ mod tests {
     }
 
     #[test]
+    fn primitive_method_overrides() {
+        let out = run_js(
+            "Number.prototype.toString = function () { return 'n' + this; };\n(5).toString();",
+        );
+        assert_eq!(out, "n5");
+
+        let out = run_js(
+            "Number.prototype.toLocaleString = function () { return 'l'; };\n[1, 2].toLocaleString();",
+        );
+        assert_eq!(out, "l,l");
+
+        let out = run_js("String.prototype.trim = function () { return 't'; };\n' a '.trim();");
+        assert_eq!(out, "t");
+
+        let out =
+            run_js("Boolean.prototype.toString = function () { return 'b'; };\ntrue.toString();");
+        assert_eq!(out, "b");
+
+        let out = run_js(
+            "Symbol.prototype.toString = function () { return 's'; };\nSymbol().toString();",
+        );
+        assert_eq!(out, "s");
+
+        let out = run_js(
+            "Function.prototype.call = function () { return 'c'; };\n(function () {}).call();",
+        );
+        assert_eq!(out, "c");
+
+        let out = run_js("delete Number.prototype.toFixed;\ntypeof (1).toFixed;");
+        assert_eq!(out, "undefined");
+    }
+
+    #[test]
     fn string_exotic_objects() {
         assert_eq!(
             run_js(
