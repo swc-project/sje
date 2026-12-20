@@ -7666,6 +7666,24 @@ mod tests {
 
     #[test]
     fn proxy_and_reflect() {
+        let out = run_js("const k = { toString() { return 'a'; } }; Reflect.get({ a: 1 }, k)");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const k = { toString() { return 'a'; } }; const o = {}; [Reflect.set(o, k, 2), o.a].join()",
+        );
+        assert_eq!(out, "true,2");
+
+        let out = run_js(
+            "const k = { toString() { return 'a'; } }; const o = {}; [Reflect.defineProperty(o, k, { value: 3 }), o.a].join()",
+        );
+        assert_eq!(out, "true,3");
+
+        let out = run_js(
+            "const k = { toString() { return 'a'; } }; Reflect.getOwnPropertyDescriptor({ a: 4 }, k).value",
+        );
+        assert_eq!(out, "4");
+
         let out = run_js(
             "Object.keys(new Proxy(Object.defineProperty({ a: 1 }, 'hidden', { value: 2 }), {})).join(',');",
         );

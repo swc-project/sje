@@ -3195,7 +3195,8 @@ fn reflect_get(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "get")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let receiver = args.get(2).copied().unwrap_or(target);
     heap.get_prop_key_with_receiver_invoker(invoker, target, key, receiver)
 }
@@ -3208,7 +3209,8 @@ fn reflect_set(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "set")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(3).copied().unwrap_or(target);
     let ok = heap.ordinary_set(invoker, target, key, val, receiver)?;
@@ -3249,7 +3251,8 @@ fn reflect_define_property(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "defineProperty")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let desc = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let ok = heap.define_property_from_desc(invoker, target, key, desc)?;
     Ok(JsValue::from_bool(ok))
@@ -3263,7 +3266,8 @@ fn reflect_get_own_property_descriptor(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     require_object_arg(target, "getOwnPropertyDescriptor")?;
-    let key = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
+    let key =
+        heap.to_prop_key_invoker(invoker, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     heap.get_own_property_descriptor_val(invoker, target, key)
 }
 
