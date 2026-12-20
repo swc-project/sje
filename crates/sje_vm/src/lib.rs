@@ -1944,6 +1944,9 @@ mod tests {
         );
         assert_eq!(out, "0,x");
 
+        let out = keys("for (const k in Object.setPrototypeOf([1], {x: 1})) ks.push(k);");
+        assert_eq!(out, "0,x");
+
         let out = keys("for (const k in 'ab') ks.push(k);");
         assert_eq!(out, "0,1");
 

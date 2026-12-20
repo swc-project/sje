@@ -287,7 +287,7 @@ impl Heap {
             return Some((keys, self.for_in_version_state()));
         }
         let aid = target.as_arr_id()?;
-        if !self.for_in_chain_is_empty(JsValue::from_obj_id(self.protos.array_proto)) {
+        if !self.for_in_chain_is_empty(self.ordinary_prototype_of(target)) {
             return None;
         }
         let arr = self.get_array(aid);
