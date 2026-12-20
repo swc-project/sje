@@ -6776,22 +6776,36 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().mapped_arguments = true;
             self.cur_mut().param_cells_for_arguments = arguments_use.is_some();
         }
-        if arguments_use == Some(ArgumentsUse::InArrow) {
+        let arguments_cell = arguments_use == Some(ArgumentsUse::InArrow);
+        if arguments_cell {
             // An arrow function uses the arguments object of its enclosing function, so
             // the function keeps the object in a local cell named `arguments`, which the
             // arrow function captures. The parameters can contain such an arrow function.
             let storage = self
                 .cur_mut()
                 .declare_local(Cow::Borrowed("arguments"), true);
-            let save = self.cur().next_reg;
-            let tmp = self.cur_mut().alloc_reg();
-            self.cur_mut().uses_arguments = true;
-            self.cur_mut().emit(Instr::LoadArguments { dst: tmp });
-            self.emit_store_storage(storage, tmp);
-            self.cur_mut().next_reg = save;
+            self.emit_load_arguments_into(storage);
         }
 
         self.bind_formal_params(items, rest)?;
+
+        // With parameter expressions, the declarations of the body are in a separate
+        // environment (ECMA-262 FunctionDeclarationInstantiation step 28). If the body
+        // declares `arguments`, hide the binding of the parameters, so that the body
+        // declarations create their own binding.
+        let body_arguments = arguments_cell
+            && (has_rest || !self.has_simple_params(items))
+            && self.body_declares_arguments(body.body(self.ast));
+        if body_arguments
+            && let Some(binding) = self
+                .cur_mut()
+                .locals
+                .iter_mut()
+                .rev()
+                .find(|b| b.name == "arguments")
+        {
+            binding.name = Cow::Borrowed("%arguments");
+        }
 
         if is_generator {
             // A generator call binds its parameters before it creates the generator object
@@ -6810,6 +6824,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let stmts = body.body(self.ast);
 
         self.hoist_var_declarations(stmts);
+        if body_arguments && let Some(storage) = self.cur().lookup_local("arguments") {
+            // A `var arguments` binding of the body starts with the arguments object.
+            self.emit_load_arguments_into(storage);
+        }
 
         if self.is_fast() {
             // Fast path forbids nested function declarations; compile_decl bails if one appears.
@@ -6892,6 +6910,37 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
+    }
+
+    /// Stores the arguments object of the current function in `storage`.
+    fn emit_load_arguments_into(&mut self, storage: VarStorage) {
+        let save = self.cur().next_reg;
+        let tmp = self.cur_mut().alloc_reg();
+        self.cur_mut().uses_arguments = true;
+        self.cur_mut().emit(Instr::LoadArguments { dst: tmp });
+        self.emit_store_storage(storage, tmp);
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Whether the function body `stmts` declares a `var` or a function named `arguments`.
+    fn body_declares_arguments(&self, stmts: SubRange<Stmt<B>>) -> bool {
+        let mut vars = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut vars);
+        vars.iter().any(|var| var.name == "arguments")
+            || stmts.iter().any(|id| {
+                let stmt = self.ast.get_node_in_sub_range(id);
+                matches!(
+                    self.ast.stmt_data(stmt),
+                    StmtData::Declaration(decl)
+                        if matches!(
+                            self.ast.decl_data(decl),
+                            DeclData::Function(f)
+                                if f.id(self.ast).is_some_and(|id| {
+                                    self.ast.get_utf8(id.name(self.ast)) == "arguments"
+                                })
+                        )
+                )
+            })
     }
 
     /// Whether the formal parameters `items` are a simple parameter list: binding

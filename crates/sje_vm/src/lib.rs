@@ -910,6 +910,11 @@ mod tests {
         let result =
             run_js("(function (a) { const g = () => arguments; a = 2; return g()[0]; })(1)");
         assert_eq!(result, "2");
+
+        let result = run_js(
+            "(function (g = () => arguments) { var arguments = []; return g().length; })(undefined, 1)",
+        );
+        assert_eq!(result, "2");
     }
 
     #[test]
