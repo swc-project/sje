@@ -5647,6 +5647,159 @@ mod tests {
         assert_eq!(out, "TypeError: boom");
     }
 
+    /// Runs `scripts` one after another in one realm and returns the result of the last
+    /// script, or the name of the error that the first failing script throws.
+    fn run_scripts(scripts: &[&str]) -> String {
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(compile_source("", "test.js").unwrap(), &mut heap);
+        vm.run(&mut heap).unwrap();
+        let mut out = String::new();
+        for src in scripts {
+            match sje_runtime::JsInvoker::eval_source(&mut vm, &mut heap, src) {
+                Ok(val) => out = heap.value_to_string(val),
+                Err(JsError::Runtime { kind, .. }) => return kind.to_owned(),
+                Err(JsError::Thrown(val)) => {
+                    let text = heap.value_to_string(val);
+                    return text.split(':').next().unwrap_or_default().to_owned();
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn global_declarations() {
+        assert_eq!(run_scripts(&["var x = 1;", "let x = 2;"]), "SyntaxError");
+
+        assert_eq!(run_scripts(&["let x = 1;", "var x;"]), "SyntaxError");
+
+        assert_eq!(
+            run_scripts(&["let x = 1;", "function x() {}"]),
+            "SyntaxError"
+        );
+
+        assert_eq!(run_scripts(&["eval('var x = 1');", "let x = 2; x"]), "2");
+
+        assert_eq!(run_scripts(&["function NaN() {}"]), "TypeError");
+
+        assert_eq!(
+            run_scripts(&["Object.preventExtensions(globalThis);", "var x;"]),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_scripts(&["function f() { return x; }", "f(); let x = 1;"]),
+            "ReferenceError"
+        );
+
+        assert_eq!(run_scripts(&["const x = 1;", "x = 2;"]), "TypeError");
+
+        assert_eq!(
+            run_scripts(&["let [...x] = [1, 2];", "var x;"]),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            run_js("var x; Object.getOwnPropertyDescriptor(globalThis, 'x').configurable"),
+            "false"
+        );
+
+        assert_eq!(
+            run_js("function f() {} Object.getOwnPropertyDescriptor(globalThis, 'f').configurable"),
+            "false"
+        );
+
+        assert_eq!(run_js("var x; delete x"), "false");
+
+        assert_eq!(run_js("eval('var x = 1'); delete x"), "true");
+    }
+
+    #[test]
+    fn global_object_bindings() {
+        fn strict_err(src: &str) -> String {
+            run_js(&format!(
+                "'use strict'; try {{ {src}; 'ok'; }} catch (e) {{ e.name; }}"
+            ))
+        }
+
+        assert_eq!(run_js("globalThis.x = 1; x"), "1");
+
+        assert_eq!(
+            run_js("Object.defineProperty(globalThis, 'x', { get() { return 2; } }); x"),
+            "2"
+        );
+
+        assert_eq!(run_js("let x = 1; String(globalThis.x)"), "undefined");
+
+        assert_eq!(run_js("x = 1; globalThis.x"), "1");
+
+        assert_eq!(run_js("NaN = 1; String(NaN)"), "NaN");
+
+        assert_eq!(strict_err("NaN = 1"), "TypeError");
+
+        assert_eq!(strict_err("undefined = 1"), "TypeError");
+
+        assert_eq!(
+            strict_err("Object.defineProperty(globalThis, 'x', { get() { return 1; } }); x = 2"),
+            "TypeError"
+        );
+
+        assert_eq!(strict_err("notDeclared = 1"), "ReferenceError");
+
+        assert_eq!(run_js_err("notDeclared = 1"), "ok");
+
+        assert_eq!(
+            run_js(
+                "const d = Object.getOwnPropertyDescriptor(globalThis, 'NaN'); `${d.writable},${d.enumerable},${d.configurable}`"
+            ),
+            "false,false,false"
+        );
+    }
+
+    #[test]
+    fn eval_declarations() {
+        assert_eq!(run_js("eval('let x = 1; eval(\"x\")')"), "1");
+
+        assert_eq!(
+            run_js("function f() { return eval('const x = 2; eval(\"x\")'); } f()"),
+            "2"
+        );
+
+        assert_eq!(run_js("eval('let x = 1'); typeof x"), "undefined");
+
+        assert_eq!(
+            run_js("eval('let x = 1; function f() { return x; } f()')"),
+            "1"
+        );
+
+        assert_eq!(run_js("eval('const x = 1; (() => x)()')"), "1");
+
+        assert_eq!(
+            run_js("eval('function f() { return x; } let x = 1; f()')"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js_err("eval('function f() { return x; } f(); let x = 1;')"),
+            "ReferenceError"
+        );
+
+        assert_eq!(
+            run_js("(0, eval)('\"use strict\"; var x = 1'); typeof x"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js("eval('\"use strict\"; function f() {}'); typeof f"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js("function g() { eval('var x = 1'); return x; } g() + ',' + ('x' in globalThis)"),
+            "1,false"
+        );
+    }
+
     #[test]
     fn direct_eval_early_errors() {
         fn error_name(src: &str) -> String {
@@ -6493,6 +6646,52 @@ mod tests {
             )],
         );
         assert_eq!(out, "1:object\nentry");
+    }
+
+    #[test]
+    fn object_own_property_reflection() {
+        let out = run_js(
+            "const a = [1];\n[a.hasOwnProperty('0'), a.hasOwnProperty('1'), Object.prototype.hasOwnProperty.call(a, 'length')].join(',');",
+        );
+        assert_eq!(out, "true,false,true");
+
+        let out = run_js(
+            "const a = [1];\n[a.propertyIsEnumerable('0'), a.propertyIsEnumerable('length')].join(',');",
+        );
+        assert_eq!(out, "true,false");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor([7], '0');\n[d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "7,true,true,true");
+
+        let out = run_js(
+            "const m = new Map(); m.k = 1;\n[m.hasOwnProperty('k'), Object.hasOwn(function () {}, 'length')].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "const p = new Proxy({}, { getOwnPropertyDescriptor() { return { value: 1, configurable: true }; } });\n[p.hasOwnProperty('x'), p.propertyIsEnumerable('x'), Object.hasOwn(p, 'x'), Object.getOwnPropertyDescriptor(p, 'x').value].join(',');",
+        );
+        assert_eq!(out, "true,false,true,1");
+
+        let out = run_js(
+            "const r = { value: 1, configurable: true };\nconst d = Object.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor() { return r; } }), 'x');\n[d === r, d.writable, d.enumerable].join(',');",
+        );
+        assert_eq!(out, "false,false,false");
+
+        let out = run_js_err_name(
+            "const t = Object.defineProperty({}, 'y', { value: 1 });\nObject.getOwnPropertyDescriptor(new Proxy(t, { getOwnPropertyDescriptor() {} }), 'y');",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name(
+            "Object.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor() { return { value: 1 }; } }), 'z');",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("Object.hasOwn(undefined, 'x');");
+        assert_eq!(out, "TypeError");
     }
 
     #[test]
@@ -7928,6 +8127,99 @@ mod tests {
             "const s = Symbol('s'); const a = []; a[s] = 1; Object.prototype.hasOwnProperty.call(a, s)",
         );
         assert_eq!(out, "true");
+    }
+
+    #[test]
+    fn array_holes() {
+        let out = run_js("const a = [0, , 2];\n[a.length, 1 in a, a.hasOwnProperty(1)].join(',');");
+        assert_eq!(out, "3,false,false");
+
+        let out = run_js("const a = [0, ...[1], , 3];\n[a.length, 2 in a, a[3]].join(',');");
+        assert_eq!(out, "4,false,3");
+
+        let out = run_js("const a = [0];\na.length = 3;\n[a.length, 1 in a].join(',');");
+        assert_eq!(out, "3,false");
+
+        let out = run_js("const a = [];\na[2] = 'x';\n[0 in a, 2 in a].join(',');");
+        assert_eq!(out, "false,true");
+
+        let out = run_js("const a = [1, 2, 3];\ndelete a[1];\n[a.length, 1 in a].join(',');");
+        assert_eq!(out, "3,false");
+
+        let out =
+            run_js("const a = new Array(2);\n[a.length, 0 in a, a.hasOwnProperty('1')].join(',');");
+        assert_eq!(out, "2,false,false");
+
+        let out = run_js("const a = [0, , 2].slice();\n[a.length, 1 in a, a[2]].join(',');");
+        assert_eq!(out, "3,false,2");
+
+        let out = run_js(
+            "const a = [];\na.length = 1;\nObject.defineProperty(a, '0', {});\n[Object.hasOwn(a, '0'), a[0]].join(',');",
+        );
+        assert_eq!(out, "true,");
+
+        let out = run_js(
+            "const a = [0, , 2];\nObject.defineProperty(a, '1', { value: 5 });\nconst d = Object.getOwnPropertyDescriptor(a, '1');\n[d.value, d.writable, d.enumerable, d.configurable].join(',');",
+        );
+        assert_eq!(out, "5,false,false,false");
+
+        let out = run_js(
+            "const a = [0, , 2];\nObject.preventExtensions(a);\n[Reflect.defineProperty(a, '1', { value: 5 }), 1 in a].join(',');",
+        );
+        assert_eq!(out, "false,false");
+
+        let out =
+            run_js("const keys = [];\nfor (const k in [1, , 3]) keys.push(k);\nkeys.join(',');");
+        assert_eq!(out, "0,2");
+
+        let out = run_js("const [x = 23] = [,];\nx;");
+        assert_eq!(out, "23");
+
+        let out = run_js(
+            "function f(a) { return a === undefined; }\n[f(...[,]), Reflect.apply(f, null, [,])].join(',');",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "Array.prototype[0] = 'p';\nconst r = [[, 1].shift(), [, 1].indexOf('p'), [...[, 1]][0]].join(',');\ndelete Array.prototype[0];\nr;",
+        );
+        assert_eq!(out, "p,0,p");
+
+        let out = run_js(
+            "Array.prototype[1] = 'p';\nconst a = [0, , 2].slice();\ndelete Array.prototype[1];\n[a[1], a.hasOwnProperty(1)].join(',');",
+        );
+        assert_eq!(out, "p,true");
+
+        let out = run_js("[Number(Array(1)), Number([,]), Number(Array(2))].join(',');");
+        assert_eq!(out, "0,0,NaN");
+
+        let out = run_js(
+            "const a = [1, , 3];\n[Object.keys(a), Object.getOwnPropertyNames(a)].join(';');",
+        );
+        assert_eq!(out, "0,2;0,2,length");
+
+        let out = run_js("JSON.stringify([Object.values([1, , 3]), Object.entries([1, , 3])]);");
+        assert_eq!(out, "[[1,3],[[\"0\",1],[\"2\",3]]]");
+
+        let out =
+            run_js("const e = ['x', 1];\ndelete e[1];\nObject.fromEntries([e]).x === undefined;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "Array.prototype[1] = 'p';\nconst o = Object.fromEntries([['x', , 2]]);\ndelete Array.prototype[1];\no.x;",
+        );
+        assert_eq!(out, "p");
+
+        let out = run_js("JSON.stringify(Object.fromEntries(new Map([['a', 1]])));");
+        assert_eq!(out, "{\"a\":1}");
+
+        let out = run_js_err_name("Object.fromEntries(undefined);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_with_temp_root_gc(
+            "const input = [['a', 1], ['b', 2], ['c', 3]];\nObject.defineProperty(input[0], '1', { get() { input.length = 1; for (let i = 0; i < 64; i++) { const junk = {}; } return 1; } });\nObject.keys(Object.fromEntries(input)).join(',');",
+        );
+        assert_eq!(out, "a");
     }
 
     #[test]

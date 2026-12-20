@@ -248,7 +248,8 @@ impl Heap {
             }
             if elems.len() == 1 {
                 let first = elems[0];
-                if first.is_nullish() {
+                // A hole joins to the empty string, like `null` and `undefined`.
+                if first.is_nullish() || first.is_empty() {
                     return 0.0;
                 }
                 return self.to_number(first);
@@ -2885,7 +2886,7 @@ impl Heap {
             }
             let arr = self.get_array_mut(aid);
             if (idx as usize) < arr.elements.len() {
-                arr.elements[idx as usize] = JsValue::UNDEFINED;
+                arr.elements[idx as usize] = JsValue::EMPTY;
             }
             return true;
         }
@@ -2905,7 +2906,7 @@ impl Heap {
             {
                 let arr = self.get_array_mut(aid);
                 if idx < arr.elements.len() {
-                    arr.elements[idx] = JsValue::UNDEFINED;
+                    arr.elements[idx] = JsValue::EMPTY;
                 }
             }
             return true;
