@@ -1198,6 +1198,17 @@ struct FunctionBuilder<'a, B> {
     /// Whether the bindings of a `for-in` or `for-of` head are being declared. These
     /// bindings are created again in each iteration.
     in_loop_head: bool,
+    /// Whether this function is the explicit constructor of a derived class. Its `this`
+    /// binding is uninitialized until `super()` runs.
+    derived_ctor: bool,
+    /// For a derived class constructor that contains arrow functions, the synthetic binding
+    /// that holds the constructor function. The constructor then also keeps its `this` value
+    /// in the `<this>` binding and its `new.target` value in the `<new.target>` binding, so
+    /// that its arrow functions can read `this` and call `super()`.
+    derived_ctor_fn_var: Option<String>,
+    /// Whether the `this` binding of this derived class constructor is initialized at the
+    /// current position, because a top-level statement `super(...)` ran before it.
+    this_initialized: bool,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1257,6 +1268,9 @@ impl<'a, B> FunctionBuilder<'a, B> {
             strict: false,
             uses_this: false,
             in_loop_head: false,
+            derived_ctor: false,
+            derived_ctor_fn_var: None,
+            this_initialized: false,
         }
     }
 
@@ -1915,6 +1929,9 @@ struct ModuleCompiler<'a, 's, B> {
     /// initialized: references in the same parameter or an earlier one, outside nested
     /// functions. Each one throws a `ReferenceError`.
     param_tdz_refs: FxHashSet<NodeId>,
+    /// Set while the explicit constructor of a derived class is being compiled, to its
+    /// [`FunctionBuilder::derived_ctor_fn_var`]. The constructor's builder takes it.
+    pending_derived_ctor: Option<Option<String>>,
     /// Whether this is direct eval code whose top level can contain `new.target`
     /// ([`DirectEvalContext::new_target`]).
     eval_new_target: bool,
@@ -1962,6 +1979,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             active_withs: 0,
             with_closure_scopes: None,
             param_tdz_refs: FxHashSet::default(),
+            pending_derived_ctor: None,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2021,6 +2039,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             active_withs: 0,
             with_closure_scopes: None,
             param_tdz_refs: FxHashSet::default(),
+            pending_derived_ctor: None,
             eval_new_target: false,
             eval_private_names: &[],
         }
@@ -2772,6 +2791,145 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.fn_stack[fn_idx].upvalues.push(desc);
         self.fn_stack[fn_idx].upvalue_names.push(outer_name.clone());
         Some((VarStorage::Upvalue(uv_idx), outer_name))
+    }
+
+    /// Returns the builder of the derived class constructor whose `this` binding the current
+    /// function uses: the current function, or the function that an arrow function is
+    /// nested in.
+    fn enclosing_derived_ctor(&self) -> Option<&FunctionBuilder<'a, B>> {
+        self.fn_stack
+            .iter()
+            .rev()
+            .find(|b| !b.is_arrow)
+            .filter(|b| b.derived_ctor)
+    }
+
+    /// Emits `dst = this`. In a derived class constructor, and in its arrow functions, this
+    /// throws a `ReferenceError` before `super()` binds `this` (ECMA-262 GetThisBinding).
+    fn emit_load_this(&mut self, dst: u16) {
+        let Some(ctor) = self.enclosing_derived_ctor() else {
+            self.cur_mut().emit(Instr::LoadThis { dst });
+            return;
+        };
+        if !self.cur().is_arrow {
+            let checked = !ctor.this_initialized;
+            self.cur_mut().emit(Instr::LoadThis { dst });
+            if checked {
+                let name = self.intern_str("this");
+                self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
+            }
+        } else if ctor.derived_ctor_fn_var.is_some() {
+            self.emit_load_lexical_var(dst, "<this>");
+            let name = self.intern_str("this");
+            self.cur_mut().emit(Instr::CheckTdz { src: dst, name });
+        } else {
+            self.cur_mut().emit(Instr::LoadThis { dst });
+        }
+    }
+
+    /// Emits a check that `this` is initialized before a super property reference, which
+    /// reads `this` first (ECMA-262 MakeSuperPropertyReference).
+    fn emit_super_this_check(&mut self) {
+        let Some(ctor) = self.enclosing_derived_ctor() else {
+            return;
+        };
+        if (!self.cur().is_arrow && ctor.this_initialized)
+            || (self.cur().is_arrow && ctor.derived_ctor_fn_var.is_none())
+        {
+            return;
+        }
+        let save = self.cur().next_reg;
+        let tmp = self.cur_mut().alloc_reg();
+        self.emit_load_this(tmp);
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Starts the explicit constructor of a derived class in the current builder (see
+    /// [`FunctionBuilder::derived_ctor_fn_var`]).
+    fn begin_derived_ctor(&mut self, fn_var: Option<String>) {
+        let has_cells = fn_var.is_some();
+        let builder = self.cur_mut();
+        builder.derived_ctor = true;
+        builder.derived_ctor_fn_var = fn_var;
+        if !has_cells {
+            return;
+        }
+        let tmp = self.cur_mut().alloc_reg();
+        // `Instr::SuperCallFrom` stores `this` in local cell 0 of the constructor frame.
+        let this_cell = self.cur_mut().declare_local(Cow::Borrowed("<this>"), true);
+        debug_assert!(matches!(this_cell, VarStorage::LocalCell(0)));
+        self.cur_mut().emit(Instr::LoadEmpty { dst: tmp });
+        self.emit_store_storage(this_cell, tmp);
+        let new_target_cell = self
+            .cur_mut()
+            .declare_local(Cow::Borrowed("<new.target>"), true);
+        self.cur_mut().emit(Instr::LoadNewTarget { dst: tmp });
+        self.emit_store_storage(new_target_cell, tmp);
+        self.cur_mut().next_reg = tmp;
+    }
+
+    /// In an arrow function of a constructor that keeps `this` in its `<this>` binding,
+    /// captures that binding as upvalue 0 of the arrow function. Such an arrow function
+    /// can be created before `super()`, and the VM reads the receiver of a super property
+    /// from that upvalue while the `this` that the arrow function captured is uninitialized.
+    fn capture_derived_ctor_this(&mut self) {
+        if self.cur().is_arrow
+            && self
+                .enclosing_derived_ctor()
+                .is_some_and(|b| b.derived_ctor_fn_var.is_some())
+        {
+            debug_assert!(self.cur().upvalues.is_empty());
+            let _ = self.resolve_variable("<this>");
+        }
+    }
+
+    /// Returns whether `stmt` is the expression statement `super(...)`.
+    fn is_super_call_stmt(&self, stmt: Stmt<B>) -> bool {
+        let StmtData::ExpressionStatement(es) = self.ast.stmt_data(stmt) else {
+            return false;
+        };
+        matches!(
+            self.ast.expr_data(es.expression(self.ast)),
+            ExprData::CallExpression(call)
+                if matches!(self.ast.expr_data(call.callee(self.ast)), ExprData::Super(_))
+        )
+    }
+
+    /// Returns the source range of the derived class constructor `ctor` that can run before
+    /// `super()` binds `this`: up to the end of its first top-level `super(...)` statement, or
+    /// all of it.
+    fn unbound_this_span(&self, ctor: Function<B>) -> Span {
+        let span = self.ast.span(ctor.node_id());
+        let first_super = ctor
+            .body(self.ast)
+            .body(self.ast)
+            .iter()
+            .map(|id| self.ast.get_node_in_sub_range(id))
+            .find(|&stmt| self.is_super_call_stmt(stmt));
+        match first_super {
+            Some(stmt) => Span::new(span.start, self.ast.span(stmt.node_id()).end),
+            None => span,
+        }
+    }
+
+    /// Returns whether the source range `span` contains an arrow function.
+    fn contains_arrow_function(&self, span: Span) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return true;
+        };
+        semantic.iter_scopes().any(|entry| {
+            let scope = entry.scope;
+            if scope.kind != ScopeKind::Function
+                || raw_ast.node_kind(scope.node) != NodeKind::ArrowFunctionExpression
+            {
+                return false;
+            }
+            let arrow = raw_ast.span(scope.node);
+            span.start <= arrow.start && arrow.end <= span.end
+        })
     }
 
     fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
@@ -6633,6 +6791,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // The optimizer removes it otherwise.
             builder.emit(Instr::Nop);
         }
+        if !is_arrow && let Some(fn_var) = self.pending_derived_ctor.take() {
+            self.begin_derived_ctor(fn_var);
+        }
+        self.capture_derived_ctor_this();
 
         self.bind_formal_params(items, rest)?;
 
@@ -6713,6 +6875,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     continue;
                 }
                 self.compile_stmt(stmt)?;
+                if self.cur().derived_ctor && self.is_super_call_stmt(stmt) {
+                    // Each later statement runs after this `super()` call bound `this`.
+                    self.cur_mut().this_initialized = true;
+                }
             }
         }
 
@@ -7060,6 +7226,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_async = is_async;
+        self.capture_derived_ctor_this();
 
         self.bind_formal_params(items, rest)?;
 
@@ -7637,8 +7804,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         // Compile constructor (explicit or default).
+        // The arrow functions of a derived class constructor read the constructor function
+        // from a synthetic binding (see `FunctionBuilder::derived_ctor_fn_var`). Only an arrow
+        // function that calls `super()`, or that is created before `super()` binds `this`,
+        // needs it: a later one captures the bound `this`.
+        let derived_ctor_fn_var = match ctor_fn {
+            Some(cf)
+                if has_super
+                    && (self.contains_arrow_function(self.unbound_this_span(cf))
+                        || ArrowSuperCallFinder::find(self.ast, cf)) =>
+            {
+                let synth_id = self.next_synth_id;
+                self.next_synth_id += 1;
+                let var = format!("<derived_ctor:{synth_id}>");
+                self.cur_mut()
+                    .declare_local_with_const(Cow::Owned(var.clone()), true, true);
+                Some(var)
+            }
+            _ => None,
+        };
         let ctor_proto_id = if let Some(cf) = ctor_fn {
-            self.compile_function_into(cf, None, false, Some(class_name))?
+            if has_super {
+                self.pending_derived_ctor = Some(derived_ctor_fn_var.clone());
+            }
+            let res = self.compile_function_into(cf, None, false, Some(class_name));
+            self.pending_derived_ctor = None;
+            res?
         } else {
             let id = self.functions.len() as u32;
             let cname = self.intern_cow(class_name);
@@ -7747,6 +7938,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             dst,
             proto_id: ctor_proto_id,
         });
+        if let Some(var) = &derived_ctor_fn_var {
+            let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
+                unreachable!("derived constructor binding is a local cell")
+            };
+            // The constructor closure already captured this cell, so it is not reboxed.
+            self.cur_mut().emit(Instr::SetLocalCell { slot, src: dst });
+        }
         if let Some(binding) = inner_binding {
             self.emit_store_storage(binding, dst);
         }
@@ -8247,7 +8445,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::ThisExpression(_) => {
-                self.cur_mut().emit(Instr::LoadThis { dst });
+                self.emit_load_this(dst);
                 Ok(())
             }
             ExprData::IdentifierReference(ident) => {
@@ -8333,11 +8531,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         if self.is_fast() {
                             return Err(CompileFailure::Bail);
                         }
+                        let mut arg = arg;
+                        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(arg) {
+                            arg = p.expression(self.ast);
+                        }
                         if let ExprData::MemberExpression(mem) = self.ast.expr_data(arg)
                             && self.is_super_member(mem)
                         {
                             // ECMA-262 `delete`: evaluating the super property reference
                             // evaluates a computed key, but does not convert it.
+                            self.emit_super_this_check();
                             let save = self.cur().next_reg;
                             if mem.computed(self.ast) {
                                 let key_reg = self.cur_mut().alloc_reg();
@@ -9483,6 +9686,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         mem: MemberExpression<B>,
         to_key: bool,
     ) -> CompileResult<(u16, u16)> {
+        self.emit_super_this_check();
         let key_reg = self.cur_mut().alloc_reg();
         let base_reg = self.cur_mut().alloc_reg();
         if !mem.computed(self.ast)
@@ -9697,6 +9901,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_member_get(&mut self, mem: MemberExpression<B>, dst: u16) -> CompileResult {
         let save = self.cur().next_reg;
         if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
+            self.emit_super_this_check();
             if !mem.computed(self.ast)
                 && let Some(key_name) = self.static_property_key_name(mem.property(self.ast))
             {
@@ -10027,7 +10232,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         callee_reg: u16,
     ) -> CompileResult {
         if matches!(self.ast.expr_data(mem.object(self.ast)), ExprData::Super(_)) {
-            self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
+            self.emit_load_this(this_reg);
             if !mem.computed(self.ast)
                 && let Some(kname) = self.static_property_key_name(mem.property(self.ast))
             {
@@ -10093,6 +10298,34 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // `super(...)` constructor call
         if matches!(self.ast.expr_data(callee), ExprData::Super(_)) {
             let save = self.cur().next_reg;
+            // A constructor that keeps `this` in its `<this>` binding, and its arrow functions,
+            // call the superclass through the synthetic bindings of the constructor. The VM
+            // then also stores `this` in that binding, before the field initializers run.
+            let ctor_fn_var = self
+                .enclosing_derived_ctor()
+                .and_then(|b| b.derived_ctor_fn_var.clone());
+            let from_func = ctor_fn_var.map(|fn_var| {
+                let func = self.cur_mut().alloc_regs(2);
+                self.emit_load_lexical_var(func, &fn_var);
+                self.emit_load_lexical_var(func + 1, "<new.target>");
+                func
+            });
+            let emit_super_call = |this: &mut Self, args_start: u16, argc: u16| {
+                if let Some(func) = from_func {
+                    this.cur_mut().emit(Instr::SuperCallFrom {
+                        dst,
+                        func,
+                        args_start,
+                        argc,
+                    });
+                } else {
+                    this.cur_mut().emit(Instr::SuperCall {
+                        dst,
+                        args_start,
+                        argc,
+                    });
+                }
+            };
             if has_spread {
                 let arr_reg = self.cur_mut().alloc_reg();
                 self.cur_mut().emit(Instr::NewArray {
@@ -10120,11 +10353,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         }
                     }
                 }
-                self.cur_mut().emit(Instr::SuperCall {
-                    dst,
-                    args_start: arr_reg,
-                    argc: u16::MAX,
-                });
+                emit_super_call(self, arr_reg, u16::MAX);
             } else {
                 let argc = args.len() as u16;
                 let args_start = self.cur_mut().alloc_regs(argc);
@@ -10134,11 +10363,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.compile_expr_into(e, args_start + i as u16)?;
                     }
                 }
-                self.cur_mut().emit(Instr::SuperCall {
-                    dst,
-                    args_start,
-                    argc,
-                });
+                emit_super_call(self, args_start, argc);
             }
             self.cur_mut().next_reg = save;
             return Ok(());
@@ -10952,6 +11177,60 @@ fn runs_before(
         && unsafe { Function::from_node_id_unchecked(node) }.function_type(ast)
             == FunctionType::FunctionDeclaration
         && ast.span(semantic.scope(parent).node).start < pos
+}
+
+/// Finds a `super(...)` call in an arrow function of a class constructor, outside nested
+/// non-arrow functions and classes.
+struct ArrowSuperCallFinder<'a, B> {
+    ast: &'a Ast<'a, B>,
+    arrow_depth: u32,
+    found: bool,
+}
+
+impl<'a, B: Copy> ArrowSuperCallFinder<'a, B> {
+    fn find(ast: &'a Ast<'a, B>, ctor: Function<B>) -> bool {
+        let mut finder = Self {
+            ast,
+            arrow_depth: 0,
+            found: false,
+        };
+        <Function<B> as VisitWith<'a, Self, B>>::visit_children_with(ctor, &mut finder);
+        finder.found
+    }
+}
+
+impl<'a, B: Copy> Visit<'a, B> for ArrowSuperCallFinder<'a, B> {
+    const VISIT_TS_TYPES: bool = false;
+
+    fn ast(&self) -> &Ast<'a, B> {
+        self.ast
+    }
+
+    fn visit_function(&mut self, _node: Function<B>) {}
+
+    fn visit_class(&mut self, _node: Class<B>) {}
+
+    fn visit_arrow_function_expression(&mut self, node: ArrowFunctionExpression<B>) {
+        self.arrow_depth += 1;
+        <ArrowFunctionExpression<B> as VisitWith<'a, Self, B>>::visit_children_with(node, self);
+        self.arrow_depth -= 1;
+    }
+
+    fn visit_call_expression(&mut self, node: CallExpression<B>) {
+        if self.found {
+            return;
+        }
+        if self.arrow_depth > 0
+            && matches!(
+                self.ast.expr_data(node.callee(self.ast)),
+                ExprData::Super(_)
+            )
+        {
+            self.found = true;
+            return;
+        }
+        <CallExpression<B> as VisitWith<'a, Self, B>>::visit_children_with(node, self);
+    }
 }
 
 /// Uses SWC Next's [`Semantic`] scope & reference graph to detect every symbol

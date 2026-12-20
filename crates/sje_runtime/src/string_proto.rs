@@ -262,7 +262,7 @@ fn last_index_of(hay: &JsString, needle: &JsString, start: usize) -> JsValue {
 
 /// Returns whether `c` is ECMAScript `WhiteSpace` or `LineTerminator`.
 #[inline]
-fn is_js_whitespace(c: char) -> bool {
+pub(crate) fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
         '\t' | '\n' | '\u{B}' | '\u{C}' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'

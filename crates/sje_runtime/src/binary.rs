@@ -33,6 +33,9 @@ pub struct ArrayBufferState {
     pub max_byte_length: Option<usize>,
     pub detached: bool,
     pub shared: bool,
+    /// Whether the buffer has the `[[ArrayBufferIsImmutable]]` slot of the
+    /// Immutable ArrayBuffer proposal. Its bytes never change after creation.
+    pub immutable: bool,
 }
 
 /// Internal slots of a `DataView`.
@@ -245,6 +248,7 @@ impl Heap {
             max_byte_length,
             detached: false,
             shared,
+            immutable: false,
         };
         Ok(self.alloc_exotic_object(Some(proto), ExoticObject::ArrayBuffer(Box::new(state))))
     }
@@ -411,25 +415,67 @@ impl Heap {
         Err(JsError::type_error("Cannot convert value to a BigInt"))
     }
 
-    /// Fast indexed element write on a `TypedArray`.
+    /// Returns whether `buf_oid` is an immutable `ArrayBuffer` (`IsImmutableBuffer`).
+    #[inline]
+    pub fn array_buffer_is_immutable(&self, buf_oid: ObjId) -> bool {
+        matches!(
+            self.get_object(buf_oid).exotic(),
+            Some(ExoticObject::ArrayBuffer(ab)) if ab.immutable
+        )
+    }
+
+    /// Returns whether the `TypedArray` `ta_oid` views an immutable `ArrayBuffer`.
+    #[inline]
+    pub fn typed_array_is_immutable(&self, ta_oid: ObjId) -> bool {
+        match self.get_object(ta_oid).exotic() {
+            Some(ExoticObject::TypedArray(ta)) => self.array_buffer_is_immutable(ta.buffer),
+            _ => false,
+        }
+    }
+
+    /// Returns the element index when `key` names an own element of the `TypedArray`
+    /// `oid`, that is, a canonical numeric string that is a valid integer index.
+    pub fn typed_array_own_index(&self, oid: ObjId, key: PropKey) -> Option<usize> {
+        let PropKey::Str(s) = key else {
+            return None;
+        };
+        if !matches!(
+            self.get_object(oid).exotic(),
+            Some(ExoticObject::TypedArray(_))
+        ) {
+            return None;
+        }
+        let num = canonical_numeric_index_string(self.get_str(s))?;
+        valid_integer_index(num, self.typed_array_len_checked(oid)?)
+    }
+
+    /// Indexed element write on a `TypedArray` per its `[[Set]]` with the array as
+    /// the receiver.
+    ///
+    /// Returns `Ok(false)` without converting `val` when the buffer is immutable.
+    /// Otherwise performs `TypedArraySetElement` (which ignores an index outside the
+    /// view) and returns `Ok(true)`.
     pub fn typed_array_set_elem(
         &mut self,
         invoker: &mut dyn JsInvoker,
         ta_oid: ObjId,
         idx: usize,
         val: JsValue,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         let (kind, buf_oid, byte_offset) = {
             let Some(ExoticObject::TypedArray(ta)) = self.get_object(ta_oid).exotic() else {
-                return Ok(());
+                return Ok(true);
             };
             (ta.kind, ta.buffer, ta.byte_offset)
         };
+        if self.array_buffer_is_immutable(buf_oid) {
+            return Ok(false);
+        }
         let bytes_to_write = encode_ta_elem(self, invoker, kind, val)?;
 
         let len = self.typed_array_len(ta_oid);
         if idx >= len {
-            return Ok(());
+            return Ok(true);
         }
         let sz = kind.elem_size();
         let off = byte_offset + idx * sz;
@@ -439,31 +485,38 @@ impl Heap {
         {
             ab.data[off..off + sz].copy_from_slice(&bytes_to_write[..sz]);
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Writes a canonical numeric index on a `TypedArray` per ECMA-262
-    /// `TypedArraySetElement`: converts `val` unconditionally, then writes
-    /// only when `num` is a valid integer index within the current view bounds.
+    /// Writes a canonical numeric index on a `TypedArray` per its `[[Set]]` with the
+    /// array as the receiver.
+    ///
+    /// Returns `Ok(false)` without converting `val` when the buffer is immutable.
+    /// Otherwise performs `TypedArraySetElement`: converts `val` unconditionally,
+    /// then writes only when `num` is a valid integer index within the current view
+    /// bounds, and returns `Ok(true)`.
     pub fn typed_array_set_canonical_index(
         &mut self,
         invoker: &mut dyn JsInvoker,
         ta_oid: ObjId,
         num: f64,
         val: JsValue,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         let (kind, buf_oid, byte_offset) = {
             let Some(ExoticObject::TypedArray(ta)) = self.get_object(ta_oid).exotic() else {
-                return Ok(());
+                return Ok(true);
             };
             (ta.kind, ta.buffer, ta.byte_offset)
         };
+        if self.array_buffer_is_immutable(buf_oid) {
+            return Ok(false);
+        }
         let bytes_to_write = encode_ta_elem(self, invoker, kind, val)?;
         let Some(len) = self.typed_array_len_checked(ta_oid) else {
-            return Ok(());
+            return Ok(true);
         };
         let Some(idx) = valid_integer_index(num, len) else {
-            return Ok(());
+            return Ok(true);
         };
         let sz = kind.elem_size();
         let off = byte_offset + idx * sz;
@@ -473,7 +526,7 @@ impl Heap {
         {
             ab.data[off..off + sz].copy_from_slice(&bytes_to_write[..sz]);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Reads dynamic exotic properties (`byteLength`, `length`, `buffer`, `byteOffset`,
@@ -677,6 +730,8 @@ pub fn install_binary_builtins(heap: &mut Heap) {
             ("resize", 1, ab_resize),
             ("transfer", 0, ab_transfer),
             ("transferToFixedLength", 0, ab_transfer_fixed),
+            ("transferToImmutable", 0, ab_transfer_to_immutable),
+            ("sliceToImmutable", 2, ab_slice_to_immutable),
         ],
     );
     define_getters(
@@ -687,6 +742,7 @@ pub fn install_binary_builtins(heap: &mut Heap) {
             ("maxByteLength", "get maxByteLength", ab_get_max_byte_length),
             ("resizable", "get resizable", ab_get_resizable),
             ("detached", "get detached", ab_get_detached),
+            ("immutable", "get immutable", ab_get_immutable),
         ],
     );
     define_to_string_tag(heap, ab_proto, "ArrayBuffer");
@@ -1270,6 +1326,17 @@ fn ab_get_detached(
     Ok(JsValue::from_bool(ab.detached))
 }
 
+/// Immutable ArrayBuffer proposal `get ArrayBuffer.prototype.immutable`.
+fn ab_get_immutable(
+    h: &mut Heap,
+    _: &mut dyn JsInvoker,
+    t: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let ab = buffer_getter_receiver(h, t, false)?;
+    Ok(JsValue::from_bool(ab.immutable))
+}
+
 /// ECMA-262 25.2.5.1 `get SharedArrayBuffer.prototype.byteLength`.
 fn sab_get_byte_length(
     h: &mut Heap,
@@ -1396,6 +1463,11 @@ fn buffer_slice(
                     "Species constructor returned a detached ArrayBuffer",
                 ));
             }
+            if new_ab.immutable {
+                return Err(JsError::type_error(
+                    "Species constructor returned an immutable ArrayBuffer",
+                ));
+            }
             if dst == oid {
                 return Err(JsError::type_error(
                     "Species constructor returned the same buffer",
@@ -1429,31 +1501,34 @@ fn buffer_slice(
     Ok(JsValue::from_obj_id(dst))
 }
 
+/// ECMA-262 25.1.6.6 `ArrayBuffer.prototype.resize`.
 fn ab_resize(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
+    // `RequireInternalSlot(O, [[ArrayBufferMaxByteLength]])` and the shared check
+    // run before `ToIndex(newLength)`.
+    let Some((oid, ab)) = buffer_of_kind(heap, this_val, false) else {
         return Err(JsError::type_error("resize requires an ArrayBuffer"));
     };
+    if ab.max_byte_length.is_none() {
+        return Err(JsError::type_error("ArrayBuffer is not resizable"));
+    }
     let new_len = parse_byte_len(
         heap,
         invoker,
         args.first().copied().unwrap_or(JsValue::UNDEFINED),
     )?;
     let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(oid).exotic_mut() else {
-        return Err(JsError::type_error("resize requires an ArrayBuffer"));
+        unreachable!()
     };
-    if ab.shared {
-        return Err(JsError::type_error("Cannot resize a SharedArrayBuffer"));
-    }
     if ab.detached {
         return Err(JsError::type_error("Cannot resize a detached ArrayBuffer"));
     }
     let Some(max_len) = ab.max_byte_length else {
-        return Err(JsError::type_error("ArrayBuffer is not resizable"));
+        unreachable!()
     };
     if new_len > max_len {
         return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
@@ -1508,14 +1583,24 @@ fn sab_grow(
     Ok(JsValue::UNDEFINED)
 }
 
+/// The kind of buffer that `ArrayBufferCopyAndDetach` creates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferMode {
+    PreserveResizability,
+    FixedLength,
+    Immutable,
+}
+
+/// ECMA-262 `ArrayBufferCopyAndDetach`, extended with the `immutable` mode of the
+/// Immutable ArrayBuffer proposal.
 fn ab_transfer_impl(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
-    preserve_resizable: bool,
+    mode: TransferMode,
 ) -> JsResult<JsValue> {
-    let Some(oid) = this_val.as_obj_id() else {
+    let Some((oid, _)) = buffer_of_kind(heap, this_val, false) else {
         return Err(JsError::type_error("transfer requires an ArrayBuffer"));
     };
     let req_len = args
@@ -1526,18 +1611,22 @@ fn ab_transfer_impl(
         .transpose()?;
     let (old_len, new_len, new_max) = {
         let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(oid).exotic_mut() else {
-            return Err(JsError::type_error("transfer requires an ArrayBuffer"));
+            unreachable!()
         };
-        if ab.shared {
-            return Err(JsError::type_error("Cannot transfer a SharedArrayBuffer"));
-        }
         if ab.detached {
             return Err(JsError::type_error(
                 "Cannot transfer a detached ArrayBuffer",
             ));
         }
+        if ab.immutable {
+            return Err(JsError::type_error(
+                "Cannot transfer an immutable ArrayBuffer",
+            ));
+        }
         let new_len = req_len.unwrap_or(ab.data.len());
-        let new_max = preserve_resizable.then_some(ab.max_byte_length).flatten();
+        let new_max = (mode == TransferMode::PreserveResizability)
+            .then_some(ab.max_byte_length)
+            .flatten();
         if new_max.is_some_and(|m| new_len > m) {
             return Err(JsError::range_error("New byteLength exceeds maxByteLength"));
         }
@@ -1559,26 +1648,98 @@ fn ab_transfer_impl(
     old_data.resize(new_len, 0);
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
         ab.data = old_data;
+        ab.immutable = mode == TransferMode::Immutable;
     }
     Ok(JsValue::from_obj_id(dst))
 }
 
+/// ECMA-262 25.1.6.8 `ArrayBuffer.prototype.transfer`.
 fn ab_transfer(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    ab_transfer_impl(heap, invoker, this_val, args, true)
+    ab_transfer_impl(
+        heap,
+        invoker,
+        this_val,
+        args,
+        TransferMode::PreserveResizability,
+    )
 }
 
+/// ECMA-262 25.1.6.9 `ArrayBuffer.prototype.transferToFixedLength`.
 fn ab_transfer_fixed(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    ab_transfer_impl(heap, invoker, this_val, args, false)
+    ab_transfer_impl(heap, invoker, this_val, args, TransferMode::FixedLength)
+}
+
+/// Immutable ArrayBuffer proposal `ArrayBuffer.prototype.transferToImmutable`.
+fn ab_transfer_to_immutable(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    ab_transfer_impl(heap, invoker, this_val, args, TransferMode::Immutable)
+}
+
+/// Immutable ArrayBuffer proposal `ArrayBuffer.prototype.sliceToImmutable`.
+fn ab_slice_to_immutable(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let Some((oid, ab)) = buffer_of_kind(heap, this_val, false) else {
+        return Err(JsError::type_error(
+            "ArrayBuffer.prototype.sliceToImmutable requires an ArrayBuffer receiver",
+        ));
+    };
+    if ab.detached {
+        return Err(JsError::type_error("Cannot slice a detached ArrayBuffer"));
+    }
+    let len = ab.data.len();
+    let first = match args.first().copied() {
+        Some(v) if !v.is_undefined() => clamp_slice_index(heap.to_number_checked(invoker, v)?, len),
+        _ => 0,
+    };
+    let fin = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => clamp_slice_index(heap.to_number_checked(invoker, v)?, len),
+        _ => len,
+    };
+    let new_len = fin.saturating_sub(first);
+    // The conversions above can detach or resize the receiver.
+    let bytes = match heap.get_object(oid).exotic() {
+        Some(ExoticObject::ArrayBuffer(ab)) => {
+            if ab.detached {
+                return Err(JsError::type_error("Cannot slice a detached ArrayBuffer"));
+            }
+            if ab.data.len() < fin {
+                return Err(JsError::range_error(
+                    "ArrayBuffer is too small for the requested slice",
+                ));
+            }
+            if new_len == 0 {
+                // The receiver may have shrunk below `first`; copy nothing.
+                Vec::new()
+            } else {
+                ab.data[first..first + new_len].to_vec()
+            }
+        }
+        _ => unreachable!(),
+    };
+    let dst = heap.alloc_array_buffer(new_len, None, false)?;
+    if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(dst).exotic_mut() {
+        ab.data.copy_from_slice(&bytes);
+        ab.immutable = true;
+    }
+    Ok(JsValue::from_obj_id(dst))
 }
 
 // ============================================================================
@@ -1828,6 +1989,20 @@ fn dv_write_at<const N: usize>(
     dv_write_slice(heap, oid, off, &bytes)
 }
 
+/// Returns the `DataView` receiver of a `set` method (`SetViewValue` steps 1-3),
+/// or a `TypeError` when it views an immutable buffer.
+fn require_writable_data_view(heap: &Heap, this_val: JsValue) -> JsResult<ObjId> {
+    let oid = require_data_view(heap, this_val)?;
+    if let Some(ExoticObject::DataView(dv)) = heap.get_object(oid).exotic()
+        && heap.array_buffer_is_immutable(dv.buffer)
+    {
+        return Err(JsError::type_error(
+            "Cannot write to a DataView on an immutable ArrayBuffer",
+        ));
+    }
+    Ok(oid)
+}
+
 fn dv_set_number<const N: usize>(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -1835,7 +2010,7 @@ fn dv_set_number<const N: usize>(
     args: &[JsValue],
     encode: impl FnOnce(f64, bool) -> [u8; N],
 ) -> JsResult<JsValue> {
-    let oid = require_data_view(heap, this_val)?;
+    let oid = require_writable_data_view(heap, this_val)?;
     let off = parse_byte_len(
         heap,
         invoker,
@@ -1853,7 +2028,7 @@ fn dv_set_bigint<const N: usize>(
     args: &[JsValue],
     encode: impl FnOnce(&BigInt, bool) -> [u8; N],
 ) -> JsResult<JsValue> {
-    let oid = require_data_view(heap, this_val)?;
+    let oid = require_writable_data_view(heap, this_val)?;
     let off = parse_byte_len(
         heap,
         invoker,
@@ -2151,9 +2326,14 @@ fn try_collect_iterable(
     let root_len = heap.temp_roots.len();
     heap.temp_roots.push(iter);
     let res = (|| -> JsResult<Vec<JsValue>> {
+        // `GetIteratorFromMethod` reads `next` once.
+        let record = heap.get_iterator_direct(invoker, iter)?;
+        if let Some(next) = record.next_method {
+            heap.temp_roots.push(next);
+        }
         let mut out = Vec::new();
         loop {
-            let (val, done) = heap.iterator_step(invoker, iter)?;
+            let (val, done) = heap.iterator_record_step(invoker, record)?;
             if done {
                 break;
             }
@@ -2441,13 +2621,15 @@ fn species_constructor(
 /// `min_len` is set, `args` is `« min_len »` and the result must have at least that
 /// length. An intrinsic constructor runs without a property lookup on it, which is
 /// not observable because its `prototype` property is non-writable and
-/// non-configurable.
+/// non-configurable. When `write` is set, the access mode is `write` and a result
+/// on an immutable buffer is a `TypeError`.
 fn ta_create_from_ctor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     ctor: JsValue,
     args: &[JsValue],
     min_len: Option<usize>,
+    write: bool,
 ) -> JsResult<ObjId> {
     let created = if let Some(kind) = concrete_ta_kind(heap, ctor) {
         ta_construct(heap, invoker, kind, args)?
@@ -2464,6 +2646,9 @@ fn ta_create_from_ctor(
             "TypedArray constructor did not return a TypedArray",
         ));
     };
+    if write {
+        ensure_ta_writable(heap, oid)?;
+    }
     match heap.typed_array_len_checked(oid) {
         None => Err(JsError::type_error(
             "TypedArray buffer is detached or out of bounds",
@@ -2476,20 +2661,21 @@ fn ta_create_from_ctor(
 }
 
 /// ECMA-262 23.2.4.1 `TypedArraySpeciesCreate(exemplar, args)`; see
-/// [`ta_create_from_ctor`] for `min_len`.
+/// [`ta_create_from_ctor`] for `min_len` and `write`.
 fn ta_species_create(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     exemplar: ObjId,
     args: &[JsValue],
     min_len: Option<usize>,
+    write: bool,
 ) -> JsResult<ObjId> {
     let Some(ExoticObject::TypedArray(ta)) = heap.get_object(exemplar).exotic() else {
         unreachable!("TypedArraySpeciesCreate requires a TypedArray exemplar")
     };
     let kind = ta.kind;
     let oid = match species_constructor(heap, invoker, JsValue::from_obj_id(exemplar))? {
-        Some(ctor) => ta_create_from_ctor(heap, invoker, ctor, args, min_len)?,
+        Some(ctor) => ta_create_from_ctor(heap, invoker, ctor, args, min_len, write)?,
         None => {
             let created = ta_construct(heap, invoker, kind, args)?;
             created.as_obj_id().expect("TypedArray constructor result")
@@ -2506,7 +2692,7 @@ fn ta_species_create(
     Ok(oid)
 }
 
-/// `TypedArraySpeciesCreate(exemplar, « len »)`.
+/// `TypedArraySpeciesCreate(exemplar, « len », write)`.
 fn ta_species_create_len(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2514,7 +2700,7 @@ fn ta_species_create_len(
     len: usize,
 ) -> JsResult<ObjId> {
     let args = [JsValue::from_number(len as f64)];
-    ta_species_create(heap, invoker, exemplar, &args, Some(len))
+    ta_species_create(heap, invoker, exemplar, &args, Some(len), true)
 }
 
 fn ta_static_from(
@@ -2544,7 +2730,7 @@ fn ta_static_from(
         heap.temp_roots.extend_from_slice(&items);
         let res = (|| -> JsResult<ObjId> {
             let args = [JsValue::from_number(items.len() as f64)];
-            let dst = ta_create_from_ctor(heap, invoker, this_val, &args, Some(items.len()))?;
+            let dst = ta_create_from_ctor(heap, invoker, this_val, &args, Some(items.len()), true)?;
             heap.temp_roots.push(JsValue::from_obj_id(dst));
             for (i, item) in items.into_iter().enumerate() {
                 let mapped = if let Some(cb) = map_fn {
@@ -2566,6 +2752,7 @@ fn ta_static_from(
         this_val,
         &[JsValue::from_number(len as f64)],
         Some(len),
+        true,
     )?;
     let root_len = heap.temp_roots.len();
     heap.temp_roots.push(JsValue::from_obj_id(dst));
@@ -2594,7 +2781,7 @@ fn ta_static_of(
 ) -> JsResult<JsValue> {
     require_ta_create_ctor(heap, this_val)?;
     let len_arg = [JsValue::from_number(args.len() as f64)];
-    let dst = ta_create_from_ctor(heap, invoker, this_val, &len_arg, Some(args.len()))?;
+    let dst = ta_create_from_ctor(heap, invoker, this_val, &len_arg, Some(args.len()), true)?;
     let root_len = heap.temp_roots.len();
     heap.temp_roots.push(JsValue::from_obj_id(dst));
     let res = (|| -> JsResult<()> {
@@ -2723,8 +2910,27 @@ fn ta_at(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> Js
     }
 }
 
+/// Returns a `TypeError` when the `TypedArray` `oid` views an immutable buffer
+/// (`ValidateTypedArray` with the `write` access mode).
+fn ensure_ta_writable(heap: &Heap, oid: ObjId) -> JsResult<()> {
+    if heap.typed_array_is_immutable(oid) {
+        return Err(JsError::type_error(
+            "Cannot write to a TypedArray on an immutable ArrayBuffer",
+        ));
+    }
+    Ok(())
+}
+
+/// `ValidateTypedArray(O, seq-cst, write)`: [`require_ta`] that also rejects a
+/// `TypedArray` on an immutable buffer.
+fn require_ta_writable(heap: &Heap, this_val: JsValue) -> JsResult<(ObjId, TypedArrayKind, usize)> {
+    let res = require_ta(heap, this_val)?;
+    ensure_ta_writable(heap, res.0)?;
+    Ok(res)
+}
+
 fn ta_set(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let (oid, _, _) = require_ta(h, t)?;
+    let (oid, _, _) = require_ta_writable(h, t)?;
     let src = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let offset = parse_byte_len(h, inv, a.get(1).copied().unwrap_or(JsValue::from_i32(0)))?;
     let Some(cur_len) = h.typed_array_len_checked(oid) else {
@@ -2827,8 +3033,9 @@ fn ta_subarray(
             oid,
             &[buf, begin, JsValue::from_number(n as f64)],
             None,
+            false,
         )?,
-        None => ta_species_create(h, inv, oid, &[buf, begin], None)?,
+        None => ta_species_create(h, inv, oid, &[buf, begin], None, false)?,
     };
     Ok(JsValue::from_obj_id(sub))
 }
@@ -2922,7 +3129,7 @@ fn ta_copy_bytes(h: &mut Heap, src: ObjId, start: usize, dst: ObjId, count: usiz
 }
 
 fn ta_fill(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    let (oid, kind, len) = require_ta(h, t)?;
+    let (oid, kind, len) = require_ta_writable(h, t)?;
     let val = a.first().copied().unwrap_or(JsValue::UNDEFINED);
     let bytes = encode_ta_elem(h, inv, kind, val)?;
     let start = a
@@ -2967,7 +3174,7 @@ fn ta_copy_within(
     t: JsValue,
     a: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, kind, len) = require_ta(h, t)?;
+    let (oid, kind, len) = require_ta_writable(h, t)?;
     let to = clamp_slice_index(
         h.to_number_checked(inv, a.first().copied().unwrap_or(JsValue::from_i32(0)))?,
         len,
@@ -3019,7 +3226,7 @@ fn ta_reverse(
     t: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, _, len) = require_ta(h, t)?;
+    let (oid, _, len) = require_ta_writable(h, t)?;
     for i in 0..len / 2 {
         let j = len - 1 - i;
         let a = h.typed_array_get_elem(oid, i);
@@ -3110,7 +3317,7 @@ fn compare_fn_arg(heap: &Heap, args: &[JsValue]) -> JsResult<Option<JsValue>> {
 
 fn ta_sort(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let cmp = compare_fn_arg(h, a)?;
-    let (oid, _, len) = require_ta(h, t)?;
+    let (oid, _, len) = require_ta_writable(h, t)?;
     let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
     ta_sort_elems(h, inv, &mut elems, cmp)?;
     for (i, v) in elems.into_iter().enumerate() {
@@ -3821,6 +4028,7 @@ fn u8_set_from_base64(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, existing) = require_u8_array_bytes(heap, this_val)?;
+    ensure_ta_writable(heap, oid)?;
     let Some(sid) = args.first().copied().and_then(JsValue::as_str_id) else {
         return Err(JsError::type_error("setFromBase64 requires a string"));
     };
@@ -3915,6 +4123,7 @@ fn u8_set_from_hex(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let (oid, existing) = require_u8_array_bytes(heap, this_val)?;
+    ensure_ta_writable(heap, oid)?;
     let Some(sid) = args.first().copied().and_then(JsValue::as_str_id) else {
         return Err(JsError::type_error("setFromHex requires a string"));
     };
@@ -3935,11 +4144,19 @@ fn u8_set_from_hex(
 // Atomics (Full ECMAScript 2025 API)
 // ============================================================================
 
+/// ECMA-262 `ValidateAtomicAccessOnIntegerTypedArray(args[0], args[1])`. When
+/// `write` is set, the access mode is `write` and a `TypedArray` on an immutable
+/// buffer is a `TypeError`.
 fn validate_atomic_access(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     args: &[JsValue],
+    write: bool,
 ) -> JsResult<(ObjId, TypedArrayKind, usize)> {
+    let ta_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if write {
+        require_ta_writable(heap, ta_val)?;
+    }
     let (oid, kind, len) = validate_integer_typed_array(heap, args, false)?;
     let idx = validate_atomic_index(heap, invoker, args, len)?;
     Ok((oid, kind, idx))
@@ -4060,7 +4277,7 @@ fn atomics_rmw(
     args: &[JsValue],
     op: u8, // 0=add, 1=sub, 2=and, 3=or, 4=xor, 5=exchange
 ) -> JsResult<JsValue> {
-    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args, true)?;
     let arg_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     if kind.is_bigint() {
         let b = heap.to_bigint_checked(invoker, arg_val)?;
@@ -4185,7 +4402,7 @@ fn atomics_compare_exchange(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args, true)?;
     let expected = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let replacement = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
     let expected_bytes = encode_ta_elem(heap, invoker, kind, expected)?;
@@ -4221,7 +4438,7 @@ fn atomics_load(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, _, idx) = validate_atomic_access(heap, invoker, args)?;
+    let (oid, _, idx) = validate_atomic_access(heap, invoker, args, false)?;
     revalidate_atomic_access(heap, oid, idx)?;
     Ok(heap.typed_array_get_elem(oid, idx))
 }
@@ -4232,7 +4449,7 @@ fn atomics_store(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args)?;
+    let (oid, kind, idx) = validate_atomic_access(heap, invoker, args, true)?;
     let val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let stored = if kind.is_bigint() {
         let bi = heap.to_bigint_checked(invoker, val)?;

@@ -2028,6 +2028,21 @@ mod tests {
         assert_eq!(vm, "4,2,true,true,false");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both_native("function f(o) { return delete o.length; }\nf([]);");
+        assert_eq!(vm, "false");
+        assert_eq!(vm, aot);
+
+        let (err, unlinked) =
+            run_native_aot_err("'use strict';\nfunction f(o) { return delete o.length; }\nf([]);");
+        assert!(matches!(
+            err,
+            JsError::Runtime {
+                kind: "TypeError",
+                ..
+            }
+        ));
+        assert!(unlinked);
+
         let err = run_native_aot(
             "function f(o) { o[{ toString() { throw 42; } }] += 1; return 0; }\nf({});",
         )
