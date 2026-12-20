@@ -2048,6 +2048,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         id
     }
 
+    /// Returns the `Instr::DefinePrivate` kind of the private method or accessor `md`.
+    fn private_method_kind(&self, md: MethodDefinition<B>) -> u8 {
+        match md.kind(self.ast) {
+            MethodDefinitionKind::Get => 2,
+            MethodDefinitionKind::Set => 3,
+            _ => 1,
+        }
+    }
+
     fn emit_define_private(&mut self, obj: u16, pname: &str, val: u16, kind: u8) {
         let (brand_var, slot_id) = self.resolve_private_slot(pname).unwrap();
         let save = self.cur().next_reg;
@@ -6970,6 +6979,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             id
         };
 
+        // The class evaluation creates each instance private method or accessor function
+        // once, and every instance shares it (ECMA-262 ClassDefinitionEvaluation). The
+        // functions live in synthetic bindings that the field initializer captures.
+        let instance_private_method_vars: Vec<String> = instance_private_methods
+            .iter()
+            .map(|_| {
+                let synth_id = self.next_synth_id;
+                self.next_synth_id += 1;
+                let var = format!("<priv_method:{synth_id}>");
+                self.cur_mut()
+                    .declare_local_with_const(Cow::Owned(var.clone()), true, true);
+                var
+            })
+            .collect();
+
         // Compile instance field + private method initializer function if needed.
         let field_init_proto_id =
             if !instance_fields.is_empty() || !instance_private_methods.is_empty() {
@@ -6982,22 +7006,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
 
                 // Install instance private methods & accessors first.
-                for md in &instance_private_methods {
+                for (md, var) in instance_private_methods
+                    .iter()
+                    .zip(&instance_private_method_vars)
+                {
                     let pname = self.private_key_name(md.key(self.ast)).unwrap();
-                    let mname = self.method_fn_name(*md);
-                    let mvalue = md.value(self.ast);
-                    let mproto = self.compile_function_into(mvalue, None, false, mname)?;
                     let mreg = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::MakeClosure {
-                        dst: mreg,
-                        proto_id: mproto,
-                    });
-                    let kind = match md.kind(self.ast) {
-                        MethodDefinitionKind::Get => 2u8,
-                        MethodDefinitionKind::Set => 3u8,
-                        _ => 1u8,
-                    };
-                    self.emit_define_private(this_reg, pname, mreg, kind);
+                    self.emit_load_lexical_var(mreg, var);
+                    self.emit_define_private(this_reg, pname, mreg, self.private_method_kind(*md));
                 }
 
                 // Initialize instance fields (public and private).
@@ -7074,6 +7090,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             home: proto_reg,
         });
 
+        for (md, var) in instance_private_methods
+            .iter()
+            .zip(&instance_private_method_vars)
+        {
+            let mname = self.method_fn_name(*md);
+            let mproto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
+            let fn_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::MakeClosure {
+                dst: fn_reg,
+                proto_id: mproto,
+            });
+            self.cur_mut().emit(Instr::SetHomeObject {
+                func: fn_reg,
+                home: proto_reg,
+            });
+            let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
+                unreachable!("private method binding is a local cell")
+            };
+            self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+            self.cur_mut()
+                .emit(Instr::SetLocalCell { slot, src: fn_reg });
+            self.cur_mut().next_reg = proto_reg + 1;
+        }
+
         if let Some(init_proto) = field_init_proto_id {
             let init_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
@@ -7144,12 +7184,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
             {
-                let kind = match md.kind(self.ast) {
-                    MethodDefinitionKind::Get => 2u8,
-                    MethodDefinitionKind::Set => 3u8,
-                    _ => 1u8,
-                };
-                self.emit_define_private(dst, pname, fn_reg, kind);
+                self.emit_define_private(dst, pname, fn_reg, self.private_method_kind(md));
             } else {
                 self.emit_install_class_method(
                     dst,
