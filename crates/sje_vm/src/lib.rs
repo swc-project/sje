@@ -2425,6 +2425,21 @@ mod tests {
     }
 
     #[test]
+    fn var_initializers() {
+        let out = run_js("function f(x) { var x = {...x, b: 2}; return x.a; } f({a: 1})");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(s) { var s = `${s}b`; return s; } f('a')");
+        assert_eq!(out, "ab");
+
+        let out = run_js("function f(x) { var x = {a: x}; return x.a; } f(5)");
+        assert_eq!(out, "5");
+
+        let out = run_js("function f(x) { var x = [...x, 2]; return x.join(); } f([1])");
+        assert_eq!(out, "1,2");
+    }
+
+    #[test]
     fn block_function_declarations() {
         let out = run_js("let r;\n{ r = typeof f; function f() {} }\nr;");
         assert_eq!(out, "function");
