@@ -183,7 +183,16 @@ fn main() -> ExitCode {
         }
         Some("compile") => match positional.get(1).copied() {
             Some(path) => {
-                let output = out_path.unwrap_or_else(|| format!("{path}c"));
+                let output = out_path.unwrap_or_else(|| {
+                    Path::new(path)
+                        .with_extension("sjec")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                if Path::new(path) == Path::new(&output) {
+                    eprintln!("error: bytecode output would overwrite the input");
+                    return ExitCode::FAILURE;
+                }
                 compile_file(path, &output, profile)
             }
             None => {
