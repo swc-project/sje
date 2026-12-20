@@ -10,9 +10,10 @@ pub use compiler::{
 };
 pub use ir::{
     CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-    FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, Instr, METHOD_KIND_GET,
-    METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep, ModuleImportEntry,
-    ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
+    FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
+    METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, ModuleDep,
+    ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
+    UpvalueDesc,
 };
 pub use serialize::{decode_module, encode_module};
 

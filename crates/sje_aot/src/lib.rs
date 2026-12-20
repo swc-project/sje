@@ -833,6 +833,14 @@ mod tests {
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
 
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function churn() { let x; for (let i = 0; i < 100; i++) x = { v: i }; return x.v; }\nObject.defineProperty(globalThis, 'g', { get: churn, set: churn });\nfunction main() { const keep = { n: 42 }; g = 1; return keep.n + g; }\nmain();",
+            1,
+        );
+        assert_eq!(out, "141");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
         // A primitive `this` becomes a wrapper object that the callee roots itself.
         let (out, mut heap) = run_all_native_with_gc_threshold(
             "const h = { churn() { let x; for (let i = 0; i < 100; i++) x = { v: i }; return x.v; } };\nfunction m() { h.churn(); return this.toFixed(1); }\nNumber.prototype.m = m;\nlet s = ''; for (let i = 0; i < 3; i++) s += i.m(); s;",
@@ -3200,6 +3208,12 @@ mod tests {
             "Array.prototype[5] = 77;\nfunction f(a) { let s = 0; for (let i = 0; i < 2; i++) s = a[5]; return s; }\nconst a = [1, , 3]; delete a[0];\n[String(a[0]), String(a[1]), f(a)].join(',');",
         );
         assert_eq!(vm, "undefined,undefined,77");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "Array.prototype[1] = 'p';\nfunction f(a) { let r = ''; for (let i = 0; i < a.length; i++) r += String(a[i]); return r; }\nconst a = [1, , 3, 4]; delete a[3];\nf(a);",
+        );
+        assert_eq!(vm, "1p3undefined");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(

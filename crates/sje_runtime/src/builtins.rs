@@ -18,6 +18,9 @@ use crate::{
 /// Installs all built-in globals, objects, constructors, and prototype methods onto `heap`.
 #[cold]
 pub fn install_builtins(heap: &mut Heap) {
+    // The global object never uses the shape-mode fast paths, so every change to it goes
+    // through `Heap::get_object_mut`, which invalidates the cached values of global bindings.
+    heap.convert_object_to_dict(heap.global_obj);
     // Global primitive constants
     heap.set_global("undefined", JsValue::UNDEFINED);
     heap.set_global("NaN", JsValue::NAN);
@@ -61,6 +64,22 @@ pub fn install_builtins(heap: &mut Heap) {
     // ECMA-262 defines every property of the built-in objects as non-enumerable.
     heap.make_all_props_non_enumerable();
     crate::wrapper::install_primitive_wrappers(heap);
+    // ECMA-262 19.1: the value properties of the global object are read-only.
+    let global = heap.global_obj;
+    for name in ["undefined", "NaN", "Infinity"] {
+        let key = heap.intern(name);
+        heap.object_define_own_property(
+            global,
+            PropKey::Str(key),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .expect("the global object is extensible");
+    }
     install_array_unscopables(heap);
 }
 
@@ -584,7 +603,7 @@ fn global_eval(
         return Ok(arg);
     };
     let code = heap.get_str(sid).to_owned();
-    invoker.eval_source(heap, &code)
+    invoker.indirect_eval(heap, &code)
 }
 
 fn builtin_function_ctor(
@@ -2259,7 +2278,8 @@ fn builtin_array_ctor(
             return Err(JsError::range_error("Invalid array length"));
         }
         heap.check_heap_request((n as usize).saturating_mul(size_of::<JsValue>()))?;
-        let elems = vec![JsValue::UNDEFINED; n as usize];
+        // `Array(n)` only sets `length`, so every index starts as a hole.
+        let elems = vec![JsValue::EMPTY; n as usize];
         return Ok(JsValue::from_arr_id(heap.alloc_array(elems)));
     }
     Ok(JsValue::from_arr_id(heap.alloc_array(args.to_vec())))
@@ -2298,7 +2318,14 @@ fn array_pop(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val).filter(|&aid| {
+        !heap
+            .get_array(aid)
+            .elements
+            .last()
+            .is_some_and(|v| v.is_empty())
+    }) else {
+        // A trailing hole reads through the prototype chain.
         return array_proto::pop(heap, invoker, this_val, args);
     };
     let popped = heap
@@ -2316,7 +2343,14 @@ fn array_shift(
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(aid) = array_proto::plain_mutable_array(heap, this_val) else {
+    let Some(aid) = array_proto::plain_mutable_array(heap, this_val).filter(|&aid| {
+        !heap
+            .get_array(aid)
+            .elements
+            .first()
+            .is_some_and(|v| v.is_empty())
+    }) else {
+        // A leading hole reads through the prototype chain.
         return array_proto::shift(heap, invoker, this_val, args);
     };
     let elems = &mut heap.get_array_mut(aid).elements;
@@ -2408,10 +2442,19 @@ fn array_slice(
     };
     let start = resolve(args.first().copied(), 0);
     let end = resolve(args.get(1).copied(), len);
-    let slice = if start < end {
-        heap.array_read_range(invoker, aid, start, end)?
+    if start >= end {
+        return Ok(JsValue::from_arr_id(heap.alloc_array(Vec::new())));
+    }
+    let arr = heap.get_array(aid);
+    let elems = &arr.elements[start..end];
+    if elems.iter().any(|v| v.is_empty()) {
+        // A hole stays a hole unless the prototype chain has the index.
+        return array_proto::slice(heap, invoker, this_val, args);
+    }
+    let slice = if arr.extra_props.is_none() {
+        elems.to_vec()
     } else {
-        Vec::new()
+        heap.array_read_range(invoker, aid, start, end)?
     };
     Ok(JsValue::from_arr_id(heap.alloc_array(slice)))
 }
@@ -2842,20 +2885,7 @@ fn object_keys(
                     .collect())
             }
         } else if let Some(aid) = target.as_arr_id() {
-            let len = heap.get_array(aid).elements.len();
-            let extra = heap.get_array(aid).extra_props;
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                let s = heap.intern(&i.to_string());
-                if let Some(e) = extra
-                    && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
-                    && !attrs.enumerable
-                {
-                    continue;
-                }
-                out.push(JsValue::from_str_id(s));
-            }
-            Ok(out)
+            Ok(heap.array_enumerable_index_keys(aid))
         } else {
             Ok(heap
                 .extra_props_enumerable_keys(target)?
@@ -2923,6 +2953,9 @@ fn object_values(
                             continue;
                         }
                         heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
+                    } else if elem.is_empty() {
+                        // A hole is not an own property.
+                        continue;
                     } else {
                         elem
                     };
@@ -2931,6 +2964,7 @@ fn object_values(
                 }
             } else {
                 vals = heap.get_array(aid).elements.clone();
+                vals.retain(|v| !v.is_empty());
             }
         } else {
             // ECMA-262 EnumerableOwnProperties checks each property when it reaches it, so
@@ -3014,6 +3048,9 @@ fn object_entries(
                             continue;
                         }
                         heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
+                    } else if elem.is_empty() {
+                        // A hole is not an own property.
+                        continue;
                     } else {
                         elem
                     };
@@ -3025,6 +3062,9 @@ fn object_entries(
             } else {
                 let elems = heap.get_array(aid).elements.clone();
                 for (i, v) in elems.into_iter().enumerate() {
+                    if v.is_empty() {
+                        continue;
+                    }
                     let k = JsValue::from_str_id(heap.alloc_string(i.to_string()));
                     pairs.push(JsValue::from_arr_id(heap.alloc_array(vec![k, v])));
                 }
@@ -3114,58 +3154,46 @@ fn object_create(
 
 fn object_from_entries(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let obj_id = heap.alloc_object();
-    if let Some(aid) = args.first().copied().and_then(JsValue::as_arr_id) {
-        let pairs = heap.get_array(aid).elements.clone();
-        for pair in pairs {
-            if let Some(pid) = pair.as_arr_id() {
-                let elems = heap.get_array(pid).elements.clone();
-                let k = elems.first().copied().unwrap_or(JsValue::UNDEFINED);
-                let v = elems.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                let pkey = heap.to_prop_key(k);
-                heap.force_set_own_raw_value(obj_id, pkey, v);
-            }
-        }
+    let iterable = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if iterable.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.fromEntries requires an iterable argument",
+        ));
     }
-    Ok(JsValue::from_obj_id(obj_id))
+    let obj_id = heap.alloc_object();
+    let obj_val = JsValue::from_obj_id(obj_id);
+    let root_mark = heap.push_gc_root(obj_val);
+    // Each entry is read when the iterator yields it, so getters on an entry
+    // see the entries as they are at that point.
+    let res = heap.add_entries_from_iterable(invoker, iterable, &mut |heap, invoker, k, v| {
+        let pkey = heap.to_prop_key_invoker(invoker, k)?;
+        heap.force_set_own_raw_value(obj_id, pkey, v);
+        Ok(())
+    });
+    heap.truncate_gc_roots(root_mark);
+    res.map(|()| obj_val)
 }
 
 fn object_has_own(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if target.is_nullish() {
+        return Err(JsError::type_error(
+            "Cannot convert undefined or null to object",
+        ));
+    }
     let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
-    let has = if let Some(oid) = target.as_obj_id() {
-        match pkey {
-            PropKey::Str(s) => heap.has_own_object_prop(oid, s),
-            PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
-        }
-    } else if let Some(aid) = target.as_arr_id() {
-        match pkey {
-            PropKey::Str(s) => {
-                s == heap.well_known.length
-                    || crate::proxy_reflect::parse_canonical_array_index(heap.get_str(s))
-                        .is_some_and(|i| i < heap.get_array(aid).elements.len())
-                    || heap
-                        .get_array(aid)
-                        .extra_props
-                        .is_some_and(|e| heap.has_own_object_prop(e, s))
-            }
-            PropKey::Sym(sym) => heap
-                .get_array(aid)
-                .extra_props
-                .is_some_and(|e| heap.has_own_object_symbol_prop(e, sym)),
-        }
-    } else {
-        false
-    };
+    let has = heap
+        .get_own_prop_attrs_invoker(invoker, target, pkey)?
+        .is_some();
     Ok(JsValue::from_bool(has))
 }
 
@@ -3343,13 +3371,12 @@ fn object_get_own_property_descriptor(
 ) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let pkey = heap.to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
-    if let Some(oid) = target.as_obj_id() {
+    if let Some(oid) = target.as_obj_id()
+        && !heap.is_proxy_obj(oid)
+    {
         return Ok(build_descriptor_obj(heap, oid, pkey).unwrap_or(JsValue::UNDEFINED));
     }
-    if is_function_value(target) {
-        return heap.get_own_property_descriptor_val(invoker, target, pkey);
-    }
-    Ok(JsValue::UNDEFINED)
+    heap.get_own_property_descriptor_val(invoker, target, pkey)
 }
 
 fn object_get_own_property_descriptors(
@@ -3387,14 +3414,7 @@ fn object_get_own_property_names(
             .into_iter()
             .map(JsValue::from_str_id)
             .collect()
-    } else if let Some(aid) = target.as_arr_id() {
-        let len = heap.get_array(aid).elements.len();
-        let mut out: Vec<JsValue> = (0..len)
-            .map(|i| JsValue::from_str_id(heap.alloc_string(i.to_string())))
-            .collect();
-        out.push(JsValue::from_str_id(heap.well_known.length));
-        out
-    } else if is_function_value(target) {
+    } else if target.is_array() || is_function_value(target) {
         heap.ordinary_own_keys(target)?
             .into_iter()
             .filter_map(|k| match k {
@@ -3670,37 +3690,14 @@ fn object_set_prototype_of(
 
 fn object_proto_has_own(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let has = match this_val.as_obj_id() {
-        Some(oid) => match pkey {
-            PropKey::Str(s) => heap.has_own_object_prop(oid, s),
-            PropKey::Sym(sym) => heap.has_own_object_symbol_prop(oid, sym),
-        },
-        None if is_function_value(this_val) => {
-            heap.get_own_prop_attrs_val(this_val, pkey).is_some()
-        }
-        None => match (this_val.as_arr_id(), pkey) {
-            (Some(aid), PropKey::Str(s)) => {
-                let arr = heap.get_array(aid);
-                s == heap.well_known.length
-                    || crate::proxy_reflect::parse_canonical_array_index(heap.get_str(s))
-                        .and_then(|i| arr.elements.get(i))
-                        .is_some_and(|v| !v.is_empty())
-                    || arr
-                        .extra_props
-                        .is_some_and(|e| heap.has_own_object_prop(e, s))
-            }
-            (Some(aid), PropKey::Sym(sym)) => heap
-                .get_array(aid)
-                .extra_props
-                .is_some_and(|e| heap.has_own_object_symbol_prop(e, sym)),
-            (None, _) => false,
-        },
-    };
+    let has = heap
+        .get_own_prop_attrs_invoker(invoker, this_val, pkey)?
+        .is_some();
     Ok(JsValue::from_bool(has))
 }
 
@@ -3743,17 +3740,19 @@ fn object_proto_is_prototype_of(
 
 fn object_proto_property_is_enumerable(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let pkey = heap.to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let res = match this_val.as_obj_id() {
-        Some(oid) => heap.get_own_prop_attrs(oid, pkey),
-        None if is_function_value(this_val) => heap.get_own_prop_attrs_val(this_val, pkey),
-        None => None,
+    if this_val.is_nullish() {
+        return Err(JsError::type_error(
+            "Object.prototype.propertyIsEnumerable called on null or undefined",
+        ));
     }
-    .is_some_and(|a| a.enumerable);
+    let res = heap
+        .get_own_prop_attrs_invoker(invoker, this_val, pkey)?
+        .is_some_and(|a| a.enumerable);
     Ok(JsValue::from_bool(res))
 }
 

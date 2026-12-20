@@ -7,6 +7,7 @@ pub mod builtins;
 pub mod builtins_ext;
 pub mod error;
 pub mod exotic;
+pub mod global_env;
 pub mod heap;
 pub mod json;
 mod limits;
@@ -31,6 +32,7 @@ pub use exotic::{
     GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
     ModuleNamespaceState, PromiseReaction, PromiseState, PromiseStatus,
 };
+pub use global_env::{GlobalDeclarationNames, GlobalLexical};
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, Heap, JsArray, JsClosure,
     JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots, NativeFn,
@@ -1091,8 +1093,7 @@ mod tests {
         assert_eq!(heap.get_str(obj_res), "item99");
 
         heap.globals_version = u64::MAX;
-        let gk = heap.intern("wrap_test");
-        heap.set_global_by_id(gk, JsValue::from_i32(1));
+        heap.set_global("wrap_test", JsValue::from_i32(1));
         assert_eq!(heap.globals_version, 1);
     }
 
