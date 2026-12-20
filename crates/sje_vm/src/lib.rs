@@ -1113,6 +1113,16 @@ mod tests {
         assert_eq!(out, "true");
 
         let out = run_js(
+            "let t = ''; try { ({ valueOf() { t += 'a'; return Symbol(); } }) - ({ valueOf() { t += 'b'; return 1; } }); } catch (e) { t += e instanceof TypeError; } t;",
+        );
+        assert_eq!(out, "atrue");
+
+        let out = run_js(
+            "let t = ''; try { ({ valueOf() { t += 'a'; return Symbol(); } }) + ({ valueOf() { t += 'b'; return 1; } }); } catch (e) { t += e instanceof TypeError; } t;",
+        );
+        assert_eq!(out, "abtrue");
+
+        let out = run_js(
             "const k = { toString() { return 'x'; } }; const o = { x: 1 }; [o[k], (o[k] = 2, o.x), k in o, delete o[k], 'x' in o].join(',');",
         );
         assert_eq!(out, "1,2,true,true,false");

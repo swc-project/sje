@@ -677,6 +677,47 @@ impl Heap {
         })
     }
 
+    /// Coerces the operand pair of a numeric binary operator (all except `+`)
+    /// with `ToPrimitive` (hint `number`). Like `ToNumeric(lhs)` before
+    /// `ToNumeric(rhs)`, it throws for a Symbol left operand before it converts
+    /// the right operand.
+    #[inline]
+    fn coerce_numeric_pair(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<(JsValue, JsValue)> {
+        if a.is_symbol() || (a.is_object_like() && b.is_object_like()) {
+            return self.coerce_numeric_pair_slow(invoker, a, b);
+        }
+        self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn coerce_numeric_pair_slow(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        a: JsValue,
+        b: JsValue,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let a = if a.is_object_like() {
+            let mark = self.push_gc_root(b);
+            let res = self.to_primitive(invoker, a, PrimitiveHint::Number);
+            self.truncate_gc_roots(mark);
+            res?
+        } else {
+            a
+        };
+        if a.is_symbol() {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a number",
+            ));
+        }
+        self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)
+    }
+
     /// Coerces a binary operand pair with `ToPrimitive`, rooting any heap
     /// reference in the other operand across each JavaScript invocation.
     #[inline]
@@ -829,7 +870,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.sub_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let diff = self.get_bigint(ba) - self.get_bigint(bb);
@@ -855,7 +896,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.mul_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let prod = self.get_bigint(ba) * self.get_bigint(bb);
@@ -881,7 +922,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.div_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -911,7 +952,7 @@ impl Heap {
         if a.is_number() && b.is_number() {
             return Ok(a.rem_numbers(b));
         }
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let divisor = self.get_bigint(bb);
@@ -938,7 +979,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
                 let exp = self.get_bigint(bb);
@@ -1019,7 +1060,7 @@ impl Heap {
         a: JsValue,
         b: JsValue,
     ) -> JsResult<JsValue> {
-        let (a, b) = self.coerce_primitive_pair(invoker, a, b, PrimitiveHint::Number)?;
+        let (a, b) = self.coerce_numeric_pair(invoker, a, b)?;
         if a.is_bigint() || b.is_bigint() {
             let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) else {
                 return Err(JsError::type_error(
