@@ -1383,6 +1383,8 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
+        | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
         | Instr::ImportModule { .. }
@@ -1462,6 +1464,11 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::GetSuperRef {
+            base: lhs,
+            key: rhs,
+            ..
+        }
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
         }
@@ -1512,6 +1519,12 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         } => reg == lhs || reg == rhs,
 
         Instr::SetElem { obj, key, val }
+        | Instr::SetSuperRef {
+            base: obj,
+            key,
+            val,
+            ..
+        }
         | Instr::DefineDataProp { obj, key, val }
         | Instr::DefineAccessor {
             obj,
@@ -1655,6 +1668,8 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
         | Instr::GetSuperProp { dst, .. }
+        | Instr::GetSuperBase { dst }
+        | Instr::GetSuperRef { dst, .. }
         | Instr::GetSuperElem { dst, .. }
         | Instr::AllocPrivateBrand { dst }
         | Instr::GetPrivate { dst, .. }
@@ -1769,7 +1784,10 @@ pub(crate) fn compute_needs_reg_init(func: &FunctionProto, is_simple: bool) -> b
         };
 
         match instr {
-            Instr::Return { .. } | Instr::Throw { .. } | Instr::ThrowTypeError { .. } => {}
+            Instr::Return { .. }
+            | Instr::Throw { .. }
+            | Instr::ThrowTypeError { .. }
+            | Instr::ThrowReferenceError { .. } => {}
             Instr::Jump { target } => {
                 if !push_succ(target as usize) {
                     return true;
@@ -1850,6 +1868,8 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::PopWith
         | Instr::CoerceThis
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
+        | Instr::GetSuperBase { .. }
         | Instr::MakeClosure { .. }
         | Instr::NewRegExp { .. }
         | Instr::ImportModule { .. }
@@ -1929,6 +1949,11 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetElem {
             obj: lhs, key: rhs, ..
         }
+        | Instr::GetSuperRef {
+            base: lhs,
+            key: rhs,
+            ..
+        }
         | Instr::DefineOwnProp {
             obj: lhs, val: rhs, ..
         }
@@ -1979,6 +2004,12 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         } => Some(reg_bit(lhs, num_regs)? | reg_bit(rhs, num_regs)?),
 
         Instr::SetElem { obj, key, val }
+        | Instr::SetSuperRef {
+            base: obj,
+            key,
+            val,
+            ..
+        }
         | Instr::DefineDataProp { obj, key, val }
         | Instr::DefineAccessor {
             obj,
@@ -2139,6 +2170,8 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::GetTemplateObject { dst, .. }
         | Instr::SuperCall { dst, .. }
         | Instr::GetSuperProp { dst, .. }
+        | Instr::GetSuperBase { dst }
+        | Instr::GetSuperRef { dst, .. }
         | Instr::GetSuperElem { dst, .. }
         | Instr::AllocPrivateBrand { dst }
         | Instr::GetPrivate { dst, .. }
@@ -2212,6 +2245,8 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::CoerceThis
         | Instr::Dispose { .. }
         | Instr::ThrowTypeError { .. }
+        | Instr::ThrowReferenceError { .. }
+        | Instr::SetSuperRef { .. }
         | Instr::Return { .. }
         | Instr::Throw { .. }
         | Instr::IterClose { .. }
