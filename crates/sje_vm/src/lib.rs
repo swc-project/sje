@@ -324,6 +324,39 @@ mod tests {
     }
 
     #[test]
+    fn math_argument_conversion() {
+        let out = run_js("Math.abs({valueOf() { return -2; }})");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("Math.floor({valueOf() { throw new RangeError(); }})");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("Math.max(NaN, Symbol())");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Math.min(new Date(5), new Date(2))");
+        assert_eq!(out, "2");
+
+        let out = run_js_err_name("Math.pow(1n, 2n)");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("Math.atan2(new Date(0), 1)");
+        assert_eq!(out, "0");
+
+        let out = run_js("Math.imul(new Date(3), 2)");
+        assert_eq!(out, "6");
+
+        let out = run_js("Math.clz32(new Date(1))");
+        assert_eq!(out, "31");
+
+        let out = run_js("Math.fround({valueOf() { return 1.5; }})");
+        assert_eq!(out, "1.5");
+
+        let out = run_js("Math.sign(new Date(-3))");
+        assert_eq!(out, "-1");
+    }
+
+    #[test]
     fn math_hypot() {
         let result = run_js("Math.abs(Math.hypot(1e308, 1e308) / 1e308 - Math.SQRT2) < 1e-15");
         assert_eq!(result, "true");
