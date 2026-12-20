@@ -6498,6 +6498,24 @@ mod tests {
         );
         assert_eq!(out, "77:true");
 
+        let out = run_esm(
+            "export default await import.source('./dep.mjs').catch(e => e.name);",
+            &[("dep.mjs", "globalThis.ran = true;")],
+        );
+        assert_eq!(out, "SyntaxError");
+
+        let out = run_esm(
+            "await import.source('./dep.mjs').catch(() => {}); export default typeof ran;",
+            &[("dep.mjs", "globalThis.ran = true;")],
+        );
+        assert_eq!(out, "undefined");
+
+        let out = run_esm(
+            "export default await import.source('./missing.mjs').catch(e => e.name);",
+            &[],
+        );
+        assert_eq!(out, "Error");
+
         let out = run_esm_with_gc(
             "const m = await import('./dep.mjs'); export default m.x;",
             &[("dep.mjs", "export const x = 1;")],
