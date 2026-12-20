@@ -5460,7 +5460,8 @@ impl Heap {
     #[inline(never)]
     fn init_closure_prototype(&mut self, func_id: FuncId) -> ObjId {
         let proto = self.alloc_object();
-        self.set_object_prop(
+        // ECMA-262 10.2.5 MakeConstructor: `constructor` is not enumerable.
+        self.define_non_enumerable_prop(
             proto,
             self.well_known.constructor,
             JsValue::from_func_id(func_id),

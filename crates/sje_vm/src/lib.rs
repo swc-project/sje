@@ -782,6 +782,11 @@ mod tests {
             "const a = () => {};\nObject.defineProperty(a, 'prototype', { value: 2, configurable: true }); [a.prototype, Reflect.ownKeys(a).join('|')].join(',');",
         );
         assert_eq!(out, "2,length|name|prototype");
+
+        let out = run_js(
+            "function f() {}\nconst d = Object.getOwnPropertyDescriptor(f.prototype, 'constructor'); [d.value === f, d.writable, d.enumerable, d.configurable, Object.keys(f.prototype).length].join(',');",
+        );
+        assert_eq!(out, "true,true,false,true,0");
     }
 
     #[test]
