@@ -675,8 +675,8 @@ pub fn install_binary_builtins(heap: &mut Heap) {
         &[
             ("slice", 2, ab_slice),
             ("resize", 1, ab_resize),
-            ("transfer", 1, ab_transfer),
-            ("transferToFixedLength", 1, ab_transfer_fixed),
+            ("transfer", 0, ab_transfer),
+            ("transferToFixedLength", 0, ab_transfer_fixed),
         ],
     );
     define_getters(

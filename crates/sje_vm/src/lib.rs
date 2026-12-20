@@ -4309,6 +4309,14 @@ mod tests {
     }
 
     #[test]
+    fn array_buffer_transfer_length() {
+        let out = run_js(
+            "const p = ArrayBuffer.prototype; [p.transfer.length, p.transferToFixedLength.length].join()",
+        );
+        assert_eq!(out, "0,0");
+    }
+
+    #[test]
     fn array_buffer_slice_species() {
         let out = run_array_buffer_species(
             "function (n) { return new ArrayBuffer(n + 2); }",
