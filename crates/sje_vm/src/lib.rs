@@ -2683,6 +2683,16 @@ mod tests {
             "const cs = []; for (let i = 0; i < 2; i++) { class B { constructor() { this.i = i; } } cs.push(class extends B { constructor() { (() => super())(); } }); }\n[new cs[0]().i, new cs[1]().i].join();",
         );
         assert_eq!(out, "0,1");
+
+        let out = run_js(
+            "class A {}\nclass B extends A { x = (() => { throw 0; })(); constructor() { const f = () => this; try { super(); } catch {} this.f = f; } }\nconst b = new B(); b.f() === b;",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var probe; class A {}\nclass B extends A { field = probe(); constructor() { probe = () => this; super(); } }\nconst b = new B(); b.field === b;",
+        );
+        assert_eq!(out, "true");
     }
 
     #[test]

@@ -2697,26 +2697,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Some((VarStorage::Upvalue(uv_idx), outer_name))
     }
 
-    /// Stores `src` to the synthetic binding `name`, which must exist.
-    fn emit_store_lexical_var(&mut self, name: &str, src: u16) {
-        let storage = self
-            .resolve_variable(name)
-            .expect("synthetic lexical variable must exist");
-        match storage {
-            VarStorage::LocalReg(r) => {
-                if r != src {
-                    self.cur_mut().emit(Instr::Move { dst: r, src });
-                }
-            }
-            VarStorage::LocalCell(slot) => {
-                self.cur_mut().emit(Instr::SetLocalCell { slot, src });
-            }
-            VarStorage::Upvalue(idx) => {
-                self.cur_mut().emit(Instr::SetUpval { idx, src });
-            }
-        }
-    }
-
     /// Returns the builder of the derived class constructor whose `this` binding the current
     /// function uses: the current function, or the function that an arrow function is
     /// nested in.
@@ -2779,7 +2759,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return;
         }
         let tmp = self.cur_mut().alloc_reg();
+        // `Instr::SuperCallFrom` stores `this` in local cell 0 of the constructor frame.
         let this_cell = self.cur_mut().declare_local(Cow::Borrowed("<this>"), true);
+        debug_assert!(matches!(this_cell, VarStorage::LocalCell(0)));
         self.cur_mut().emit(Instr::LoadEmpty { dst: tmp });
         self.emit_store_storage(this_cell, tmp);
         let new_target_cell = self
@@ -9841,15 +9823,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // `super(...)` constructor call
         if matches!(self.ast.expr_data(callee), ExprData::Super(_)) {
             let save = self.cur().next_reg;
-            // In an arrow function, `super()` calls the superclass of the enclosing
-            // constructor, which the constructor passes in synthetic bindings.
-            let arrow_ctor_var = if self.cur().is_arrow {
-                self.enclosing_derived_ctor()
-                    .and_then(|b| b.derived_ctor_fn_var.clone())
-            } else {
-                None
-            };
-            let from_func = arrow_ctor_var.map(|fn_var| {
+            // A constructor that keeps `this` in its `<this>` binding, and its arrow functions,
+            // call the superclass through the synthetic bindings of the constructor. The VM
+            // then also stores `this` in that binding, before the field initializers run.
+            let ctor_fn_var = self
+                .enclosing_derived_ctor()
+                .and_then(|b| b.derived_ctor_fn_var.clone());
+            let from_func = ctor_fn_var.map(|fn_var| {
                 let func = self.cur_mut().alloc_regs(2);
                 self.emit_load_lexical_var(func, &fn_var);
                 self.emit_load_lexical_var(func + 1, "<new.target>");
@@ -9909,13 +9889,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     }
                 }
                 emit_super_call(self, args_start, argc);
-            }
-            // Keep the `this` value for the arrow functions of the constructor.
-            if self
-                .enclosing_derived_ctor()
-                .is_some_and(|b| b.derived_ctor_fn_var.is_some())
-            {
-                self.emit_store_lexical_var("<this>", dst);
             }
             self.cur_mut().next_reg = save;
             return Ok(());

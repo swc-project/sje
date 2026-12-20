@@ -6081,9 +6081,13 @@ impl Vm {
             return Err(super_called_twice());
         }
         self.frames[ctor_frame].this_val = res_val;
-        // The search above found the frame by its rare data.
+        // The search above found the frame by its rare data. Local cell 0 of the constructor
+        // holds `this` for its arrow functions.
         if let Some(rare) = self.frame_rare_mut(ctor_frame) {
             rare.construct_val = res_val;
+            if let Some(&this_cell) = rare.local_cells.first() {
+                heap.set_upvalue(this_cell, res_val);
+            }
         }
         self.run_field_init(heap, fid, res_val)?;
         Ok(res_val)
