@@ -60,6 +60,57 @@ pub fn install_builtins(heap: &mut Heap) {
     // ECMA-262 defines every property of the built-in objects as non-enumerable.
     heap.make_all_props_non_enumerable();
     crate::wrapper::install_primitive_wrappers(heap);
+    install_array_unscopables(heap);
+}
+
+/// Installs `Array.prototype[@@unscopables]`: a null-prototype object whose
+/// own enumerable properties name the methods that a `with` statement does
+/// not bind. It runs after `make_all_props_non_enumerable`, because ECMA-262
+/// makes these properties enumerable.
+fn install_array_unscopables(heap: &mut Heap) {
+    let proto = heap.protos.array_proto;
+    let unscopables = heap.alloc_object_with_proto(None);
+    for name in [
+        "at",
+        "copyWithin",
+        "entries",
+        "fill",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "includes",
+        "keys",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "values",
+    ] {
+        let key = PropKey::Str(heap.intern(name));
+        let _ = heap.object_define_own_property(
+            unscopables,
+            key,
+            Some(JsValue::TRUE),
+            Some(true),
+            None,
+            None,
+            Some(true),
+            Some(true),
+        );
+    }
+    let unscopables_key = PropKey::Sym(heap.well_known_symbols.unscopables);
+    let _ = heap.object_define_own_property(
+        proto,
+        unscopables_key,
+        Some(JsValue::from_obj_id(unscopables)),
+        Some(false),
+        None,
+        None,
+        Some(false),
+        Some(true),
+    );
 }
 
 #[inline(always)]

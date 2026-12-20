@@ -6565,6 +6565,16 @@ mod tests {
             "Object.defineProperty(Array.prototype, 'map', { get() { return () => 'g'; } }); [1].map();",
         );
         assert_eq!(out, "g");
+
+        let out = run_js(
+            "const u = Array.prototype[Symbol.unscopables]; [Object.getPrototypeOf(u), Object.keys(u).length, u.flat, u.toSorted].join();",
+        );
+        assert_eq!(out, ",16,true,true");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables); [d.writable, d.enumerable, d.configurable].join();",
+        );
+        assert_eq!(out, "false,false,true");
     }
 
     #[test]
