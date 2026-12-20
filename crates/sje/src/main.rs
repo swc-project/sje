@@ -172,6 +172,15 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("compile" | "build")
+            if is_module
+                || positional.get(1).is_some_and(|path| {
+                    Path::new(path).extension().is_some_and(|ext| ext == "mjs")
+                }) =>
+        {
+            eprintln!("error: module input requires `sje run`. Compilation only supports scripts.");
+            ExitCode::FAILURE
+        }
         Some("compile") => match positional.get(1).copied() {
             Some(path) => {
                 let output = out_path.unwrap_or_else(|| format!("{path}c"));
@@ -386,6 +395,12 @@ fn run_file(path: &str, engine_mode: EngineMode, profile: bool, force_module: bo
     let t0 = Instant::now();
     let ext = Path::new(path).extension().and_then(|e| e.to_str());
     if ext == Some("sjec") {
+        if force_module {
+            eprintln!(
+                "error: `--module` requires JavaScript source. Bytecode only supports scripts."
+            );
+            return ExitCode::FAILURE;
+        }
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) => {

@@ -72,3 +72,38 @@ fn memory_only_imports() {
     vm.run_module(&mut heap, name).unwrap();
     assert_eq!(heap.captured_output(), ["Error"]);
 }
+
+#[test]
+fn module_artifacts() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("module_artifacts");
+    fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sje"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let reject = |args: &[&str]| {
+        let output = run(args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("module"));
+    };
+
+    let source = "console.log(this === undefined);";
+    fs::write(dir.join("input.js"), source).unwrap();
+    assert_eq!(run_module(&dir, source), "true\n");
+
+    reject(&["compile", "--module", "input.js", "-o", "out.sjec"]);
+    reject(&["compile", "main.mjs", "-o", "out.sjec"]);
+    reject(&["build", "--module", "input.js", "-o", "out"]);
+    reject(&["build", "main.mjs", "-o", "out"]);
+
+    assert!(
+        run(&["compile", "input.js", "-o", "script.sjec"])
+            .status
+            .success()
+    );
+    reject(&["run", "--module", "script.sjec"]);
+    assert_eq!(run(&["run", "script.sjec"]).stdout, b"false\n");
+}
