@@ -254,6 +254,17 @@ fn execute_module(
     }
 }
 
+fn report_unhandled_rejection(heap: &mut Heap) -> bool {
+    let Some(reason) = heap.take_unhandled_rejection() else {
+        return false;
+    };
+    eprintln!(
+        "Unhandled promise rejection: {}",
+        heap.value_to_string(reason)
+    );
+    true
+}
+
 fn execute_vm(
     script: Script<'_>,
     profile: bool,
@@ -263,9 +274,11 @@ fn execute_vm(
     frontend_ms: f64,
 ) -> ExitCode {
     let mut heap = Heap::new();
+    heap.track_rejections();
     let t_exec = Instant::now();
     let mut vm = script.prepare(&mut heap);
     match vm.run(&mut heap) {
+        Ok(_) if report_unhandled_rejection(&mut heap) => ExitCode::FAILURE,
         Ok(val) => {
             let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
             if print_eval && !val.is_undefined() {
@@ -297,6 +310,7 @@ fn execute_jit(
     frontend_ms: f64,
 ) -> ExitCode {
     let mut heap = Heap::new();
+    heap.track_rejections();
     let t_codegen = Instant::now();
     let engine = match AotEngine::compile(&script.module) {
         Ok(e) => e,
@@ -310,6 +324,7 @@ fn execute_jit(
     let t_exec = Instant::now();
     let mut vm = script.prepare(&mut heap);
     match engine.execute(&mut vm, &mut heap) {
+        Ok(_) if report_unhandled_rejection(&mut heap) => ExitCode::FAILURE,
         Ok(val) => {
             let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
             if print_eval && !val.is_undefined() {
@@ -352,9 +367,11 @@ fn run_source(
         };
         let frontend_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mut heap = Heap::new();
+        heap.track_rejections();
         let t_exec = Instant::now();
         let mut vm = Vm::new(module, &mut heap);
         return match vm.run_module(&mut heap, filename) {
+            Ok(_) if report_unhandled_rejection(&mut heap) => ExitCode::FAILURE,
             Ok(_) => {
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
                 if profile {

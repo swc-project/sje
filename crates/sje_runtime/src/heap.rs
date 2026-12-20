@@ -1845,6 +1845,8 @@ pub struct Heap {
     /// Whether the heap holds a deferred module namespace object. Property lookups skip
     /// the search for one on prototype chains while it is false.
     pub(crate) has_deferred_namespaces: bool,
+    /// A host can opt in to rejection reporting at its end-of-turn checkpoint.
+    pub(crate) unhandled_rejections: Option<FxHashSet<ObjId>>,
     /// FIFO microtask queue for Promises, `async`/`await`, and `queueMicrotask`.
     pub microtasks: VecDeque<Microtask>,
     /// Pending `Atomics.waitAsync` waiters awaiting `Atomics.notify` or timeout.
@@ -2154,6 +2156,7 @@ impl Heap {
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             has_deferred_namespaces: false,
+            unhandled_rejections: None,
             microtasks: VecDeque::new(),
             atomic_waiters: Vec::new(),
             captured_output: None,
@@ -6229,6 +6232,10 @@ impl Heap {
         for w in &self.atomic_waiters {
             worklist.push(JsValue::from_obj_id(w.buffer));
             worklist.push(JsValue::from_obj_id(w.promise));
+        }
+
+        if let Some(ids) = &self.unhandled_rejections {
+            worklist.extend(ids.iter().copied().map(JsValue::from_obj_id));
         }
 
         for mt in &self.microtasks {

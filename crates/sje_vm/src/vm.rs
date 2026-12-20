@@ -6177,6 +6177,7 @@ impl Vm {
                     // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
                     match heap.promise_resolve_value(self, awaited) {
                         Ok(pid) => {
+                            heap.handle_rejection(pid);
                             if let Err(e) = heap.drain_microtasks(self) {
                                 Err(e)
                             } else {

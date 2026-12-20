@@ -289,6 +289,9 @@ mod tests {
         assert!(cx.heap.gc_collections > 0);
         assert_eq!(cx.display(&result)?, "42");
 
+        let reject = cx.eval("x => Promise.reject(x)")?;
+        cx.call(&reject, std::slice::from_ref(&copy))?;
+
         let weak = cx.eval("x => new WeakRef(x)")?;
         let reference = cx.call(&weak, &[copy])?;
         cx.collect_garbage();
@@ -627,12 +630,19 @@ mod tests {
     #[test]
     fn rejections() -> Result<()> {
         let mut cx = context();
+        cx.track_rejections();
         let promise = cx.eval("Promise.reject({ code: 42 })")?;
         let Err(Error::Exception { value, .. }) = ready(cx.await_promise(&promise)) else {
             panic!()
         };
         let code = cx.get(&value, "code")?;
         assert_eq!(cx.read::<i32>(&code)?, 42);
+
+        ready(cx.run_jobs())?;
+        cx.eval("Promise.reject(42)")?;
+        cx.collect_garbage();
+        assert!(matches!(ready(cx.run_jobs()), Err(Error::Exception { .. })));
+        ready(cx.run_jobs())?;
 
         cx.register_async("fail", |_: i32| async { Err::<(), _>("offline") })?;
         let promise = cx.eval("fail(1).catch(e => e.message)")?;
