@@ -9836,6 +9836,21 @@ mod tests {
 
     #[test]
     fn delete_operator() {
+        let out = run_js("const o = {x: 1}; [delete o?.x, 'x' in o].join()");
+        assert_eq!(out, "true,false");
+
+        let out = run_js("let i = 0; [delete (null)?.[i++], i].join()");
+        assert_eq!(out, "true,0");
+
+        let out = run_js("const o = {a: {x: 1}}; delete o?.a.x; 'x' in o.a");
+        assert_eq!(out, "false");
+
+        let out = run_js("delete (null)?.a.x");
+        assert_eq!(out, "true");
+
+        let out = run_js("delete Object.freeze({x: 1})?.x");
+        assert_eq!(out, "false");
+
         let out =
             run_js("[delete Object.prototype, delete 'abc'.length, delete [].length].join();");
         assert_eq!(out, "false,false,false");
