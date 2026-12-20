@@ -1113,6 +1113,64 @@ mod tests {
     }
 
     #[test]
+    fn exotic_object_prototypes() {
+        let out = run_js(
+            "function g() {}\ng.x = 5; const o = Object.create(g); [Object.getPrototypeOf(o) === g, o.x, o.name, typeof o.call, g.isPrototypeOf(o)].join();",
+        );
+        assert_eq!(out, "true,5,g,function,true");
+
+        let out = run_js(
+            "const o = {};\nObject.setPrototypeOf(o, [7, 8]); [o[1], o.length, 1 in o, o.join('-'), Array.isArray(o)].join();",
+        );
+        assert_eq!(out, "8,2,true,7-8,false");
+
+        let out = run_js("const o = { __proto__: [4] };\n[o[0], o.length].join();");
+        assert_eq!(out, "4,1");
+
+        let out = run_js(
+            "const s = Symbol();\nfunction f() {}\nf[s] = 3; const o = Object.create(f); [o[s], s in o].join();",
+        );
+        assert_eq!(out, "3,true");
+
+        let out = run_js(
+            "const p = new Proxy({}, { get(t, k) { return 'trap:' + k; }, has() { return true; } });\nconst o = Object.create(p); [o.abc, 'zz' in o].join();",
+        );
+        assert_eq!(out, "trap:abc,true");
+
+        let out = run_js(
+            "const log = [];\nconst p = new Proxy({}, { set(t, k, v, r) { log.push(k, r === o); return true; } }); const o = Object.create(p); o.q = 1; [log.join(), o.hasOwnProperty('q')].join();",
+        );
+        assert_eq!(out, "q,true,false");
+
+        let out = run_js(
+            "const arr = [1];\nconst o = Object.create(arr); o[0] = 5; [arr[0], o[0], Object.getOwnPropertyNames(o).join('|')].join();",
+        );
+        assert_eq!(out, "1,5,0");
+
+        let out = run_js(
+            "let seen;\nfunction f() {}\nObject.defineProperty(f, 's', { set(v) { seen = v; } }); const o = Object.create(f); o.s = 4; [seen, o.hasOwnProperty('s')].join();",
+        );
+        assert_eq!(out, "4,false");
+
+        let out = run_strict_err("function f() {}\nObject.create(f).name = 'x'");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const o = Object.create([5, 6]);\no.k = 1; const ks = []; for (const k in o) ks.push(k); ks.join();",
+        );
+        assert_eq!(out, "k,0,1");
+
+        let out =
+            run_js("function f() {}\nconst o = Object.create(f); Reflect.setPrototypeOf(f, o);");
+        assert_eq!(out, "false");
+
+        let out = run_js_with_temp_root_gc(
+            "const o = Object.create([1, 2]);\nfor (let i = 0; i < 64; i++) ({ i }); o[1];",
+        );
+        assert_eq!(out, "2");
+    }
+
+    #[test]
     fn builtin_property_enumerability() {
         let desc = |target: &str, key: &str| {
             run_js(&format!(

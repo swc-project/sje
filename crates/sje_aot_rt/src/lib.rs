@@ -12,7 +12,7 @@ use std::slice;
 use sje_compiler::{FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET};
 use sje_runtime::{
     FastArrayView, FastObjectView, FnNameSlot, Heap, IC_UNINITIALIZED, JsClosure, JsError,
-    JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
+    JsInvoker, JsResult, NativeRootFrame, ObjProto, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
 use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc};
@@ -1486,12 +1486,12 @@ unsafe extern "C" fn sje_rt_for_in_has(
 unsafe extern "C" fn sje_rt_set_proto(ctx: *mut AotContext, obj: u64, proto: u64) {
     unsafe {
         let proto = v(proto);
-        if let Some(oid) = v(obj).as_obj_id() {
-            if let Some(pid) = proto.as_obj_id() {
-                (*ctx).heap().set_object_prototype(oid, Some(pid));
-            } else if proto.is_null() {
-                (*ctx).heap().set_object_prototype(oid, None);
-            }
+        if let Some(oid) = v(obj).as_obj_id()
+            && (proto.is_object_like() || proto.is_null())
+        {
+            (*ctx)
+                .heap()
+                .set_object_proto(oid, ObjProto::from_value(proto));
         }
     }
 }

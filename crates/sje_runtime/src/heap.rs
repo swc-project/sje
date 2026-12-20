@@ -911,6 +911,72 @@ pub struct ObjectRareData {
     pub overflow_slots: Option<Vec<JsValue>>,
 }
 
+/// The `[[Prototype]]` of a [`JsObject`]: `null`, an object handle (`ObjId`), or
+/// another object value, for example an array, a function, or a `Map`.
+///
+/// It is a NaN-boxed [`JsValue`], so the common `ObjId` case costs one tag check
+/// in [`Self::as_obj_id`], and a comparison with a known prototype is one integer
+/// comparison.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjProto(JsValue);
+
+impl ObjProto {
+    /// The `null` prototype.
+    pub const NULL: Self = Self(JsValue::NULL);
+
+    /// Returns the prototype `oid`.
+    #[inline(always)]
+    pub const fn from_obj_id(oid: ObjId) -> Self {
+        Self(JsValue::from_obj_id(oid))
+    }
+
+    /// Returns the prototype `oid`, or `null` for `None`.
+    #[inline(always)]
+    pub const fn from_option(oid: Option<ObjId>) -> Self {
+        match oid {
+            Some(oid) => Self::from_obj_id(oid),
+            None => Self::NULL,
+        }
+    }
+
+    /// Returns the prototype `value`, which must be `null` or an object.
+    /// Other values give a `null` prototype.
+    #[inline(always)]
+    pub const fn from_value(value: JsValue) -> Self {
+        if value.is_object_like() {
+            Self(value)
+        } else {
+            Self::NULL
+        }
+    }
+
+    /// Returns the prototype as a value: `null` or an object.
+    #[inline(always)]
+    pub const fn value(self) -> JsValue {
+        self.0
+    }
+
+    /// Returns the prototype when it is an `ObjId` object.
+    #[inline(always)]
+    pub const fn as_obj_id(self) -> Option<ObjId> {
+        self.0.as_obj_id()
+    }
+
+    /// Returns `true` for the `null` prototype.
+    #[inline(always)]
+    pub const fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Returns `true` when the prototype is an object that is not an `ObjId`
+    /// object, for example an array or a function.
+    #[inline(always)]
+    pub const fn is_non_obj_id(self) -> bool {
+        !self.0.is_null() && self.0.as_obj_id().is_none()
+    }
+}
+
 /// Bit flags packing object integrity and rare-data presence into one byte
 /// so [`JsObject::is_fast_shape`] compiles to a single `flags == 0` check.
 const OBJ_FLAG_NON_EXTENSIBLE: u8 = 1 << 0;
@@ -929,20 +995,24 @@ const OBJ_FLAGS_PROTO_SET_INTERCEPT: u8 = OBJ_FLAG_FROZEN | OBJ_FLAG_HAS_EXOTIC;
 /// `rare.overflow_slots`. `slots_ptr` always points to the active backing
 /// buffer (or `NonNull::dangling()` when empty/dictionary-mode) and stays
 /// synchronized with [`FastObjectView::slots`].
+///
+/// `#[repr(C)]` fixes the order of the fields. Property access benchmarks were
+/// faster with this order than with the order that the compiler selects.
 #[derive(Debug)]
+#[repr(C)]
 pub struct JsObject {
+    pub prototype: ObjProto,
     slots_ptr: *mut JsValue,
     pub rare: Option<Box<ObjectRareData>>,
-    pub prototype: Option<ObjId>,
     pub shape_id: u32,
     inline_block: u32,
-    slot_len: u8,
-    inline_cap: u8,
-    flags: u8,
     pub is_error: bool,
     /// `true` for an arguments object, which has the `Arguments` built-in tag
     /// in `Object.prototype.toString`.
     pub is_arguments: bool,
+    slot_len: u8,
+    inline_cap: u8,
+    flags: u8,
 }
 
 const _: () = {
@@ -952,7 +1022,7 @@ const _: () = {
 
 impl JsObject {
     #[inline(always)]
-    fn new_inline(prototype: Option<ObjId>, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
+    fn new_inline(prototype: ObjProto, inline_block: u32, slots_ptr: *mut JsValue) -> Self {
         Self::new_inline_with_shape(
             prototype,
             inline_block,
@@ -964,7 +1034,7 @@ impl JsObject {
 
     #[inline(always)]
     fn new_inline_with_shape(
-        prototype: Option<ObjId>,
+        prototype: ObjProto,
         inline_block: u32,
         slots_ptr: *mut JsValue,
         shape_id: u32,
@@ -985,7 +1055,7 @@ impl JsObject {
     }
 
     #[inline]
-    fn new_overflow(prototype: Option<ObjId>, cap: usize) -> Self {
+    fn new_overflow(prototype: ObjProto, cap: usize) -> Self {
         let mut rare = Box::new(ObjectRareData {
             overflow_slots: Some(Vec::with_capacity(cap)),
             ..Default::default()
@@ -1883,7 +1953,7 @@ impl Heap {
         let mut alloc_proto = |proto: Option<ObjId>| -> ObjId {
             let id = ObjId(objects.len() as u32);
             let (block_id, slots_ptr) = slot_pool.alloc_block();
-            let obj = JsObject::new_inline(proto, block_id, slots_ptr);
+            let obj = JsObject::new_inline(ObjProto::from_option(proto), block_id, slots_ptr);
             fast_objects.push(FastObjectView {
                 slots: slots_ptr.cast::<u64>(),
                 shape_id: obj.shape_id,
@@ -2927,6 +2997,12 @@ impl Heap {
     /// Allocates a new object with an explicit prototype.
     #[inline]
     pub fn alloc_object_with_proto(&mut self, prototype: Option<ObjId>) -> ObjId {
+        self.alloc_object_with_obj_proto(ObjProto::from_option(prototype))
+    }
+
+    /// Allocates a new object whose prototype is any object or `null`.
+    #[inline]
+    pub fn alloc_object_with_obj_proto(&mut self, prototype: ObjProto) -> ObjId {
         self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         let obj = JsObject::new_inline(prototype, block_id, slots_ptr);
@@ -2967,7 +3043,7 @@ impl Heap {
             core::ptr::copy_nonoverlapping(values.as_ptr(), slots_ptr, values.len());
         }
         let obj = JsObject::new_inline_with_shape(
-            prototype,
+            ObjProto::from_option(prototype),
             block_id,
             slots_ptr,
             shape_id,
@@ -3013,7 +3089,7 @@ impl Heap {
             }
         }
         let obj = JsObject::new_inline_with_shape(
-            Some(self.protos.object_proto),
+            ObjProto::from_obj_id(self.protos.object_proto),
             block_id,
             slots_ptr,
             shape_id,
@@ -3058,7 +3134,10 @@ impl Heap {
             {
                 may_intercept = true;
             }
-            cur = proto.prototype;
+            if proto.prototype.is_non_obj_id() {
+                return false;
+            }
+            cur = proto.prototype.as_obj_id();
         }
         if !may_intercept {
             return true;
@@ -3089,9 +3168,13 @@ impl Heap {
         self.charge_alloc::<JsObject>(0);
         let obj = if cap <= INLINE_SLOT_CAP {
             let (block_id, slots_ptr) = self.slot_pool.alloc_block();
-            JsObject::new_inline(Some(self.protos.object_proto), block_id, slots_ptr)
+            JsObject::new_inline(
+                ObjProto::from_obj_id(self.protos.object_proto),
+                block_id,
+                slots_ptr,
+            )
         } else {
-            JsObject::new_overflow(Some(self.protos.object_proto), cap)
+            JsObject::new_overflow(ObjProto::from_obj_id(self.protos.object_proto), cap)
         };
         let view = FastObjectView {
             slots: obj.slots_ptr_u64(),
@@ -3202,12 +3285,19 @@ impl Heap {
     /// Sets the `[[Prototype]]` of `obj_id`, a new object that user code cannot reach
     /// yet. No cache depends on its prototype, so no cache is invalidated.
     pub fn init_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
-        self.get_object_mut(obj_id).prototype = proto;
+        self.get_object_mut(obj_id).prototype = ObjProto::from_option(proto);
     }
 
     /// Updates `obj_id`'s `[[Prototype]]` link and invalidates prototype-set caches.
     #[inline]
     pub fn set_object_prototype(&mut self, obj_id: ObjId, proto: Option<ObjId>) {
+        self.set_object_proto(obj_id, ObjProto::from_option(proto));
+    }
+
+    /// Updates `obj_id`'s `[[Prototype]]` link to any object or `null` and
+    /// invalidates prototype-set caches.
+    #[inline]
+    pub fn set_object_proto(&mut self, obj_id: ObjId, proto: ObjProto) {
         self.get_object_mut(obj_id).prototype = proto;
         self.bump_proto_set_version();
     }
@@ -3270,7 +3360,7 @@ impl Heap {
     pub fn apply_fast_shape_transition(
         &mut self,
         id: ObjId,
-        expected_proto: Option<ObjId>,
+        expected_proto: ObjProto,
         from_shape: u32,
         to_shape: u32,
         value: JsValue,
@@ -3583,10 +3673,7 @@ impl Heap {
     /// traps, or `JsValue::NULL` when it has none or `value` is a primitive.
     pub fn ordinary_prototype_of(&self, value: JsValue) -> JsValue {
         if let Some(oid) = value.as_obj_id() {
-            return self
-                .get_object(oid)
-                .prototype
-                .map_or(JsValue::NULL, JsValue::from_obj_id);
+            return self.get_object(oid).prototype.value();
         }
         if value.is_callable() {
             return self
@@ -3925,7 +4012,10 @@ impl Heap {
             if let Some(value) = self.module_export_value(oid, key) {
                 return value.unwrap_or(JsValue::UNDEFINED);
             }
-            cur = obj.prototype;
+            cur = obj.prototype.as_obj_id();
+            if cur.is_none() && !obj.prototype.is_null() {
+                return self.get_inherited_raw_value(obj.prototype.value(), PropKey::Str(key));
+            }
             is_own = false;
         }
         JsValue::UNDEFINED
@@ -3941,9 +4031,102 @@ impl Heap {
             {
                 return val;
             }
-            cur = obj.prototype;
+            cur = obj.prototype.as_obj_id();
+            if cur.is_none() && !obj.prototype.is_null() {
+                return self.get_inherited_raw_value(obj.prototype.value(), PropKey::Sym(sym));
+            }
         }
         JsValue::UNDEFINED
+    }
+
+    /// Reads the property `key` of the object `proto` or its prototype chain
+    /// without running getters or Proxy traps. An accessor property gives its raw
+    /// slot value, and a missing property gives `undefined`.
+    #[cold]
+    pub(crate) fn get_inherited_raw_value(&self, proto: JsValue, key: PropKey) -> JsValue {
+        let mut cur = proto;
+        loop {
+            if let Some(oid) = cur.as_obj_id() {
+                return match key {
+                    PropKey::Str(s) => self.get_object_prop_slow(oid, s, None),
+                    PropKey::Sym(sym) => self.get_object_symbol_prop(oid, sym),
+                };
+            }
+            if !cur.is_object_like() {
+                return JsValue::UNDEFINED;
+            }
+            if let Some(value) = self.own_raw_value_val(cur, key) {
+                return value;
+            }
+            cur = self.ordinary_prototype_of(cur);
+        }
+    }
+
+    /// Returns `true` if the object `proto` or its prototype chain has the
+    /// property `key`, without running Proxy traps.
+    #[cold]
+    pub(crate) fn has_inherited_prop(&self, proto: JsValue, key: PropKey) -> bool {
+        let mut cur = proto;
+        loop {
+            if let Some(oid) = cur.as_obj_id() {
+                return match key {
+                    PropKey::Str(s) => self.has_object_prop(oid, s),
+                    PropKey::Sym(sym) => self.has_object_symbol_prop(oid, sym),
+                };
+            }
+            if !cur.is_object_like() {
+                return false;
+            }
+            if self.get_own_prop_attrs_val(cur, key).is_some() {
+                return true;
+            }
+            cur = self.ordinary_prototype_of(cur);
+        }
+    }
+
+    /// Returns the value of the own property `key` of the object `target` without
+    /// running getters or Proxy traps, or `None` when `target` has no such
+    /// property. An accessor property gives its raw slot value.
+    pub(crate) fn own_raw_value_val(&self, target: JsValue, key: PropKey) -> Option<JsValue> {
+        if let Some(oid) = target.as_obj_id() {
+            return self.get_own_raw_value(oid, key);
+        }
+        if let Some(aid) = target.as_arr_id() {
+            let arr = self.get_array(aid);
+            if let PropKey::Str(s) = key
+                && s == self.well_known.length
+            {
+                return Some(crate::ops::from_usize_len(arr.elements.len()));
+            }
+            if let Some(extra) = arr.extra_props
+                && let Some(value) = self.get_own_raw_value(extra, key)
+            {
+                return Some(value);
+            }
+            let PropKey::Str(s) = key else {
+                return None;
+            };
+            let idx = crate::proxy_reflect::parse_canonical_array_index(self.get_str(s))?;
+            return arr.elements.get(idx).copied().filter(|v| !v.is_empty());
+        }
+        if let PropKey::Str(s) = key {
+            if let Some(fid) = target.as_func_id()
+                && self.is_builtin_closure_prototype(fid, s)
+            {
+                let closure = self.get_closure(fid);
+                return closure
+                    .prototype_value
+                    .or(closure.prototype.map(JsValue::from_obj_id));
+            }
+            if self.is_builtin_fn_prop(target, s) {
+                return Some(self.builtin_fn_prop_value(target, s));
+            }
+        }
+        let extra = match target.as_func_id() {
+            Some(fid) => self.get_closure(fid).extra_props,
+            None => self.aux_extra_props(target),
+        };
+        extra.and_then(|extra| self.get_own_raw_value(extra, key))
     }
 
     /// Returns `true` if `obj_id` has an own symbol property `sym`.
@@ -3961,7 +4144,11 @@ impl Heap {
             if self.has_own_object_symbol_prop(oid, sym) {
                 return true;
             }
-            cur = self.get_object(oid).prototype;
+            let proto = self.get_object(oid).prototype;
+            cur = proto.as_obj_id();
+            if cur.is_none() && !proto.is_null() {
+                return self.has_inherited_prop(proto.value(), PropKey::Sym(sym));
+            }
         }
         false
     }
@@ -4126,6 +4313,9 @@ impl Heap {
     ///
     /// For an index property of a String exotic object, the returned value is
     /// `undefined`; use [`Self::string_wrapper_index_value`] to read it.
+    ///
+    /// The walk stops at a prototype that is not an `ObjId` object; see
+    /// [`ObjProto::is_non_obj_id`].
     pub fn lookup_prop_in_chain(
         &self,
         obj_id: ObjId,
@@ -4167,7 +4357,7 @@ impl Heap {
                 }
                 return Some((oid, attrs, val));
             }
-            cur = obj.prototype;
+            cur = obj.prototype.as_obj_id();
         }
         None
     }
@@ -4936,6 +5126,40 @@ impl Heap {
         self.is_module_export(obj_id, key)
     }
 
+    /// Returns whether `obj_id` or a prototype in its chain has `key`, or
+    /// `Err(proto)` when the walk reaches `proto` before it finds `key`: a Proxy or
+    /// an object that is not an `ObjId` object, which has its own
+    /// `[[HasProperty]]`.
+    pub(crate) fn has_object_prop_until(
+        &self,
+        obj_id: ObjId,
+        key: PropKey,
+    ) -> Result<bool, ObjProto> {
+        let mut oid = obj_id;
+        loop {
+            let obj = self.get_object(oid);
+            if obj.has_exotic()
+                && oid != obj_id
+                && matches!(obj.exotic(), Some(ExoticObject::Proxy(_)))
+            {
+                return Err(ObjProto::from_obj_id(oid));
+            }
+            let has_own = match key {
+                PropKey::Str(s) => self.has_own_object_prop(oid, s),
+                PropKey::Sym(sym) => self.has_own_object_symbol_prop(oid, sym),
+            };
+            if has_own {
+                return Ok(true);
+            }
+            let proto = obj.prototype;
+            match proto.as_obj_id() {
+                Some(pid) => oid = pid,
+                None if proto.is_null() => return Ok(false),
+                None => return Err(proto),
+            }
+        }
+    }
+
     /// Returns `true` if `obj_id` or any prototype in its chain has `key`.
     pub fn has_object_prop(&self, obj_id: ObjId, key: StrId) -> bool {
         let mut cur = Some(obj_id);
@@ -4943,7 +5167,11 @@ impl Heap {
             if self.has_own_object_prop(oid, key) {
                 return true;
             }
-            cur = self.get_object(oid).prototype;
+            let proto = self.get_object(oid).prototype;
+            cur = proto.as_obj_id();
+            if cur.is_none() && !proto.is_null() {
+                return self.has_inherited_prop(proto.value(), PropKey::Str(key));
+            }
         }
         false
     }
@@ -5883,8 +6111,8 @@ impl Heap {
                         continue;
                     }
                     if let Some(obj) = &self.objects[oid.index()] {
-                        if let Some(proto) = obj.prototype {
-                            worklist.push(JsValue::from_obj_id(proto));
+                        if !obj.prototype.is_null() {
+                            worklist.push(obj.prototype.value());
                         }
                         worklist.extend(obj.slots().iter().copied());
                         if let Some(rare) = obj.rare() {

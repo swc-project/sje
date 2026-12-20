@@ -3763,7 +3763,7 @@ impl Heap {
         let proto = self.protos.regexp_proto;
         let pristine = &self.regexp_pristine;
         let (shape, last_index_slot) = pristine.instance_shape?;
-        if obj.prototype != Some(proto)
+        if obj.prototype != crate::heap::ObjProto::from_obj_id(proto)
             || obj.shape_id != shape
             || obj.dict().is_some()
             || !obj.get_slot(last_index_slot).is_number()

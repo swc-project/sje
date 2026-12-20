@@ -7,7 +7,7 @@ use sje_value::{ArrId, FuncId, JsValue, ObjId, StrId, format_js_number};
 use crate::{
     error::{JsError, JsResult},
     exotic::ExoticObject,
-    heap::{FnNameSlot, Heap, JsInvoker, NativeCallSlots, PropAttrs, PropKey, PropKind},
+    heap::{FnNameSlot, Heap, JsInvoker, NativeCallSlots, ObjProto, PropAttrs, PropKey, PropKind},
 };
 
 /// The kind of a class element that [`Heap::define_method_property`] defines.
@@ -125,7 +125,7 @@ impl Heap {
         Ok(Some(trap))
     }
 
-    fn prop_key_to_js(&self, key: PropKey) -> JsValue {
+    pub(crate) fn prop_key_to_js(&self, key: PropKey) -> JsValue {
         match key {
             PropKey::Str(s) => JsValue::from_str_id(s),
             PropKey::Sym(s) => JsValue::from_sym_id(s),
@@ -839,7 +839,7 @@ impl Heap {
         self.get_closure_mut(fid).name = name;
     }
 
-    fn aux_extra_props(&self, target: JsValue) -> Option<ObjId> {
+    pub(crate) fn aux_extra_props(&self, target: JsValue) -> Option<ObjId> {
         if let Some(mid) = target.as_map_id() {
             return self.get_map(mid).extra_props;
         }
@@ -2133,7 +2133,7 @@ impl Heap {
         if self.is_proxy_obj(oid) {
             return self.proxy_set_prototype_of(invoker, oid, proto);
         }
-        let new_proto = proto.as_obj_id();
+        let new_proto = ObjProto::from_value(proto);
         let obj = self.get_object(oid);
         if obj.prototype == new_proto {
             return Ok(true);
@@ -2145,15 +2145,20 @@ impl Heap {
         if !obj.is_extensible() || obj.is_sealed() || obj.is_frozen() {
             return Ok(false);
         }
-        // Cycle check
-        let mut cur = new_proto;
-        while let Some(p) = cur {
-            if p == oid {
+        // Reject a cycle. The walk stops at a Proxy, whose prototype is not known
+        // without running its trap (ECMA-262 OrdinarySetPrototypeOf).
+        let target = JsValue::from_obj_id(oid);
+        let mut cur = proto;
+        while !cur.is_null() {
+            if cur == target {
                 return Ok(false);
             }
-            cur = self.get_object(p).prototype;
+            if cur.as_obj_id().is_some_and(|oid| self.is_proxy_obj(oid)) {
+                break;
+            }
+            cur = self.ordinary_prototype_of(cur);
         }
-        self.set_object_prototype(oid, new_proto);
+        self.set_object_proto(oid, new_proto);
         Ok(true)
     }
 

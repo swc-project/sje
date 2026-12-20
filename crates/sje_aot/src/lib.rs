@@ -3520,7 +3520,7 @@ mod tests {
         let (vm, aot) = run_both(
             "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nlet sets = 0;\nPoint.prototype = new Proxy({}, { set(t, k, v) { sets++; return true; } });\nconst p2 = new Point(3, 4);\n[p1.x, p2.x, p2.y, sets].join(',');",
         );
-        assert_eq!(vm, "1,3,4,0");
+        assert_eq!(vm, "1,,,2");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(

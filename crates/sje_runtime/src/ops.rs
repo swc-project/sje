@@ -422,7 +422,12 @@ impl Heap {
                     .is_none_or(|attrs| matches!(attrs.kind, crate::heap::PropKind::Data { .. }));
                 return if is_data { value.as_str_id() } else { None };
             }
-            cur = obj.prototype;
+            if obj.prototype.is_non_obj_id() {
+                return self
+                    .get_inherited_raw_value(obj.prototype.value(), PropKey::Sym(sym))
+                    .as_str_id();
+            }
+            cur = obj.prototype.as_obj_id();
         }
         None
     }
@@ -444,12 +449,12 @@ impl Heap {
         if self.is_branded_error(oid) {
             return true;
         }
-        let mut cur = self.get_object(oid).prototype;
+        let mut cur = self.get_object(oid).prototype.as_obj_id();
         while let Some(p) = cur {
             if p == self.protos.error_proto {
                 return true;
             }
-            cur = self.get_object(p).prototype;
+            cur = self.get_object(p).prototype.as_obj_id();
         }
         false
     }
@@ -1321,6 +1326,18 @@ impl Heap {
         self.get_prop_key_invoker(&mut NoopInvoker, target, PropKey::Str(key))
     }
 
+    /// Returns `true` when the exotic object `oid` has its own `[[Get]]`: it is a
+    /// Proxy or a typed array.
+    #[cold]
+    pub(crate) fn has_exotic_get(&self, oid: ObjId) -> bool {
+        matches!(
+            self.get_object(oid).exotic(),
+            Some(
+                crate::exotic::ExoticObject::Proxy(_) | crate::exotic::ExoticObject::TypedArray(_)
+            )
+        )
+    }
+
     fn get_object_prop_invoker(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -1389,25 +1406,63 @@ impl Heap {
                 }
                 return Ok(val);
             }
-            if let PropKey::Str(key) = pkey
-                && obj.has_exotic()
-            {
-                self.module_namespace_evaluate(invoker, oid, Some(pkey))?;
-                if let Some(val) = self.module_export_get(oid, key)? {
+            let mut next = obj.prototype;
+            if obj.has_exotic() {
+                if let Some(val) = self.get_exotic_missing(invoker, oid, pkey, receiver, is_own)? {
                     return Ok(val);
                 }
+                // Evaluating a deferred module namespace runs module code.
+                next = self.get_object(oid).prototype;
             }
-            let obj = self.get_object(oid);
-            let next = obj.prototype;
-            if obj.has_exotic()
-                && let Some(val) = self.string_wrapper_index_value(oid, pkey)
-            {
-                return Ok(val);
+            cur = next.as_obj_id();
+            if cur.is_none() && !next.is_null() {
+                return self.get_from_proto(invoker, next.value(), pkey, receiver);
             }
-            cur = next;
             is_own = false;
         }
         Ok(JsValue::UNDEFINED)
+    }
+
+    /// Reads `pkey` of the exotic object `oid` when its shape has no such property:
+    /// an export of a module namespace, an index of a String object, or, when `oid`
+    /// is a prototype (`is_own` is `false`), the result of its own `[[Get]]`.
+    /// Returns `None` when the walk must continue with the prototype of `oid`.
+    #[cold]
+    #[inline(never)]
+    fn get_exotic_missing(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        oid: ObjId,
+        pkey: PropKey,
+        receiver: JsValue,
+        is_own: bool,
+    ) -> JsResult<Option<JsValue>> {
+        if !is_own && self.has_exotic_get(oid) {
+            return self
+                .get_object_prop_invoker(invoker, oid, receiver, pkey, None)
+                .map(Some);
+        }
+        if let PropKey::Str(key) = pkey {
+            self.module_namespace_evaluate(invoker, oid, Some(pkey))?;
+            if let Some(val) = self.module_export_get(oid, key)? {
+                return Ok(Some(val));
+            }
+        }
+        Ok(self.string_wrapper_index_value(oid, pkey))
+    }
+
+    /// Runs `[[Get]]` of `proto`, a prototype whose `[[Get]]` is not ordinary or
+    /// that is not an `ObjId` object, as OrdinaryGet does for the parent.
+    #[cold]
+    #[inline(never)]
+    fn get_from_proto(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        proto: JsValue,
+        pkey: PropKey,
+        receiver: JsValue,
+    ) -> JsResult<JsValue> {
+        self.get_prop_key_with_receiver_invoker(invoker, proto, pkey, receiver)
     }
 
     /// Property read with accessor getter support (without inline cache).
@@ -2075,7 +2130,7 @@ impl Heap {
                 let first_proto = obj.prototype;
                 let mut cur = first_proto;
                 let mut proto_needs_check = false;
-                while let Some(pid) = cur {
+                while let Some(pid) = cur.as_obj_id() {
                     let p = self.get_object(pid);
                     if p.may_intercept_proto_set_of(pkey) {
                         proto_needs_check = true;
@@ -2083,20 +2138,14 @@ impl Heap {
                     }
                     cur = p.prototype;
                 }
-                if proto_needs_check
-                    && let Some(pid) = first_proto
-                    && self.typed_array_index_in_chain(pid, key)
-                {
-                    return self.ordinary_set(
-                        invoker,
-                        JsValue::from_obj_id(pid),
-                        pkey,
-                        value,
-                        receiver,
-                    );
+                // The walk also stops at a prototype that is not an `ObjId` object.
+                proto_needs_check |= !cur.is_null();
+                if proto_needs_check && self.proto_chain_has_exotic_set(first_proto) {
+                    // OrdinarySet calls `[[Set]]` of the parent, which can be any object.
+                    return self.set_via_proto(invoker, first_proto, pkey, value, receiver);
                 }
                 if proto_needs_check
-                    && let Some(pid) = first_proto
+                    && let Some(pid) = first_proto.as_obj_id()
                     && let Some((_, attrs, _)) = self.lookup_prop_in_chain(pid, pkey)
                 {
                     match attrs.kind {
@@ -2140,14 +2189,16 @@ impl Heap {
         {
             return self.typed_array_set_canonical_index(invoker, obj_id, num, value);
         }
-        if let PropKey::Str(key) = pkey
-            && let Some(pid) = self.get_object(obj_id).prototype
-            && self.typed_array_index_in_chain(pid, key)
-        {
-            return self.ordinary_set(invoker, JsValue::from_obj_id(obj_id), pkey, value, receiver);
-        }
         // Check own or inherited property descriptor (for accessors or non-writable data props).
-        if let Some((owner, attrs, _)) = self.lookup_prop_in_chain(obj_id, pkey) {
+        let found = self.lookup_prop_in_chain(obj_id, pkey);
+        if found.is_none_or(|(owner, ..)| owner != obj_id) {
+            let proto = self.get_object(obj_id).prototype;
+            if self.proto_chain_has_exotic_set(proto) {
+                // OrdinarySet calls `[[Set]]` of the parent, which can be any object.
+                return self.set_via_proto(invoker, proto, pkey, value, receiver);
+            }
+        }
+        if let Some((owner, attrs, _)) = found {
             match attrs.kind {
                 PropKind::Accessor { set, .. } => {
                     if !self.is_callable_val(set) {
@@ -2175,19 +2226,36 @@ impl Heap {
         })
     }
 
-    /// Returns whether the prototype chain that starts at `proto` holds a
-    /// `TypedArray` and `key` is a canonical numeric string. The exotic `[[Set]]` of
-    /// that `TypedArray` then handles a write of `key` that reaches it.
-    fn typed_array_index_in_chain(&self, proto: ObjId, key: StrId) -> bool {
-        let mut cur = Some(proto);
-        while let Some(pid) = cur {
+    /// Runs `[[Set]]` of `proto`, a prototype whose `[[Set]]` is not ordinary or that
+    /// is not an `ObjId` object, as OrdinarySet does for the parent.
+    #[cold]
+    #[inline(never)]
+    fn set_via_proto(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        proto: crate::heap::ObjProto,
+        pkey: PropKey,
+        value: JsValue,
+        receiver: JsValue,
+    ) -> JsResult<bool> {
+        self.ordinary_set(invoker, proto.value(), pkey, value, receiver)
+    }
+
+    /// Returns `true` when the prototype chain that starts at `proto` has an object
+    /// whose `[[Set]]` is not ordinary or that is not an `ObjId` object, so a write
+    /// of an inherited property must go through [`Heap::ordinary_set`].
+    #[cold]
+    #[inline(never)]
+    fn proto_chain_has_exotic_set(&self, proto: crate::heap::ObjProto) -> bool {
+        let mut cur = proto;
+        while let Some(pid) = cur.as_obj_id() {
             let p = self.get_object(pid);
-            if matches!(p.exotic(), Some(crate::exotic::ExoticObject::TypedArray(_))) {
-                return crate::binary::canonical_numeric_index_string(self.get_str(key)).is_some();
+            if p.has_exotic() && self.has_exotic_get(pid) {
+                return true;
             }
             cur = p.prototype;
         }
-        false
+        !cur.is_null()
     }
 
     /// Unified property write for string or symbol keys with accessor setter support.
@@ -2474,14 +2542,25 @@ impl Heap {
         let mut may_intercept = false;
         while let Some(pid) = cur {
             let proto = self.get_object(pid);
-            if proto.may_intercept_proto_set_of(pkey) {
+            if proto.may_intercept_proto_set_of(pkey) || proto.prototype.is_non_obj_id() {
                 may_intercept = true;
                 break;
             }
-            cur = proto.prototype;
+            cur = proto.prototype.as_obj_id();
         }
         if !may_intercept {
             return Ok(None);
+        }
+        if self.proto_chain_has_exotic_set(crate::heap::ObjProto::from_obj_id(function_proto)) {
+            return self
+                .ordinary_set(
+                    invoker,
+                    JsValue::from_obj_id(function_proto),
+                    pkey,
+                    value,
+                    receiver,
+                )
+                .map(Some);
         }
         let Some((_, attrs, _)) = self.lookup_prop_in_chain(function_proto, pkey) else {
             return Ok(None);
@@ -2677,6 +2756,38 @@ impl Heap {
         self.has_property_invoker(&mut crate::heap::NoopInvoker, target, key)
     }
 
+    /// Evaluates `key in target` for the object `oid`, which is not a Proxy. A Proxy
+    /// on its prototype chain runs its `has` trap.
+    #[inline]
+    fn object_has_property(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        oid: ObjId,
+        pkey: PropKey,
+    ) -> JsResult<bool> {
+        match self.has_object_prop_until(oid, pkey) {
+            Ok(has) => Ok(has),
+            Err(proto) => self.has_property_of_proto(invoker, proto, pkey),
+        }
+    }
+
+    /// Runs `[[HasProperty]]` of `proto`, a Proxy or an object that is not an
+    /// `ObjId` object, as OrdinaryHasProperty does for the parent.
+    #[cold]
+    #[inline(never)]
+    fn has_property_of_proto(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        proto: crate::heap::ObjProto,
+        pkey: PropKey,
+    ) -> JsResult<bool> {
+        if let Some(pid) = proto.as_obj_id() {
+            return self.proxy_has(invoker, pid, pkey);
+        }
+        let key = self.prop_key_to_js(pkey);
+        self.ordinary_has_property(invoker, proto.value(), key)
+    }
+
     /// Evaluates `key in target` for a `target` that is not a Proxy. `key` is a
     /// primitive.
     fn ordinary_has_property(
@@ -2692,7 +2803,7 @@ impl Heap {
         }
         if let Some(sym) = key.as_sym_id() {
             if let Some(oid) = target.as_obj_id() {
-                return Ok(self.has_object_symbol_prop(oid, sym));
+                return self.object_has_property(invoker, oid, PropKey::Sym(sym));
             }
             if let Some(aid) = target.as_arr_id() {
                 if let Some(extra) = self.get_array(aid).extra_props
@@ -2780,7 +2891,7 @@ impl Heap {
                 return Ok(crate::binary::valid_integer_index(num, len).is_some());
             }
             self.module_namespace_evaluate_chain(invoker, oid, key_id)?;
-            return Ok(self.has_object_prop(oid, key_id));
+            return self.object_has_property(invoker, oid, PropKey::Str(key_id));
         }
         if let Some(aid) = target.as_arr_id() {
             if key_id == self.well_known.length {

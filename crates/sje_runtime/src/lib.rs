@@ -41,8 +41,8 @@ pub use global_env::{GlobalDeclarationNames, GlobalLexical};
 pub use heap::{
     BuiltinPrototypes, FastArrayView, FastObjectView, FnNameSlot, GeneratorKind, Heap, JsArray,
     JsClosure, JsErrorObj, JsInvoker, JsMap, JsObject, JsSet, JsString, JsSymbol, NativeCallSlots,
-    NativeFn, NativeFnEntry, NativeRootFrame, NoopInvoker, ObjectRareData, PrivateSlot, PropAttrs,
-    PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
+    NativeFn, NativeFnEntry, NativeRootFrame, NoopInvoker, ObjProto, ObjectRareData, PrivateSlot,
+    PropAttrs, PropKey, PropKind, UpvalueCell, UpvalueId, WellKnownStrings, WellKnownSymbols,
 };
 pub use limits::{CancellationToken, ExecutionLimits, TerminationReason};
 pub use module_namespace::{DeferredNamespace, ModuleBinding, ModuleNamespaceState};
