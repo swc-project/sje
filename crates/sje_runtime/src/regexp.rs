@@ -271,10 +271,10 @@ struct CachedUtf16 {
 #[derive(Debug)]
 struct CachedUnicode {
     str_id: StrId,
-    table: Vec<(u32, char)>,
+    table: Vec<(u32, u32)>,
 }
 
-/// Cached UTF-16 code units and `u`/`v`-mode `(u16_offset, char)` table for one non-ASCII string.
+/// Cached UTF-16 code units and `u`/`v`-mode `(u16_offset, code_point)` table for one non-ASCII string.
 #[derive(Debug, Default)]
 pub(crate) struct RegExpInputCache {
     utf16: Option<CachedUtf16>,
@@ -347,30 +347,14 @@ fn build_utf16_units(raw: &str) -> (Vec<u16>, bool) {
     (units, has_surrogates)
 }
 
-fn build_unicode_table(raw: &str) -> Vec<(u32, char)> {
-    let bytes = raw.as_bytes();
-    assert!(bytes.len() <= u32::MAX as usize);
-    let mut table = Vec::with_capacity(bytes.len());
-    let mut u16_pos = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let run = ascii_prefix_len(&bytes[i..]);
-        if run > 0 {
-            let base = u16_pos;
-            table.extend(
-                bytes[i..i + run]
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &b)| ((base + k) as u32, b as char)),
-            );
-            u16_pos += run;
-            i += run;
-            continue;
-        }
-        let ch = raw[i..].chars().next().unwrap();
-        table.push((u16_pos as u32, ch));
-        u16_pos += ch.len_utf16();
-        i += ch.len_utf8();
+fn build_unicode_table(units: &[u16]) -> Vec<(u32, u32)> {
+    assert!(units.len() <= u32::MAX as usize);
+    let mut table = Vec::with_capacity(units.len());
+    let mut offset = 0u32;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let point = decoded.map_or_else(|err| u32::from(err.unpaired_surrogate()), u32::from);
+        table.push((offset, point));
+        offset += if point > 0xffff { 2 } else { 1 };
     }
     table
 }
@@ -405,7 +389,12 @@ fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool
         {
             return;
         }
-        let table = build_unicode_table(heap.get_str(input_sid));
+        let utf16 = heap
+            .regexp_input_cache
+            .utf16
+            .as_ref()
+            .expect("utf16 cache populated");
+        let table = build_unicode_table(&utf16.units);
         heap.regexp_input_cache.unicode = Some(CachedUnicode {
             str_id: input_sid,
             table,
@@ -483,7 +472,7 @@ struct Utf16Input<'a> {
     raw: &'a str,
     is_ascii: bool,
     units: Option<&'a [u16]>,
-    unicode: Option<&'a [(u32, char)]>,
+    unicode: Option<&'a [(u32, u32)]>,
     u16_len: usize,
 }
 
@@ -596,7 +585,7 @@ impl CompiledRegExp {
             let (units, has_surrogates) = build_utf16_units(input);
             units_buf = units;
             let unicode = if need_unicode && has_surrogates {
-                unicode_buf = build_unicode_table(input);
+                unicode_buf = build_unicode_table(&units_buf);
                 Some(unicode_buf.as_slice())
             } else {
                 None
@@ -1760,7 +1749,7 @@ impl Parser {
 enum InputChars<'a> {
     Ascii(&'a [u8]),
     Utf16(&'a [u16]),
-    Unicode(&'a [(u32, char)]),
+    Unicode(&'a [(u32, u32)]),
 }
 
 impl<'a> InputChars<'a> {
@@ -1778,7 +1767,7 @@ impl<'a> InputChars<'a> {
         match self {
             Self::Ascii(b) => b[idx] as u32,
             Self::Utf16(u) => u[idx] as u32,
-            Self::Unicode(v) => v[idx].1 as u32,
+            Self::Unicode(v) => v[idx].1,
         }
     }
 
