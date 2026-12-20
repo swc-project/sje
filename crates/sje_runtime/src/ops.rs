@@ -1386,11 +1386,7 @@ impl Heap {
             }
             if let PropKey::Str(key) = pkey
                 && obj.has_exotic()
-                && matches!(
-                    obj.exotic(),
-                    Some(crate::exotic::ExoticObject::ModuleNamespace(_))
-                )
-                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
+                && let Some(val) = self.module_export_get(oid, key)?
             {
                 return Ok(val);
             }
@@ -2080,6 +2076,10 @@ impl Heap {
         }
         if self.is_proxy_obj(obj_id) {
             return self.proxy_set(invoker, obj_id, pkey, value, receiver);
+        }
+        if self.is_module_namespace(obj_id) {
+            // `[[Set]]` of a module namespace object always fails.
+            return Ok(false);
         }
         if let PropKey::Str(key) = pkey
             && matches!(

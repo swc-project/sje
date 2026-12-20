@@ -489,6 +489,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::NewRegExp { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
+            | Instr::DynamicImportSource { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
             | Instr::ReexportBinding { .. }
@@ -8849,6 +8850,7 @@ fn lower_function(
             | Instr::NewRegExp { .. }
             | Instr::ImportModule { .. }
             | Instr::DynamicImport { .. }
+            | Instr::DynamicImportSource { .. }
             | Instr::LoadImportMeta { .. }
             | Instr::ExportBinding { .. }
             | Instr::ReexportBinding { .. }

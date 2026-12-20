@@ -44,6 +44,12 @@ pub trait JsInvoker {
         args: &[JsValue],
     ) -> JsResult<JsValue>;
 
+    /// Returns whether the code of the closure `fid` is strict mode code, or
+    /// `None` when the engine does not record it.
+    fn closure_is_strict(&self, _heap: &Heap, _fid: FuncId) -> Option<bool> {
+        None
+    }
+
     fn eval_source(&mut self, _heap: &mut Heap, _source: &str) -> JsResult<JsValue> {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",
@@ -3786,10 +3792,8 @@ impl Heap {
                 }
                 return obj.get_slot(slot as usize);
             }
-            if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
-                && let Some(val) = self.resolve_module_ns_forwarded_prop(oid, key)
-            {
-                return val;
+            if let Some(value) = self.module_export_value(oid, key) {
+                return value.unwrap_or(JsValue::UNDEFINED);
             }
             cur = obj.prototype;
             is_own = false;
@@ -3945,6 +3949,11 @@ impl Heap {
     pub fn get_own_prop_attrs(&self, obj_id: ObjId, key: PropKey) -> Option<PropAttrs> {
         if self.string_wrapper_index(obj_id, key).is_some() {
             return Some(Self::string_index_attrs());
+        }
+        if let PropKey::Str(s) = key
+            && self.is_module_namespace(obj_id)
+        {
+            return self.module_namespace_attrs(obj_id, s);
         }
         let has = match key {
             PropKey::Str(s) => self.has_own_object_prop(obj_id, s),
@@ -4603,11 +4612,7 @@ impl Heap {
                     .lookup_slot(obj.shape_id, s)
                     .map(|slot| obj.get_slot(slot as usize))
             }
-            .or_else(|| {
-                matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
-                    .then(|| self.resolve_module_ns_forwarded_prop(obj_id, s))
-                    .flatten()
-            }),
+            .or_else(|| self.module_export_value(obj_id, s).flatten()),
             PropKey::Sym(sym) => obj
                 .rare()
                 .and_then(|r| r.symbol_props.as_ref())
@@ -4746,8 +4751,7 @@ impl Heap {
         if has_local {
             return true;
         }
-        matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_)))
-            && self.resolve_module_ns_forwarded_prop(obj_id, key).is_some()
+        self.is_module_export(obj_id, key)
     }
 
     /// Returns `true` if `obj_id` or any prototype in its chain has `key`.
@@ -4924,6 +4928,10 @@ impl Heap {
         if !self.has_own_object_prop(obj_id, key) {
             return true;
         }
+        if self.is_module_namespace(obj_id) {
+            // An export of a module namespace object is not configurable.
+            return false;
+        }
         if self
             .string_wrapper_index(obj_id, PropKey::Str(key))
             .is_some()
@@ -4977,9 +4985,7 @@ impl Heap {
     pub fn object_own_all_keys(&self, obj_id: ObjId) -> Vec<StrId> {
         let obj = self.get_object(obj_id);
         if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
-            let mut keys = Vec::new();
-            self.collect_module_ns_keys(obj_id, &mut keys);
-            return keys;
+            return self.module_export_names(obj_id).to_vec();
         }
         if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
             order.clone()
@@ -5111,6 +5117,26 @@ impl Heap {
         id
     }
 
+    /// Whether a private element can be added to `target` (ECMA-262 PrivateFieldAdd and
+    /// PrivateMethodOrAccessorAdd: the object must be extensible). A Proxy counts as
+    /// extensible, so that this check never runs user code.
+    fn can_add_private_element(&self, target: JsValue) -> bool {
+        if let Some(oid) = target.as_obj_id() {
+            let obj = self.get_object(oid);
+            return matches!(obj.exotic(), Some(ExoticObject::Proxy(_))) || obj.is_extensible();
+        }
+        if let Some(aid) = target.as_arr_id() {
+            return self.get_array(aid).extensible;
+        }
+        if let Some(fid) = target.as_func_id() {
+            return self
+                .get_closure(fid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        true
+    }
+
     /// Defines a private field or method on `target`.
     pub fn define_private_slot(
         &mut self,
@@ -5118,6 +5144,7 @@ impl Heap {
         slot_id: u64,
         slot: PrivateSlot,
     ) -> JsResult<()> {
+        let can_add = self.can_add_private_element(target);
         let Some(oid) = self.private_storage_obj(target, true) else {
             return Err(crate::error::JsError::type_error(
                 "Cannot define private member on primitive value",
@@ -5133,11 +5160,20 @@ impl Heap {
                 "Cannot declare same private member twice",
             ));
         }
+        if !can_add {
+            return Err(crate::error::JsError::type_error(
+                "Cannot define private member on non-extensible object",
+            ));
+        }
         map.insert(slot_id, slot);
         Ok(())
     }
 
-    /// Defines or merges a private getter/setter accessor on `target`.
+    /// Defines a private getter or setter on `target`, merging it with the other half of
+    /// the same accessor when that half is already defined.
+    ///
+    /// Throws a `TypeError` when `target` already has this half, for example when the
+    /// constructor runs twice on the same object through a return override.
     pub fn define_private_accessor(
         &mut self,
         target: JsValue,
@@ -5145,6 +5181,7 @@ impl Heap {
         func: JsValue,
         is_setter: bool,
     ) -> JsResult<()> {
+        let can_add = self.can_add_private_element(target);
         let Some(oid) = self.private_storage_obj(target, true) else {
             return Err(crate::error::JsError::type_error(
                 "Cannot define private accessor on primitive value",
@@ -5156,8 +5193,22 @@ impl Heap {
             .private_fields
             .get_or_insert_with(FxHashMap::default);
         let (mut get, mut set) = match map.get(&slot_id).copied() {
-            Some(PrivateSlot::Accessor { get, set }) => (get, set),
-            _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+            None if !can_add => {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot define private member on non-extensible object",
+                ));
+            }
+            None => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+            Some(PrivateSlot::Accessor { get, set })
+                if !(if is_setter { set } else { get }).is_callable() =>
+            {
+                (get, set)
+            }
+            Some(_) => {
+                return Err(crate::error::JsError::type_error(
+                    "Cannot declare same private member twice",
+                ));
+            }
         };
         if is_setter {
             set = func;
@@ -5265,152 +5316,6 @@ impl Heap {
         self.sync_object_view(id);
         self.bump_proto_set_version();
         id
-    }
-
-    /// Allocates a new ES Module Namespace exotic object with `Symbol.toStringTag = "Module"`.
-    pub fn alloc_module_namespace(&mut self) -> ObjId {
-        let ns = self.alloc_exotic_object(None, ExoticObject::ModuleNamespace(Box::default()));
-        let tag_sym = self.well_known_symbols.to_string_tag;
-        let mod_str = self.intern("Module");
-        self.set_object_symbol_prop(ns, tag_sym, JsValue::from_str_id(mod_str));
-        ns
-    }
-
-    /// Registers an explicit named re-export forwarding entry on a module namespace.
-    pub fn add_module_reexport(
-        &mut self,
-        dst_ns: ObjId,
-        exported_name: StrId,
-        src_ns: ObjId,
-        src_name: StrId,
-    ) {
-        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
-            && state
-                .forwards
-                .insert(exported_name, (src_ns, src_name))
-                .is_none()
-        {
-            state.forward_order.push(exported_name);
-        }
-    }
-
-    /// Registers a live `export * from ...` source namespace on a module namespace.
-    pub fn add_module_export_star(&mut self, dst_ns: ObjId, src_ns: ObjId) {
-        if let Some(ExoticObject::ModuleNamespace(state)) = self.get_object_mut(dst_ns).exotic_mut()
-            && !state.star_sources.contains(&src_ns)
-        {
-            state.star_sources.push(src_ns);
-        }
-    }
-
-    pub(crate) fn resolve_module_ns_forwarded_prop(
-        &self,
-        oid: ObjId,
-        key: StrId,
-    ) -> Option<JsValue> {
-        let mut worklist = SmallVec::<[(ObjId, StrId); 8]>::new();
-        let mut visited = SmallVec::<[(ObjId, StrId); 8]>::new();
-        let mut visited_set: Option<FxHashSet<(ObjId, StrId)>> = None;
-        visited.push((oid, key));
-
-        self.enqueue_module_ns_exotic(oid, key, &mut worklist);
-
-        while let Some((cur_oid, cur_key)) = worklist.pop() {
-            let is_new = if let Some(set) = &mut visited_set {
-                set.insert((cur_oid, cur_key))
-            } else if visited.contains(&(cur_oid, cur_key)) {
-                false
-            } else if visited.len() >= 16 {
-                let mut set: FxHashSet<(ObjId, StrId)> = visited.iter().copied().collect();
-                let inserted = set.insert((cur_oid, cur_key));
-                visited_set = Some(set);
-                inserted
-            } else {
-                visited.push((cur_oid, cur_key));
-                true
-            };
-            if !is_new {
-                continue;
-            }
-            let obj = self.get_object(cur_oid);
-            if let Some(dict) = obj.dict() {
-                if let Some(&val) = dict.get(&cur_key) {
-                    return Some(val);
-                }
-            } else if let Some(slot) = self.shapes.lookup_slot(obj.shape_id, cur_key) {
-                return Some(obj.get_slot(slot as usize));
-            }
-            self.enqueue_module_ns_exotic(cur_oid, cur_key, &mut worklist);
-        }
-        None
-    }
-
-    fn enqueue_module_ns_exotic(
-        &self,
-        oid: ObjId,
-        key: StrId,
-        worklist: &mut SmallVec<[(ObjId, StrId); 8]>,
-    ) {
-        let Some(ExoticObject::ModuleNamespace(ns)) = self.get_object(oid).exotic() else {
-            return;
-        };
-        if let Some(&(target_oid, src_key)) = ns.forwards.get(&key) {
-            worklist.push((target_oid, src_key));
-            return;
-        }
-        if self.get_str(key) != "default" {
-            for &src_oid in ns.star_sources.iter().rev() {
-                worklist.push((src_oid, key));
-            }
-        }
-    }
-
-    fn collect_module_ns_keys(&self, root_oid: ObjId, out: &mut Vec<StrId>) {
-        let mut worklist = SmallVec::<[(ObjId, bool); 8]>::new();
-        let mut visited = SmallVec::<[ObjId; 8]>::new();
-        let mut visited_set: Option<FxHashSet<ObjId>> = None;
-        let mut seen_keys = FxHashSet::default();
-        worklist.push((root_oid, true));
-
-        while let Some((oid, include_default)) = worklist.pop() {
-            let is_new = if let Some(set) = &mut visited_set {
-                set.insert(oid)
-            } else if visited.contains(&oid) {
-                false
-            } else if visited.len() >= 16 {
-                let mut set: FxHashSet<ObjId> = visited.iter().copied().collect();
-                let inserted = set.insert(oid);
-                visited_set = Some(set);
-                inserted
-            } else {
-                visited.push(oid);
-                true
-            };
-            if !is_new {
-                continue;
-            }
-            let obj = self.get_object(oid);
-            let local_keys = if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
-                order.as_slice()
-            } else {
-                self.shapes.get(obj.shape_id).keys.as_slice()
-            };
-            for &k in local_keys {
-                if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
-                    out.push(k);
-                }
-            }
-            if let Some(ExoticObject::ModuleNamespace(ns)) = obj.exotic() {
-                for &k in &ns.forward_order {
-                    if (include_default || self.get_str(k) != "default") && seen_keys.insert(k) {
-                        out.push(k);
-                    }
-                }
-                for &src_oid in ns.star_sources.iter().rev() {
-                    worklist.push((src_oid, false));
-                }
-            }
-        }
     }
 
     /// Returns `true` if `val` can be invoked as a function (JS closure, native function,
@@ -5839,14 +5744,7 @@ impl Heap {
                                         worklist.push(*prim);
                                     }
                                     ExoticObject::ModuleNamespace(ns) => {
-                                        for (&exp_name, &(target_oid, src_name)) in &ns.forwards {
-                                            worklist.push(JsValue::from_str_id(exp_name));
-                                            worklist.push(JsValue::from_obj_id(target_oid));
-                                            worklist.push(JsValue::from_str_id(src_name));
-                                        }
-                                        for &src_oid in &ns.star_sources {
-                                            worklist.push(JsValue::from_obj_id(src_oid));
-                                        }
+                                        ns.for_each_value(|v| worklist.push(v));
                                     }
                                 }
                             }
