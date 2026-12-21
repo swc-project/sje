@@ -1441,6 +1441,36 @@ mod tests {
     }
 
     #[test]
+    fn regexp_ignore_case_canonicalize() {
+        assert!(regexp_matches("b", "i", "B"));
+        assert!(regexp_matches("\u{e9}", "i", "\u{c9}"));
+        assert!(regexp_matches("[\u{430}-\u{44f}]", "i", "\u{416}"));
+
+        assert!(!regexp_matches("k", "i", "\u{212A}"));
+        assert!(!regexp_matches("[a-z]", "i", "\u{212A}"));
+        assert!(regexp_matches("k", "iu", "\u{212A}"));
+
+        assert!(!regexp_matches("s", "i", "\u{17F}"));
+        assert!(regexp_matches("s", "iu", "\u{17F}"));
+
+        assert!(regexp_matches("\u{3c3}", "i", "\u{3c2}"));
+        assert!(regexp_matches("\u{3a3}", "i", "\u{3c2}"));
+        assert!(regexp_matches("[\u{3b1}-\u{3c9}]", "i", "\u{3a3}"));
+        assert!(regexp_matches("(\u{3c3})\\1", "i", "\u{3c3}\u{3c2}"));
+        assert!(regexp_matches("\u{b5}", "i", "\u{3bc}"));
+
+        assert!(!regexp_matches("\u{df}", "i", "\u{1E9E}"));
+        assert!(regexp_matches("\u{df}", "iu", "\u{1E9E}"));
+
+        assert!(regexp_matches("\\w", "iu", "\u{212A}"));
+        assert!(!regexp_matches("\\W", "iu", "\u{212A}"));
+        assert!(!regexp_matches("\\w", "i", "\u{212A}"));
+        assert!(regexp_matches("\\W", "i", "\u{212A}"));
+        assert!(regexp_matches("\\b", "iu", "\u{17F}"));
+        assert!(!regexp_matches("\\b", "i", "\u{17F}"));
+    }
+
+    #[test]
     fn regexp_long_input_step_budget() {
         let long = "a".repeat(3_000_000);
         assert_eq!(regexp_match_end("\\w+", "", &long), 3_000_000);
