@@ -6,6 +6,7 @@ mod array_proto;
 pub mod binary;
 pub mod builtins;
 pub mod builtins_ext;
+pub mod decorators;
 pub mod disposable;
 pub mod error;
 pub mod exotic;

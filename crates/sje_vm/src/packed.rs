@@ -1637,6 +1637,17 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
                 | reg_bit(key, num_regs)?
                 | reg_bit(idx, num_regs)?,
         ),
+        Instr::NewDecoratorContext { name, inits, .. } => {
+            Some(reg_bit(name, num_regs)? | reg_bit(inits, num_regs)?)
+        }
+        Instr::RunInitializers {
+            list,
+            this_reg,
+            val,
+            ..
+        } => {
+            Some(reg_bit(list, num_regs)? | reg_bit(this_reg, num_regs)? | reg_bit(val, num_regs)?)
+        }
 
         Instr::SetElem { obj, key, val }
         | Instr::SetSuperRef {
@@ -1827,6 +1838,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::HasPrivate { dst, .. }
         | Instr::MakeSuppressedError { dst, .. }
         | Instr::ObjectRest { dst, .. }
+        | Instr::NewDecoratorContext { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
         | Instr::DirectEval { dst, .. }
@@ -1848,6 +1860,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::LoadImportMeta { dst } => reg_bit(dst, num_regs),
 
         Instr::Inc { reg } | Instr::Dec { reg } => reg_bit(reg, num_regs),
+        Instr::RunInitializers { val, .. } => reg_bit(val, num_regs),
         Instr::GetWithBinding { dst, .. } | Instr::ResolveWith { dst, .. } => {
             reg_bit(dst, num_regs)
         }

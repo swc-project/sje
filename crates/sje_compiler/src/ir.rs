@@ -65,6 +65,20 @@ pub const METHOD_KIND_GET: u16 = 1;
 /// `DefineMethod` kind: a setter.
 pub const METHOD_KIND_SET: u16 = 2;
 
+/// `NewDecoratorContext` kind: a class decorator.
+pub const DECORATOR_KIND_CLASS: u16 = 0;
+/// `NewDecoratorContext` kind: a method decorator.
+pub const DECORATOR_KIND_METHOD: u16 = 1;
+/// `NewDecoratorContext` kind: a getter decorator.
+pub const DECORATOR_KIND_GETTER: u16 = 2;
+/// `NewDecoratorContext` kind: a setter decorator.
+pub const DECORATOR_KIND_SETTER: u16 = 3;
+/// `NewDecoratorContext` kind: a field decorator.
+pub const DECORATOR_KIND_FIELD: u16 = 4;
+/// `NewDecoratorContext` flag: the decorated element is static. It combines with the kind
+/// by bitwise or.
+pub const DECORATOR_FLAG_STATIC: u16 = 0x100;
+
 /// Register-based bytecode instruction.
 ///
 /// Discriminants match `.sjec` wire opcodes (`0..=121`, `180..=181`, `190..=195`, and `200`)
@@ -608,6 +622,26 @@ pub enum Instr {
     ThrowTypeError {
         msg: u32,
     } = 96,
+    /// Writes to `dst` the context object that a decorator receives (TC39 decorators):
+    /// `kind` is a `DECORATOR_KIND_*` constant, optionally combined with
+    /// `DECORATOR_FLAG_STATIC`. `name` holds the class name or the property key of the
+    /// element, and `inits` an array that `context.addInitializer` appends to.
+    NewDecoratorContext {
+        dst: u16,
+        name: u16,
+        inits: u16,
+        kind: u16,
+    } = 231,
+    /// Calls each function in the array `list` with the `this` value in `this_reg`. When
+    /// `chain` is not zero, each call receives `val`, and `val` takes the result of each
+    /// call (the initializers that field decorators return). Otherwise the calls have no
+    /// arguments and `val` stays unchanged (the initializers that `addInitializer` adds).
+    RunInitializers {
+        list: u16,
+        this_reg: u16,
+        val: u16,
+        chain: u16,
+    } = 232,
 
     // Closures, calls & exceptions
     MakeClosure {
