@@ -1216,7 +1216,11 @@ fn format_console_args(heap: &Heap, args: &[JsValue]) -> String {
 
 fn console_line(heap: &mut Heap, mut line: String, stderr: bool) {
     if heap.console_groups > 0 {
-        line.insert_str(0, &"  ".repeat(heap.console_groups));
+        let indent = "  ".repeat(heap.console_groups);
+        if line.contains('\n') {
+            line = line.replace('\n', &format!("\n{indent}"));
+        }
+        line.insert_str(0, &indent);
     }
     if let Some(buf) = &mut heap.captured_output {
         buf.push(line);

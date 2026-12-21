@@ -388,6 +388,24 @@ mod tests {
     }
 
     #[test]
+    fn console_group_indentation() {
+        let out = run_js(
+            "console.group('G'); console.log('a\\nb'); console.error('c\\nd'); console.groupEnd()",
+        );
+        assert_eq!(out, "G\n  a\n  b\n  c\n  d");
+
+        let out = run_js(
+            "console.group('O'); console.group('I'); console.log('x', 'p\\nq'); console.groupEnd(); console.groupEnd()",
+        );
+        assert_eq!(out, "O\n  I\n    x p\n    q");
+
+        let out = run_js(
+            "console.log('a\\nb'); console.group('G'); console.log('c'); console.groupEnd(); console.log('d')",
+        );
+        assert_eq!(out, "a\nb\nG\n  c\nd");
+    }
+
+    #[test]
     fn console_operations() {
         let out = run_js("Object.prototype.toString.call(console)");
         assert_eq!(out, "[object console]");
