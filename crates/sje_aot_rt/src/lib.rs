@@ -1833,7 +1833,7 @@ unsafe fn lookup_native_construct_entry(
     callee_fid: FuncId,
 ) -> Option<(NativeFnEntry, Option<ObjId>)> {
     let cl = unsafe { (*(*ctx).heap).get_closure(callee_fid) };
-    if cl.is_derived || cl.field_init.is_some() {
+    if cl.is_derived || cl.field_init.is_some() || cl.prototype_value.is_some() {
         return None;
     }
     let entry = unsafe { lookup_native_construct_entry_from_closure(ctx, cl) }?;
@@ -2951,6 +2951,7 @@ unsafe fn try_construct_pure_ctor_fast(
                 || cl.bound_this.is_some()
                 || cl.module_exports.is_some()
                 || !cl.upvalues.is_empty()
+                || cl.prototype_value.is_some()
             {
                 return None;
             }

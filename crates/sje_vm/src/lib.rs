@@ -1205,6 +1205,92 @@ mod tests {
     }
 
     #[test]
+    fn constructor_prototype_that_is_not_an_ordinary_object() {
+        let out = run_js(
+            "function F() {} F.prototype = new Array(1, 2, 3); const f = new F(); [Object.getPrototypeOf(f) === F.prototype, f instanceof F, typeof f.every, f.length].join()",
+        );
+        assert_eq!(out, "true,true,function,3");
+
+        let out = run_js(
+            "function C() {} C.prototype = new Array(); const c = new C(); c.push(1, 2); [c.length, c instanceof C, Array.isArray(c)].join()",
+        );
+        assert_eq!(out, "2,true,false");
+
+        let out = run_js(
+            "function M() {} M.prototype = new Map(); const m = new M(); [Object.getPrototypeOf(m) === M.prototype, typeof m.get, m instanceof M].join()",
+        );
+        assert_eq!(out, "true,function,true");
+
+        let out = run_js(
+            "function S() {} S.prototype = new Set(); const s = new S(); [Object.getPrototypeOf(s) === S.prototype, typeof s.add, s instanceof S].join()",
+        );
+        assert_eq!(out, "true,function,true");
+
+        let out = run_js(
+            "function G() {} G.prototype = function () {}; G.prototype.zz = 9; const g = new G(); [Object.getPrototypeOf(g) === G.prototype, g.zz, typeof g.call].join()",
+        );
+        assert_eq!(out, "true,9,function");
+
+        let out = run_js(
+            "function H() {} H.prototype = () => {}; const h = new H(); [Object.getPrototypeOf(h) === H.prototype, typeof h.call].join()",
+        );
+        assert_eq!(out, "true,function");
+
+        let out = run_js(
+            "function K() {} K.prototype = class {}; const k = new K(); [Object.getPrototypeOf(k) === K.prototype, typeof k.call].join()",
+        );
+        assert_eq!(out, "true,function");
+
+        let out = run_js(
+            "function N() {} N.prototype = Math.max; const n = new N(); [Object.getPrototypeOf(n) === N.prototype, typeof n.call].join()",
+        );
+        assert_eq!(out, "true,function");
+
+        let out = run_js(
+            "function F(a) { this.a = a; } new F(1); F.prototype = [5]; const f = new F(1); [Object.getPrototypeOf(f) === F.prototype, f.a, f.length].join()",
+        );
+        assert_eq!(out, "true,1,1");
+
+        let out = run_js(
+            "function F(a) { this.a = a; } F.prototype = Object.prototype; new F(1); F.prototype = [5]; Object.getPrototypeOf(new F(1)) === F.prototype",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "function G() {} G.prototype = [1, 2]; const o = Reflect.construct(function () {}, [], G); [Object.getPrototypeOf(o) === G.prototype, o.length].join()",
+        );
+        assert_eq!(out, "true,2");
+
+        let out = run_js(
+            "function G() {} G.prototype = [1, 2]; const o = Reflect.construct(class {}, [], G); [Object.getPrototypeOf(o) === G.prototype, o.length].join()",
+        );
+        assert_eq!(out, "true,2");
+
+        let out = run_js(
+            "function G() {} G.prototype = [1, 2]; const o = Reflect.construct(class extends Object {}, [], G); [Object.getPrototypeOf(o) === G.prototype, o.length].join()",
+        );
+        assert_eq!(out, "true,2");
+
+        let out = run_js(
+            "function G() {} G.prototype = [1, 2]; const o = Reflect.construct(Object, [], G); [Object.getPrototypeOf(o) === G.prototype, o.length].join()",
+        );
+        assert_eq!(out, "true,2");
+
+        let out = run_js(
+            "function P() {} P.prototype = 5; Object.getPrototypeOf(new P()) === Object.prototype",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("function Q() {} Q.prototype = { z: 1 }; new Q().z");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function G() {} G.prototype = [1, 2]; const o = Reflect.construct(Date, [0], G); [Object.getPrototypeOf(o) === G.prototype, o.length].join()",
+        );
+        assert_eq!(out, "true,2");
+    }
+
+    #[test]
     fn function_object_prototypes() {
         let out = run_js(
             "class A { static m() { return this.name; } }\nclass B extends A {}\n[Object.getPrototypeOf(B) === A, B.m(), 'm' in B, Object.prototype.hasOwnProperty.call(B, 'm')].join();",

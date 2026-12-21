@@ -1317,9 +1317,10 @@ pub struct JsClosure {
     /// until the `prototype` object is lazily allocated.
     pub prototype: Option<ObjId>,
     /// Value of the `prototype` own property when it is not an ordinary object, for
-    /// example after `F.prototype = 1`. Then `prototype` holds `%Object.prototype%`,
-    /// which `new` uses as the `[[Prototype]]` of new objects (ECMA-262
-    /// GetPrototypeFromConstructor).
+    /// example after `F.prototype = 1` or `F.prototype = []`. Then `prototype` holds
+    /// `%Object.prototype%`. `new` uses the value as the `[[Prototype]]` of new objects
+    /// when it is object-like, and `%Object.prototype%` otherwise (ECMA-262
+    /// GetPrototypeFromConstructor). Use [`Heap::closure_instance_prototype`].
     pub prototype_value: Option<JsValue>,
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
@@ -3258,7 +3259,9 @@ impl Heap {
         self.alloc_object_with_proto_value(prototype.map_or(JsValue::NULL, JsValue::from_obj_id))
     }
 
-    pub(crate) fn alloc_object_with_proto_value(&mut self, prototype: JsValue) -> ObjId {
+    /// Allocates a new object whose `[[Prototype]]` is `prototype`: `null` or an object-like
+    /// value, including an array, `Map`, `Set`, or function.
+    pub fn alloc_object_with_proto_value(&mut self, prototype: JsValue) -> ObjId {
         debug_assert!(prototype.is_null() || prototype.is_object_like());
         self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
@@ -6151,6 +6154,18 @@ impl Heap {
         self.init_closure_prototype(func_id)
     }
 
+    /// Returns the `[[Prototype]]` of an object that `new` creates with the closure
+    /// `func_id` as `new.target`: the value of its `prototype` property when that is an
+    /// Object, else `%Object.prototype%` (ECMA-262 GetPrototypeFromConstructor).
+    pub fn closure_instance_prototype(&mut self, func_id: FuncId) -> JsValue {
+        if let Some(value) = self.get_closure(func_id).prototype_value
+            && value.is_object_like()
+        {
+            return value;
+        }
+        JsValue::from_obj_id(self.closure_prototype(func_id))
+    }
+
     /// Returns the value of the `prototype` own property of a JS closure.
     pub(crate) fn closure_prototype_value(&mut self, func_id: FuncId) -> JsValue {
         if let Some(value) = self.get_closure(func_id).prototype_value {
@@ -6167,10 +6182,16 @@ impl Heap {
             closure.prototype = Some(proto);
             closure.prototype_value = None;
         } else {
-            // Objects can only inherit from ordinary objects, so `new` uses
-            // `%Object.prototype%` for any other value.
+            // `prototype` holds `%Object.prototype%` for a value that is not an ordinary
+            // object. `new` reads the value through `closure_instance_prototype`, which
+            // keeps an array, `Map`, `Set`, or function and ignores a primitive.
             closure.prototype = Some(object_proto);
             closure.prototype_value = Some(value);
+            if value.is_object_like() {
+                // `new` now uses an array, `Map`, `Set`, or function as the prototype,
+                // which caches that expect `closure.prototype` do not see.
+                self.bump_proto_set_version();
+            }
         }
     }
 
