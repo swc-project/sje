@@ -3659,6 +3659,24 @@ log.join(',');",
             "const log = []; (async () => { for (const x of [1]) { await using r = { [Symbol.asyncDispose]() { log.push('d'); } }; log.push('body'); break; } console.log(log.join(',')); })();",
         );
         assert_eq!(out, "body,d");
+
+        let out = run_js(
+            "const log = []; function f() { while (true) { try { using r = { [Symbol.dispose]() { log.push('d'); } }; break; } finally { return; } } } f();
+log.join(',');",
+        );
+        assert_eq!(out, "d");
+
+        let out = run_js(
+            "const log = []; function f() { for (const x of [1, 2]) { try { using r = { [Symbol.dispose]() { log.push('d'); } }; continue; } finally { return; } } } f();
+log.join(',');",
+        );
+        assert_eq!(out, "d");
+
+        let out = run_js(
+            "const log = []; while (true) { try { using r = { [Symbol.dispose]() { log.push('d'); } }; break; } finally { using q = { [Symbol.dispose]() { log.push('q'); } }; break; } }
+log.join(',');",
+        );
+        assert_eq!(out, "d,q");
     }
 
     #[test]

@@ -4928,7 +4928,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // The `finally` block is lexically outside the scopes that the jump leaves, so
             // its names must not resolve to their bindings or `with` objects.
             let hidden = self.hide_scopes_inside(entry.scope_depth);
+            // The jump already disposed the `using` scopes in `disposals`. A `return`, `break`,
+            // or `continue` in the `finally` block must not dispose them again.
+            let disposed = disposals
+                .as_deref()
+                .map(|d| self.hide_using_scopes_from(d.below))
+                .unwrap_or_default();
             let res = self.compile_finally_body(entry.stmts);
+            self.restore_using_scopes(disposed);
             self.restore_hidden_scopes(hidden);
             res?;
             let fin_end = self.cur().current_pc();
@@ -4938,6 +4945,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
         Ok(())
+    }
+
+    /// Removes the active `using` scopes at depth `min_depth` or deeper and returns them.
+    /// [`Self::restore_using_scopes`] makes them active again.
+    fn hide_using_scopes_from(&mut self, min_depth: u32) -> Vec<UsingScope> {
+        let Some(cold) = self.cur_mut().cold.as_deref_mut() else {
+            return Vec::new();
+        };
+        let keep = cold
+            .using_scopes
+            .iter()
+            .position(|scope| scope.depth >= min_depth)
+            .unwrap_or(cold.using_scopes.len());
+        cold.using_scopes.split_off(keep)
+    }
+
+    fn restore_using_scopes(&mut self, scopes: Vec<UsingScope>) {
+        if !scopes.is_empty() {
+            self.cur_mut().cold_mut().using_scopes.extend(scopes);
+        }
     }
 
     /// Hides the local bindings and the `with` scopes of the current function that are
