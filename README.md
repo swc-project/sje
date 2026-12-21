@@ -54,6 +54,8 @@ SJE is an engine, not a Node.js-compatible runtime. The program that embeds SJE 
 
 SJE focuses on the ECMAScript language specification. `Intl` localization is not implemented yet. `Temporal` supports only the ISO 8601 calendar and the time zones that need no time zone data: `UTC` (and its aliases), `Etc/GMT±N`, and UTC offsets such as `+05:30`.
 
+`Function.prototype.toString` returns the source text of JavaScript functions and classes. A `.sjec` file and an executable from `sje build` keep the source text of the script for it. For functions in TypeScript modules, it returns the `[native code]` text, because the source differs from the code that runs.
+
 ## Testing
 
 ```bash

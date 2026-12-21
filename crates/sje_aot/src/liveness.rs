@@ -932,6 +932,7 @@ mod tests {
             ic_count: 0,
             handlers: Vec::new(),
             return_handlers: Vec::new(),
+            source: Default::default(),
             code: vec![
                 Instr::AddIntImm {
                     dst: 0,

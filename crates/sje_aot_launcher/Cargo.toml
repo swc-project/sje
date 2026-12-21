@@ -19,3 +19,4 @@ test = false
 [dependencies]
 sje_aot_rt = { workspace = true }
 sje_malloc = { workspace = true }
+sje_runtime = { workspace = true }

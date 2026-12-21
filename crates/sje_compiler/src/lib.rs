@@ -273,11 +273,13 @@ mod tests {
                 ic_count: 0,
                 handlers,
                 return_handlers: Vec::new(),
+                source: Default::default(),
                 code,
             }
         }
 
         let mut no_jump_mod = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -331,6 +333,7 @@ mod tests {
             catch_reg: 3,
         };
         let mut large_mod = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
