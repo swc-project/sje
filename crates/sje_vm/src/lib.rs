@@ -10021,6 +10021,117 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn eval_local_bindings() {
+        assert_eq!(
+            run_js("function f() { var v = 5; return eval('v + 1'); } f()"),
+            "6"
+        );
+
+        assert_eq!(run_js("function f(a) { return eval('a * 2'); } f(4)"), "8");
+
+        assert_eq!(
+            run_js("function f() { var x = 1; eval('x = 2'); return x; } f()"),
+            "2"
+        );
+
+        assert_eq!(
+            run_js("function f() { let l = 5; return eval('l'); } f()"),
+            "5"
+        );
+
+        assert_eq!(
+            run_js_err("function f() { const c = 1; eval('c = 2'); } f()"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("function f() { return eval('arguments.length'); } f(1, 2, 3)"),
+            "3"
+        );
+
+        assert_eq!(
+            run_js("var o = 5; function f() { return () => eval('o + 1'); } f()()"),
+            "6"
+        );
+
+        assert_eq!(
+            run_js("function f() { var l = 1; return eval('eval(\\'l\\')'); } f()"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js("function f(i) { return (0, eval)('typeof i'); } f(1)"),
+            "undefined"
+        );
+
+        assert_eq!(run_js("var g = 10; eval('g + 1')"), "11");
+
+        assert_eq!(run_js("{ let b = 3; eval('b'); }"), "3");
+
+        assert_eq!(
+            run_js("(function f() { eval('f = 1'); return typeof f; })()"),
+            "function"
+        );
+    }
+
+    #[test]
+    fn eval_function_variables() {
+        assert_eq!(
+            run_js("function f() { eval('var y = 3'); } f(); typeof y"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js("function f() { eval('var y = 3'); return y; } f()"),
+            "3"
+        );
+
+        assert_eq!(
+            run_js("function f() { eval('function h() { return 7; }'); return h(); } f()"),
+            "7"
+        );
+
+        assert_eq!(
+            run_js("var a = 1; function f() { eval('var a = 2'); return a; } f() + ',' + a"),
+            "2,1"
+        );
+
+        assert_eq!(
+            run_js("function f(a) { eval('var a = 2'); return a; } f(1)"),
+            "2"
+        );
+
+        assert_eq!(
+            run_js("function f() { eval('var y = 1'); return () => y; } f()()"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js("function f() { 'use strict'; eval('var y = 1'); return typeof y; } f()"),
+            "undefined"
+        );
+
+        assert_eq!(
+            run_js(
+                "function f() { var v = 3; return eval('\"use strict\"; var v = 5; v') + ',' + v; } f()"
+            ),
+            "5,3"
+        );
+
+        assert_eq!(
+            run_js(
+                "function f() { eval('var h = function () { return this; }'); return h() === globalThis; } f()"
+            ),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("function f() { eval('{ function b() {} }'); return typeof b; } f()"),
+            "function"
+        );
+    }
+
+    #[test]
     fn direct_eval_early_errors() {
         fn error_name(src: &str) -> String {
             run_js(&format!("try {{ {src} 'none'; }} catch (e) {{ e.name; }}"))

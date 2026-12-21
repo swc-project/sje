@@ -690,7 +690,10 @@ pub enum Instr {
     /// when `callee` is the realm's `%eval%` intrinsic, and a plain call otherwise.
     ///
     /// `ctx` is an index into `CompiledModule::strings` holding the static context of the
-    /// call site, encoded by [`DirectEvalContext::encode`].
+    /// call site, encoded by [`DirectEvalContext::encode`]. When the context lists bindings
+    /// ([`DirectEvalContext::bindings`]), the first of the `argc` arguments is an environment
+    /// closure whose upvalues are the cells of these bindings, and the arguments of the call
+    /// follow it.
     DirectEval {
         dst: u16,
         callee: u16,
@@ -1043,11 +1046,8 @@ pub struct GlobalDeclarations {
     /// Whether the code is eval code. Its `var` and function bindings are then deletable,
     /// and it declares no global lexical bindings.
     pub eval: bool,
-    /// Whether the code is eval code from a direct eval call whose variable environment is a
-    /// function's ([`DirectEvalContext::function_var_env`]).
-    pub in_function: bool,
     /// Names of the top-level `let`, `const`, and `class` declarations, with `true` for
-    /// `const`. Eval code lists them only when it contains a direct eval call.
+    /// `const`. Eval code has none: it keeps its lexical bindings in its own environment.
     pub lexical: Vec<(String, bool)>,
     /// Names of the top-level function declarations.
     pub functions: Vec<String>,
@@ -1061,11 +1061,7 @@ pub struct GlobalDeclarations {
 impl GlobalDeclarations {
     /// Encodes the declarations as a string for `Instr::DeclareGlobals::decls`.
     pub fn encode(&self) -> String {
-        let mut out = String::from(match (self.eval, self.in_function) {
-            (false, _) => "s",
-            (true, false) => "e",
-            (true, true) => "f",
-        });
+        let mut out = String::from(if self.eval { "e" } else { "s" });
         let mut push = |kind: char, name: &str| {
             // An identifier never contains a space.
             out.push(' ');
@@ -1092,8 +1088,7 @@ impl GlobalDeclarations {
         let mut parts = encoded.split(' ');
         let flags = parts.next();
         let mut decls = Self {
-            eval: matches!(flags, Some("e" | "f")),
-            in_function: flags == Some("f"),
+            eval: flags == Some("e"),
             ..Self::default()
         };
         for part in parts {
@@ -1140,12 +1135,65 @@ pub struct DirectEvalContext {
     /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
     /// code must not declare any of these names with `var` or a function declaration.
     pub lexical_names: Vec<String>,
+    /// The bindings that the eval code can see around the call, from the outermost to the
+    /// innermost environment. The upvalues of the environment closure in the call are the
+    /// cells of these bindings, in this order.
+    pub bindings: Vec<EvalBinding>,
+}
+
+/// A binding around a direct eval call that the eval code can access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalBinding {
+    pub name: String,
+    pub kind: EvalBindingKind,
+    /// Nesting level of the function that declares the binding, from 1 for the outermost
+    /// function. A binding of a function hides the variables that eval code declared in an
+    /// outer function.
+    pub level: u32,
+    /// Whether the binding is in the variable environment of the function that contains the
+    /// call. A `var` or function declaration in the eval code then reuses the binding.
+    pub own: bool,
+}
+
+/// How eval code can use an [`EvalBinding`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalBindingKind {
+    Mutable,
+    Const,
+    /// The immutable binding of the name of a function expression.
+    FunctionName,
+    /// The object that holds the variables that direct eval code declared in a function. Its
+    /// cell holds an object without prototype, and the name is not an identifier.
+    VarObject,
+}
+
+impl EvalBindingKind {
+    fn to_char(self) -> char {
+        match self {
+            Self::Mutable => 'm',
+            Self::Const => 'c',
+            Self::FunctionName => 'n',
+            Self::VarObject => 'o',
+        }
+    }
+
+    fn from_char(c: char) -> Option<Self> {
+        Some(match c {
+            'm' => Self::Mutable,
+            'c' => Self::Const,
+            'n' => Self::FunctionName,
+            'o' => Self::VarObject,
+            _ => return None,
+        })
+    }
 }
 
 impl DirectEvalContext {
     const STRICT: u8 = 1;
     const IN_CLASS_FIELD_INITIALIZER: u8 = 2;
     const FUNCTION_VAR_ENV: u8 = 4;
+    /// Prefix of a binding in the encoded context. An identifier does not start with it.
+    const BINDING_PREFIX: char = '@';
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
     pub fn encode(&self) -> String {
@@ -1165,6 +1213,15 @@ impl DirectEvalContext {
             out.push(' ');
             out.push_str(name);
         }
+        for binding in &self.bindings {
+            out.push(' ');
+            out.push(Self::BINDING_PREFIX);
+            out.push(binding.kind.to_char());
+            out.push(if binding.own { 'o' } else { '-' });
+            out.push_str(&binding.level.to_string());
+            out.push(':');
+            out.push_str(&binding.name);
+        }
         out
     }
 
@@ -1175,11 +1232,33 @@ impl DirectEvalContext {
             .next()
             .and_then(|f| f.bytes().next())
             .map_or(0, |b| b.wrapping_sub(b'0'));
+        let mut lexical_names = Vec::new();
+        let mut bindings = Vec::new();
+        for part in parts {
+            match part.strip_prefix(Self::BINDING_PREFIX) {
+                Some(binding) => bindings.extend(Self::decode_binding(binding)),
+                None => lexical_names.push(part.to_owned()),
+            }
+        }
         Self {
             strict: flags & Self::STRICT != 0,
             in_class_field_initializer: flags & Self::IN_CLASS_FIELD_INITIALIZER != 0,
             function_var_env: flags & Self::FUNCTION_VAR_ENV != 0,
-            lexical_names: parts.map(str::to_owned).collect(),
+            lexical_names,
+            bindings,
         }
+    }
+
+    fn decode_binding(encoded: &str) -> Option<EvalBinding> {
+        let mut chars = encoded.chars();
+        let kind = EvalBindingKind::from_char(chars.next()?)?;
+        let own = chars.next()? == 'o';
+        let (level, name) = chars.as_str().split_once(':')?;
+        Some(EvalBinding {
+            name: name.to_owned(),
+            kind,
+            level: level.parse().ok()?,
+            own,
+        })
     }
 }

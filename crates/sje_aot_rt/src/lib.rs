@@ -2442,7 +2442,14 @@ unsafe extern "C" fn sje_rt_direct_eval(
     unsafe {
         let callee_val = v(callee);
         if !(*(*ctx).heap).is_intrinsic_eval(callee_val) {
-            return sje_rt_call(ctx, callee, args_ptr, argc);
+            // The first argument is the environment closure of the call site, when it has one.
+            let has_env = !(*ctx)
+                .vm()
+                .direct_eval_context((*ctx).heap(), eval_ctx)
+                .bindings
+                .is_empty();
+            let skip = u32::from(has_env);
+            return sje_rt_call(ctx, callee, args_ptr.add(skip as usize), argc - skip);
         }
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
