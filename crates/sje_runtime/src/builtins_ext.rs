@@ -3232,7 +3232,7 @@ fn function_bind(
 }
 fn function_to_string(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -3240,6 +3240,11 @@ fn function_to_string(
         return Err(JsError::type_error(
             "Function.prototype.toString requires a callable receiver",
         ));
+    }
+    if let Some(fid) = this_val.as_func_id()
+        && let Some(source) = invoker.closure_source_text(heap, fid)
+    {
+        return Ok(JsValue::from_str_id(heap.alloc_string(source)));
     }
     let name = if let Some(fid) = this_val.as_func_id() {
         heap.get_str(heap.get_closure(fid).name).to_owned()

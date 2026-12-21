@@ -884,7 +884,7 @@ mod tests {
         assert_eq!(out, "bound ");
 
         let out = run_js("String(function () {});");
-        assert_eq!(out, "function () { [native code] }");
+        assert_eq!(out, "function () {}");
     }
 
     #[test]
@@ -1028,10 +1028,97 @@ mod tests {
 
         let result =
             run_js("class C { #f() {} static g() { return new C().#f.toString(); } }\nC.g()");
-        assert_eq!(result, "function () { [native code] }");
+        assert_eq!(result, "#f() {}");
 
         let result = run_js("({ get a() {} }).__lookupGetter__('a').toString()");
-        assert_eq!(result, "function get a() { [native code] }");
+        assert_eq!(result, "get a() {}");
+    }
+
+    #[test]
+    fn function_source_text() {
+        let result = run_js("String(function foo(a) { return 1 })");
+        assert_eq!(result, "function foo(a) { return 1 }");
+
+        let result = run_js("String((x)=>x+1)");
+        assert_eq!(result, "(x)=>x+1");
+
+        let result = run_js("String(async function  af(a) { await a; })");
+        assert_eq!(result, "async function  af(a) { await a; }");
+
+        let result = run_js("String(function* gen(a) { yield a; })");
+        assert_eq!(result, "function* gen(a) { yield a; }");
+
+        let result = run_js("String(class A { m(){} })");
+        assert_eq!(result, "class A { m(){} }");
+
+        let result = run_js("String(class extends Object {})");
+        assert_eq!(result, "class extends Object {}");
+
+        let result = run_js("/^class\\s/.test(String(class K {}))");
+        assert_eq!(result, "true");
+
+        let result = run_js("String(({ m(a) { return a; } }).m)");
+        assert_eq!(result, "m(a) { return a; }");
+
+        let result = run_js("String(({ async *['g' + 1]() {} }).g1)");
+        assert_eq!(result, "async *['g' + 1]() {}");
+
+        let result = run_js("String(Object.getOwnPropertyDescriptor({ set s(v) {} }, 's').set)");
+        assert_eq!(result, "set s(v) {}");
+
+        let result = run_js("class A { static /* c */ async m() {} }\nString(A.m)");
+        assert_eq!(result, "async m() {}");
+
+        let result = run_js(
+            "class A { get g() { return 1; } }\nString(Object.getOwnPropertyDescriptor(A.prototype, 'g').get)",
+        );
+        assert_eq!(result, "get g() { return 1; }");
+
+        let result = run_js("function f() { return (a) => a; }\nString(f())");
+        assert_eq!(result, "(a) => a");
+
+        let result = run_js("String(function é(ü) { return 'ä'; })");
+        assert_eq!(result, "function é(ü) { return 'ä'; }");
+    }
+
+    #[test]
+    fn function_source_text_of_dynamic_code() {
+        let result = run_js("String(eval('(function ev(a) { return a; })'))");
+        assert_eq!(result, "function ev(a) { return a; }");
+
+        let result = run_js("String(eval('\\'use strict\\'; (function ev(a) { return a; })'))");
+        assert_eq!(result, "function ev(a) { return a; }");
+
+        let result = run_js(
+            "eval('(function e1() {})'); const f = eval('(class E2 {})'); String(f) + String(function after() {})",
+        );
+        assert_eq!(result, "class E2 {}function after() {}");
+
+        let result =
+            run_js("(0, eval)('(' + String(function add(a, b) { return a + b; }) + ')')(1, 2)");
+        assert_eq!(result, "3");
+    }
+
+    #[test]
+    fn function_source_text_keeps_native_code_text() {
+        let result = run_js("String(Math.max)");
+        assert_eq!(result, "function max() { [native code] }");
+
+        let result = run_js("String(function f() {}.bind())");
+        assert_eq!(result, "function () { [native code] }");
+
+        let result = run_js("String(new Proxy(function f() {}, {}))");
+        assert_eq!(result, "function () { [native code] }");
+    }
+
+    #[test]
+    fn function_source_text_after_decode() {
+        let module = compile_source("String(function f(a) { return a; })", "test.js").unwrap();
+        let module = sje_compiler::decode_module(&sje_compiler::encode_module(&module)).unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        let val = vm.run(&mut heap).unwrap();
+        assert_eq!(heap.value_to_string(val), "function f(a) { return a; }");
     }
 
     #[test]
@@ -9088,7 +9175,7 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         let compiled = sje_compiler::compile_module_source(src, "app/lib.js").unwrap();
         let bytes = sje_compiler::encode_module(&compiled);
         let decoded = sje_compiler::decode_module(&bytes).unwrap();
-        modules.insert("app/lib.js", ModuleSource::Compiled(decoded));
+        modules.insert("app/lib.js", ModuleSource::Compiled(Box::new(decoded)));
         modules.insert(
             "host",
             ModuleSource::Host(|heap| {
@@ -13075,6 +13162,7 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
                 ic_count: 0,
                 handlers: Vec::new(),
                 return_handlers: Vec::new(),
+                source: Default::default(),
                 code,
             };
             lower_function(&func, 0, false, num_regs, 1, &[], 0, StrId(0), StrId(1))
@@ -13106,6 +13194,7 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
                 ic_count: 0,
                 handlers: Vec::new(),
                 return_handlers: Vec::new(),
+                source: Default::default(),
                 code: vec![
                     Instr::GetUpval { dst: 0, idx: 0 },
                     Instr::AddIntImm {
@@ -13137,9 +13226,11 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
                 ic_count: 0,
                 handlers: Vec::new(),
                 return_handlers: Vec::new(),
+                source: Default::default(),
                 code: vec![Instr::LoadUndef { dst: 0 }, Instr::Return { val: 0 }],
             };
             let module = CompiledModule {
+                source: Default::default(),
                 module_record: Default::default(),
                 strings: vec![String::from("f")],
                 constants: Vec::new(),
@@ -14267,6 +14358,7 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
                 ic_count: 0,
                 handlers,
                 return_handlers: Vec::new(),
+                source: Default::default(),
                 code,
             }
         };
@@ -14313,6 +14405,7 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
                     None => sje_compiler::ConstValue::Bool(arg == JsValue::TRUE),
                 };
                 let module = CompiledModule {
+                    source: Default::default(),
                     module_record: Default::default(),
                     strings: vec![String::from("f")],
                     constants: vec![c],
