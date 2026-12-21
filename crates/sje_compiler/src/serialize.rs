@@ -16,7 +16,7 @@ use crate::ir::{
 use crate::validate::validate_module;
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -5613,8 +5613,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x05\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(5)), true));
+        let res = decode_rejection(b"SJEC\x06\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(6)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
