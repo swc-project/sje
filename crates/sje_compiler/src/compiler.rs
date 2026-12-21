@@ -3421,6 +3421,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             if let Some(id) = c.id(self.ast) {
                                 let name = self.ast.get_utf8(id.name(self.ast));
                                 self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                                let init_end = self.ast.span(stmt.node_id()).end;
+                                self.predeclare_tdz_class(c, false, init_end, false);
                             }
                             None
                         }

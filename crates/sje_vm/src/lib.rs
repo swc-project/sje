@@ -8425,6 +8425,24 @@ mod tests {
         assert_eq!(out, "default,default,default");
 
         let out = run_esm(
+            "let r; try { r = typeof C; } catch (e) { r = e.name; }\nconsole.log(r);\nexport default class C {}",
+            &[],
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_esm(
+            "let r; try { r = typeof C; } catch (e) { r = e.name; }\nconsole.log(r);\nexport default function C() {}",
+            &[],
+        );
+        assert_eq!(out, "function");
+
+        let out = run_esm(
+            "import C from './c.mjs'; export default [typeof C, new C().m() === C].join();",
+            &[("c.mjs", "export default class C { m() { return C; } }")],
+        );
+        assert_eq!(out, "function,true");
+
+        let out = run_esm(
             "import f from './f.mjs'; f(); export default f;",
             &[("f.mjs", "export default function fn() { fn = 2; }")],
         );
