@@ -2117,6 +2117,9 @@ struct ColdModuleState<'a> {
     /// mode code. Such a call declares its `var` bindings in the function. It is collected on
     /// first use.
     eval_var_fn_scopes: Option<FxHashSet<usize>>,
+    /// The scope and the source position of each reference to `eval`. A direct eval call can
+    /// use any binding that is visible at the call. It is collected on first use.
+    eval_refs: Option<Vec<(ScopeId, u32)>>,
     /// Set while the explicit constructor of a derived class is being compiled, to its
     /// [`ColdFnStacks::derived_ctor_fn_var`]. The constructor's builder takes it.
     pending_derived_ctor: Option<Option<String>>,
@@ -2683,6 +2686,42 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Marks the references of this eval code to the bindings around its direct eval call as
+    /// uses that can run in the temporal dead zone of the binding, because the code cannot
+    /// tell whether the call ran before the binding was initialized.
+    fn mark_eval_tdz_refs(&mut self) {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        let nodes: Vec<NodeId> = {
+            let names: FxHashSet<&str> = self
+                .eval_bindings
+                .iter()
+                .filter(|b| {
+                    matches!(b.kind, EvalBindingKind::Mutable | EvalBindingKind::Const)
+                        && b.name != "arguments"
+                })
+                .map(|b| b.name.as_str())
+                .collect();
+            if names.is_empty() {
+                return;
+            }
+            semantic
+                .iter_references()
+                .filter(|entry| {
+                    entry.reference.symbol.is_none()
+                        && names.contains(raw_ast.get_utf8(entry.reference.name))
+                })
+                .map(|entry| entry.reference.node)
+                .collect()
+        };
+        self.cold_mut().tdz_refs.extend(nodes);
+    }
+
     /// Binds the bindings around the direct eval call of this eval code in its main function
     /// as upvalues, and its object environments as `with` scopes. The closure that runs the
     /// code has the cells of the bindings as upvalues.
@@ -2839,6 +2878,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let builder = self.push_builder(main_name, 0, false, false, true);
         builder.strict |= strict;
         builder.scope_depth = main_depth;
+        self.mark_eval_tdz_refs();
         self.bind_eval_bindings();
         let builder = self.cur_mut();
         let comp_reg = builder.alloc_reg();
@@ -4778,6 +4818,57 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 found = true;
             }
         }
+        if !found && self.has_eval_ref {
+            found = self.eval_can_use_before_init(decl_scope, init_end, safe, every_ref);
+        }
+        found
+    }
+
+    /// Whether a direct eval call can use the binding that is declared in `decl_scope` and
+    /// initialized at `init_end` before it is initialized. The eval code can access every
+    /// binding that is visible at the call, so the binding must be in its temporal dead zone
+    /// then. See [`Self::collect_tdz_refs`].
+    fn eval_can_use_before_init(
+        &mut self,
+        decl_scope: ScopeId,
+        init_end: u32,
+        safe: &[Span],
+        every_ref: bool,
+    ) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return false;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        let refs = self.cold_mut().eval_refs.take().unwrap_or_else(|| {
+            semantic
+                .iter_references()
+                .filter(|entry| raw_ast.get_utf8(entry.reference.name) == "eval")
+                .map(|entry| {
+                    let start = raw_ast.span(entry.reference.node).start;
+                    (entry.reference.scope, start)
+                })
+                .collect()
+        });
+        let found = refs.iter().any(|&(scope, start)| {
+            // The call sees the binding only inside the scope that declares it.
+            let mut cur = Some(scope);
+            while let Some(id) = cur
+                && id != decl_scope
+            {
+                cur = semantic.scope(id).parent;
+            }
+            cur.is_some()
+                && !safe
+                    .iter()
+                    .any(|span| span.start <= start && start < span.end)
+                && (every_ref
+                    || start < init_end
+                    || runs_before(semantic, raw_ast, scope, decl_scope, init_end))
+        });
+        self.cold_mut().eval_refs = Some(refs);
         found
     }
 

@@ -10329,6 +10329,21 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             run_js("(function f() { eval('f = 1'); return typeof f; })()"),
             "function"
         );
+
+        assert_eq!(
+            run_js_err("function f() { let x = eval('x'); return x; } f()"),
+            "ReferenceError"
+        );
+
+        assert_eq!(
+            run_js_err("function f() { eval('x = 2'); let x = 1; } f()"),
+            "ReferenceError"
+        );
+
+        assert_eq!(
+            run_js("function f() { let h = () => eval('w'); let w = 3; return h(); } f()"),
+            "3"
+        );
     }
 
     #[test]
