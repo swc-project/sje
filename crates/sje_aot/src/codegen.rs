@@ -475,6 +475,7 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::SetWithBinding { .. }
             | Instr::ResolveWith { .. }
             | Instr::Dispose { .. }
+            | Instr::AddDisposable { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }
@@ -10996,6 +10997,7 @@ fn lower_function(
             | Instr::SetWithBinding { .. }
             | Instr::ResolveWith { .. }
             | Instr::Dispose { .. }
+            | Instr::AddDisposable { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
             | Instr::ThrowTypeError { .. }

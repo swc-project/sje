@@ -3215,38 +3215,6 @@ impl Heap {
         self.ordinary_has_instance(invoker, lhs, rhs)
     }
 
-    /// Disposes a `using` resource by invoking its `[Symbol.dispose]` (or `[Symbol.asyncDispose]`) method.
-    pub fn dispose_resource(
-        &mut self,
-        invoker: &mut dyn JsInvoker,
-        resource: JsValue,
-        is_async: bool,
-    ) -> JsResult<()> {
-        if resource.is_nullish() {
-            return Ok(());
-        }
-        if !resource.is_object_like() {
-            return Err(JsError::type_error("Cannot dispose a non-object resource"));
-        }
-        let sym = if is_async {
-            self.well_known_symbols.async_dispose
-        } else {
-            self.well_known_symbols.dispose
-        };
-        let mut method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sym))?;
-        if is_async && method.is_nullish() {
-            let sync_sym = self.well_known_symbols.dispose;
-            method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sync_sym))?;
-        }
-        if !self.is_callable_val(method) {
-            return Err(JsError::type_error(
-                "Object is not disposable (missing Symbol.dispose method)",
-            ));
-        }
-        invoker.invoke(self, method, resource, &[])?;
-        Ok(())
-    }
-
     /// Evaluates `lhs instanceof rhs`.
     pub fn instance_of(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
         self.ordinary_has_instance(&mut crate::heap::NoopInvoker, lhs, rhs)

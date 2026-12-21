@@ -296,6 +296,59 @@ fn create_resource(
     })
 }
 
+impl Heap {
+    /// `AddDisposableResource` of a `using` or `await using` declaration: validates `value`,
+    /// reads its dispose method once, and returns the record that [`Heap::dispose_resource`]
+    /// takes. A `null` or `undefined` value has no record, so the result is `undefined`.
+    pub fn add_disposable_resource(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        value: JsValue,
+        is_async: bool,
+    ) -> JsResult<JsValue> {
+        if value.is_nullish() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        let resource = create_resource(self, invoker, value, is_async)?;
+        let record = self.alloc_exotic_object(
+            None,
+            ExoticObject::DisposableStack(Box::new(DisposableStackState {
+                is_async,
+                disposed: false,
+                resources: vec![resource],
+            })),
+        );
+        self.charge_heap(size_of::<DisposableResource>());
+        Ok(JsValue::from_obj_id(record))
+    }
+
+    /// Calls the dispose method that [`Heap::add_disposable_resource`] recorded and returns
+    /// the value that an `await using` declaration awaits. A missing record, the record of
+    /// a `null` or `undefined` value, gives `undefined`, and so does a synchronous
+    /// `Symbol.dispose` method that stands in for a missing `Symbol.asyncDispose` method.
+    pub fn dispose_resource(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        record: JsValue,
+    ) -> JsResult<JsValue> {
+        let resource = record
+            .as_obj_id()
+            .and_then(|oid| match self.get_object(oid).exotic() {
+                Some(ExoticObject::DisposableStack(state)) => state.resources.first().copied(),
+                _ => None,
+            });
+        let Some(resource) = resource else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let result = call_resource(self, invoker, resource)?;
+        Ok(if resource.sync_in_async {
+            JsValue::UNDEFINED
+        } else {
+            result
+        })
+    }
+}
+
 fn use_impl(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,

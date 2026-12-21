@@ -5507,6 +5507,65 @@ impl Vm {
         }
     }
 
+    /// Runs `Await(val)`: suspends the active async function or generator, or drains the
+    /// microtasks at the top level, and writes the settled value to `dst`.
+    fn exec_await(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        base: usize,
+        dst: u16,
+        val: u16,
+    ) -> JsResult<Option<FrameOutcome>> {
+        let awaited = self.regs[base + val as usize];
+        if self.frame_active_gen(frame_idx).is_some() {
+            let (finished, rare) = self.pop_frame_with_rare();
+            let saved_regs = self.regs[finished.base as usize..self.regs_top].to_vec();
+            self.regs_top = finished.base as usize;
+            if let Some(rare) = rare
+                && let Some(gen_obj) = rare.active_gen
+                && let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj)
+            {
+                g.regs = saved_regs;
+                g.pc = finished.pc as usize;
+                g.local_cells = rare.local_cells;
+                g.arguments_obj = rare.arguments_obj;
+                g.yield_dst = dst;
+                g.status = GeneratorStatus::SuspendedAwait;
+            }
+            Ok(Some(FrameOutcome::Awaited(awaited)))
+        } else {
+            // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
+            match heap.promise_resolve_value(self, awaited) {
+                Ok(pid) => {
+                    heap.handle_rejection(pid);
+                    if let Err(e) = heap.drain_microtasks(self) {
+                        Err(e)
+                    } else {
+                        match heap.get_object(pid).exotic() {
+                            Some(ExoticObject::Promise(p)) => match p.status {
+                                PromiseStatus::Fulfilled(v) => {
+                                    self.regs[base + dst as usize] = v;
+                                    Ok(None)
+                                }
+                                PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
+                                PromiseStatus::Pending => {
+                                    self.regs[base + dst as usize] = JsValue::UNDEFINED;
+                                    Ok(None)
+                                }
+                            },
+                            _ => {
+                                self.regs[base + dst as usize] = awaited;
+                                Ok(None)
+                            }
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn exec_cold_instr(
@@ -6059,10 +6118,22 @@ impl Vm {
                 }
                 Ok(None)
             }
+            Instr::AddDisposable { dst, src, is_async } => {
+                let value = self.regs[base + src as usize];
+                let record = heap.add_disposable_resource(self, value, is_async)?;
+                self.regs[base + dst as usize] = record;
+                Ok(None)
+            }
             Instr::Dispose { reg, is_async } => {
-                let res_val = self.regs[base + reg as usize];
-                heap.dispose_resource(self, res_val, is_async)
-                    .map(|()| None)
+                let record = self.regs[base + reg as usize];
+                let result = heap.dispose_resource(self, record)?;
+                if !is_async {
+                    return Ok(None);
+                }
+                // An `await using` disposal awaits the result of the dispose method, and
+                // a `null` or `undefined` resource still awaits `undefined`.
+                self.regs[base + reg as usize] = result;
+                self.exec_await(heap, frame_idx, base, reg, reg)
             }
             Instr::MakeSuppressedError {
                 dst,
@@ -6180,56 +6251,7 @@ impl Vm {
                 }
                 Ok(Some(FrameOutcome::Yielded(yielded)))
             }
-            Instr::Await { dst, val } => {
-                let awaited = self.regs[base + val as usize];
-                if self.frame_active_gen(frame_idx).is_some() {
-                    let (finished, rare) = self.pop_frame_with_rare();
-                    let saved_regs = self.regs[finished.base as usize..self.regs_top].to_vec();
-                    self.regs_top = finished.base as usize;
-                    if let Some(rare) = rare
-                        && let Some(gen_obj) = rare.active_gen
-                        && let Some(ExoticObject::Generator(g)) =
-                            heap.get_object_exotic_mut(gen_obj)
-                    {
-                        g.regs = saved_regs;
-                        g.pc = finished.pc as usize;
-                        g.local_cells = rare.local_cells;
-                        g.arguments_obj = rare.arguments_obj;
-                        g.yield_dst = dst;
-                        g.status = GeneratorStatus::SuspendedAwait;
-                    }
-                    Ok(Some(FrameOutcome::Awaited(awaited)))
-                } else {
-                    // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
-                    match heap.promise_resolve_value(self, awaited) {
-                        Ok(pid) => {
-                            heap.handle_rejection(pid);
-                            if let Err(e) = heap.drain_microtasks(self) {
-                                Err(e)
-                            } else {
-                                match heap.get_object(pid).exotic() {
-                                    Some(ExoticObject::Promise(p)) => match p.status {
-                                        PromiseStatus::Fulfilled(v) => {
-                                            self.regs[base + dst as usize] = v;
-                                            Ok(None)
-                                        }
-                                        PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
-                                        PromiseStatus::Pending => {
-                                            self.regs[base + dst as usize] = JsValue::UNDEFINED;
-                                            Ok(None)
-                                        }
-                                    },
-                                    _ => {
-                                        self.regs[base + dst as usize] = awaited;
-                                        Ok(None)
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            }
+            Instr::Await { dst, val } => self.exec_await(heap, frame_idx, base, dst, val),
             Instr::NewRegExpUtf16 {
                 dst,
                 pattern,
