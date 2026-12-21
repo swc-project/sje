@@ -1407,6 +1407,10 @@ impl Heap {
         let mut is_own = true;
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
+            if !is_own && obj.has_exotic() && self.is_proxy_obj(oid) {
+                // An inherited property of a Proxy prototype is read by its `[[Get]]`.
+                return self.proxy_get(invoker, oid, pkey, receiver);
+            }
             if obj.has_exotic()
                 && let Some(cell) = self.mapped_argument_cell(oid, pkey)
             {
@@ -2208,6 +2212,10 @@ impl Heap {
         } else {
             let mut proto = self.get_object(obj_id).prototype;
             while let Some(pid) = proto.as_obj_id() {
+                if self.is_proxy_obj(pid) {
+                    // A Proxy prototype handles the write with its `[[Set]]`.
+                    return self.ordinary_set(invoker, proto, pkey, value, receiver);
+                }
                 proto = self.get_object(pid).prototype;
             }
             if !proto.is_null() {
@@ -3032,6 +3040,9 @@ impl Heap {
                 }
                 return self.has_property_invoker(invoker, proto, self.prop_key_to_js(key));
             };
+            if self.is_proxy_obj(next) {
+                return self.proxy_has(invoker, next, key);
+            }
             oid = next;
         }
     }

@@ -8934,6 +8934,73 @@ mod tests {
         assert_eq!(result, "true");
     }
 
+    fn proxy_prototype(trap: &str, body: &str) -> String {
+        run_js(&format!(
+            "var log = []; var px = new Proxy({{}}, {{ {trap} }}); var o = Object.create(px);\n{body}"
+        ))
+    }
+
+    #[test]
+    fn proxy_in_prototype_chain() {
+        let out = proxy_prototype(
+            "get(t, k, r) { log.push(String(k) + (r === o)); return 'pg'; }",
+            "[o.zz, o['yy'], Reflect.get(o, 'xx'), log.join()].join();",
+        );
+        assert_eq!(out, "pg,pg,pg,zztrue,yytrue,xxtrue");
+
+        let out = proxy_prototype(
+            "set(t, k, v, r) { log.push(k + (r === o)); return true; }",
+            "o.a = 1; o['b'] = 2; [Object.keys(o).length, log.join()].join();",
+        );
+        assert_eq!(out, "0,atrue,btrue");
+
+        let out = proxy_prototype(
+            "has(t, k) { log.push(k); return true; }",
+            "['q' in o, 2 in o, log.join()].join();",
+        );
+        assert_eq!(out, "true,true,q,2");
+
+        let out = proxy_prototype(
+            "set(t, k, v, r) { log.push(k); return true; }",
+            "const oo = Object.create(o); oo.a = 1; [Object.keys(oo).length, log.join()].join();",
+        );
+        assert_eq!(out, "0,a");
+
+        let out = proxy_prototype(
+            "set(t, k, v, r) { log.push(k); return true; }",
+            "function C() {}\nObject.setPrototypeOf(C.prototype, px); const c = new C(); c.m = 1; [Object.keys(c).length, log.join()].join();",
+        );
+        assert_eq!(out, "0,m");
+
+        let out = proxy_prototype(
+            "get(t, k, r) { log.push(k); return 'pg'; }",
+            "o.own = 1; log.length = 0; [o.own, log.length].join();",
+        );
+        assert_eq!(out, "1,0");
+    }
+
+    #[test]
+    fn proxy_prototype_without_traps() {
+        let out = run_js(
+            "const o = Object.create(new Proxy({ inherited: 5 }, {})); [o.inherited, 'inherited' in o].join();",
+        );
+        assert_eq!(out, "5,true");
+
+        let out = run_js(
+            "const o = Object.create(new Proxy({ set w(v) { this._w = v; } }, {})); o.w = 5; [o._w, Object.keys(o).join()].join();",
+        );
+        assert_eq!(out, "5,_w");
+
+        let out =
+            run_js("const o = Object.create(new Proxy({}, {})); o.y = 2; Object.keys(o).join();");
+        assert_eq!(out, "y");
+
+        let out = run_js(
+            "const o = Object.create({ x: 1 }); [o.x, 'x' in o, (o.y = 2, Object.keys(o).join())].join();",
+        );
+        assert_eq!(out, "1,true,y");
+    }
+
     #[test]
     fn proxy_own_keys() {
         fn keys(result: &str) -> String {

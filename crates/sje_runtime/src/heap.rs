@@ -4611,6 +4611,10 @@ impl Heap {
     ) -> Option<(ObjId, PropAttrs, JsValue)> {
         let mut cur = Some(obj_id);
         while let Some(oid) = cur {
+            if self.get_object(oid).has_exotic() && self.is_proxy_obj(oid) {
+                // A Proxy has no ordinary properties. Its traps decide.
+                return None;
+            }
             if self.string_wrapper_index(oid, key).is_some() {
                 return Some((oid, Self::string_index_attrs(), JsValue::UNDEFINED));
             }
