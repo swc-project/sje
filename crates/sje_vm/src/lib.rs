@@ -3124,6 +3124,39 @@ mod tests {
     }
 
     #[test]
+    fn class_heritage_requires_constructor() {
+        let result = run_js_err_name("class X extends ({ m() {} }).m {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class X extends (() => {}) {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class X extends (function* () {}) {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class X extends (async function () {}) {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class X extends Math.max {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class X extends 5 {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class X extends {} {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class X extends (() => {}).bind() {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js("class X extends function () { this.a = 1; } {} new X().a");
+        assert_eq!(result, "1");
+
+        let result = run_js("class X extends new Proxy(function () {}, {}) {} typeof new X()");
+        assert_eq!(result, "object");
+    }
+
+    #[test]
     fn with_statement_object_environments() {
         let out = run_js(
             "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; }\no.x = 2; f();",

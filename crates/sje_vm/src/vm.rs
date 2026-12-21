@@ -5818,6 +5818,13 @@ impl Vm {
                     // class inherits from the superclass, or from
                     // `%Function.prototype%` for `extends null`.
                     let sc = self.regs[base + super_ctor as usize];
+                    if !sc.is_null() && !heap.is_constructor_val(sc) {
+                        cold_path();
+                        return Err(JsError::type_error(format!(
+                            "Class extends value {} is not a constructor or null",
+                            heap.value_to_string(sc)
+                        )));
+                    }
                     let cl = heap.get_closure_mut(fid);
                     cl.is_derived = true;
                     if sc.is_object_like() {
