@@ -90,6 +90,17 @@ mod tests {
         ))
     }
 
+    /// Runs `src` with a native stack limit that fits the 2 MiB stack of a test thread.
+    fn run_js_small_stack(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        vm.set_native_stack_limit(1024 * 1024);
+        vm.run(&mut heap).unwrap();
+        heap.captured_output().join("\n")
+    }
+
     fn run_js_gc(src: &str, gc_threshold: usize) -> (String, usize) {
         let module = compile_source(src, "test_gc.js").unwrap();
         let mut heap = Heap::new();
@@ -222,6 +233,72 @@ mod tests {
 
         let reason = stop("function* g() { yield g().next() } g().next()");
         assert_eq!(reason, TerminationReason::CallDepth);
+    }
+
+    #[test]
+    fn native_recursion_depth() {
+        let out = run_js_small_stack(
+            "try { var o = { get a() { return this.a } }; o.a } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "try { function f() { [1].map(f) } f() } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "try { var p = new Proxy({}, { get(t, k, r) { return r[k] } }); p.x } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "try { function f() { f.call() } f() } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "try { var o = { toString() { return '' + o } }; '' + o } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "try { function f() { [2, 1].sort(f) } f() } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "var d = 0; function f() { d++; if (d < 10) [1].forEach(f) } f(); console.log(d)",
+        );
+        assert_eq!(out, "10");
+    }
+
+    #[test]
+    fn async_and_generator_recursion_depth() {
+        let out = run_js_small_stack(
+            "async function f(n) { if (n) await f(n - 1); return n } f(100000).catch(e => console.log(e.name))",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "async function f(n) { if (n) await f(n - 1); return n } f(10).then(v => console.log(v))",
+        );
+        assert_eq!(out, "10");
+
+        let out = run_js_small_stack(
+            "function* g(n) { if (n) yield* g(n - 1); else yield 1 } try { [...g(100000)] } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_small_stack(
+            "function* g(n) { if (n) yield* g(n - 1); else yield 1 } console.log([...g(10)].length)",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js_small_stack(
+            "function* g(n) { if (n) { yield g(n - 1).next().value } else yield 1 } try { g(100000).next() } catch (e) { console.log(e.name) }",
+        );
+        assert_eq!(out, "RangeError");
     }
 
     #[test]
