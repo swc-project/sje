@@ -463,7 +463,9 @@ fn legacy_offset_ms(s: &str) -> Option<f64> {
     let body = &s[1..];
     let (hours, minutes) = match body.split_once(':') {
         Some((hours, minutes)) => (ascii_number(hours, 2)?, ascii_number(minutes, 2)?),
-        None if body.len() == 4 => (ascii_number(&body[..2], 2)?, ascii_number(&body[2..], 2)?),
+        None if body.len() == 4 && body.is_ascii() => {
+            (ascii_number(&body[..2], 2)?, ascii_number(&body[2..], 2)?)
+        }
         None => (ascii_number(body, 2)?, 0),
     };
     (hours <= 23 && minutes <= 59)

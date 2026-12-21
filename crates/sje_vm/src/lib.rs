@@ -5906,6 +5906,18 @@ mod tests {
     }
 
     #[test]
+    fn date_parsing_legacy_non_ascii_offset() {
+        let result = run_js("Date.parse('Jun 15 2021 12:00 GMT+日1')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 +日1')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 GMT+0200')");
+        assert_eq!(result, "1623751200000");
+    }
+
+    #[test]
     fn date_formatting() {
         let result = run_js("Date.parse(new Date(0).toString())");
         assert_eq!(result, "0");
