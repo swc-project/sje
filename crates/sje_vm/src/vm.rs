@@ -615,9 +615,22 @@ impl PreparedModule {
     }
 }
 
+/// Returns an address on the host stack. Only differences between two results are useful.
+#[inline(always)]
+fn host_stack_position() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
 const NONE_U32: u32 = u32::MAX;
 const NONE_U16: u16 = u16::MAX;
 const MAX_CALL_DEPTH: usize = 10_000;
+/// The default number of host stack bytes that nested interpreter loops may use.
+///
+/// The main thread of a process has at least 8 MiB of stack on Linux and macOS. The limit
+/// leaves the rest for the host and for native functions that recurse without re-entering
+/// the interpreter.
+const DEFAULT_NATIVE_STACK_LIMIT: usize = 7 * 1024 * 1024;
 const REG_WINDOW: usize = 256;
 const INITIAL_REGS_LEN: usize = 512;
 
@@ -1011,6 +1024,12 @@ pub struct Vm {
     temp_roots: Vec<ObjId>,
     module_states: HashMap<String, ModuleEvalState>,
     module_records: ModuleRecords,
+    /// The number of interpreter loops that are active on the host stack.
+    native_depth: u32,
+    /// The host stack position where the outermost active interpreter loop started.
+    native_stack_base: usize,
+    /// The number of host stack bytes that nested interpreter loops may use.
+    native_stack_limit: usize,
 }
 
 impl Vm {
@@ -1050,7 +1069,23 @@ impl Vm {
             temp_roots: Vec::new(),
             module_states: HashMap::new(),
             module_records: ModuleRecords::default(),
+            native_depth: 0,
+            native_stack_base: 0,
+            native_stack_limit: DEFAULT_NATIVE_STACK_LIMIT,
         }
+    }
+
+    /// Sets how many bytes of host stack nested interpreter loops may use. The default is
+    /// 7 MiB.
+    ///
+    /// An interpreter loop starts for each call from a native function back into
+    /// JavaScript, such as a getter, a `map` callback, or a Proxy trap, and for each async
+    /// function and generator resume. When the loops use more than `bytes` below the
+    /// outermost loop, the next call throws a `RangeError`. Set a value below the stack size
+    /// of the thread that runs the VM, with room for the host and the native functions
+    /// that are active.
+    pub fn set_native_stack_limit(&mut self, bytes: usize) {
+        self.native_stack_limit = bytes;
     }
 
     #[inline]
@@ -3126,12 +3161,23 @@ impl Vm {
         }
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
-        if heap.has_execution_limits() {
+        // Each nested loop uses host stack, and the frame limit does not bound that use.
+        let stack_pos = host_stack_position();
+        if self.native_depth == 0 {
+            self.native_stack_base = stack_pos;
+        } else if stack_pos.abs_diff(self.native_stack_base) > self.native_stack_limit {
+            cold_path();
+            return Err(JsError::range_error("Maximum call stack size exceeded"));
+        }
+        self.native_depth += 1;
+        let result = if heap.has_execution_limits() {
             cold_path();
             self.run_inner_limited(heap, min_depth)
         } else {
             self.run_inner_unlimited(heap, min_depth)
-        }
+        };
+        self.native_depth -= 1;
+        result
     }
 
     #[inline(never)]
