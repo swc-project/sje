@@ -63,3 +63,60 @@ fn missing_runtime_lib() {
     assert!(!build.status.success());
     assert!(!dir.join("main").exists());
 }
+
+fn assert_input_kept(dir: &Path, args: &[&str]) {
+    let output = Command::new(SJE)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{args:?}");
+    assert_eq!(fs::read(dir.join("a.js")).unwrap(), b"console.log(1);");
+}
+
+#[test]
+fn output_names_input() {
+    let dir = work_dir("output_names_input");
+    fs::write(dir.join("a.js"), "console.log(1);").unwrap();
+    let absolute = dir.join("a.js");
+    let absolute = absolute.to_str().unwrap();
+
+    assert_input_kept(&dir, &["build", "a.js", "-o", "a.js"]);
+    assert_input_kept(&dir, &["build", "a.js", "-o", "./a.js"]);
+    assert_input_kept(&dir, &["build", "a.js", "-o", absolute]);
+    assert_input_kept(&dir, &["build", "a.js", "--emit=obj", "-o", "a.js"]);
+    assert_input_kept(&dir, &["compile", "a.js", "-o", "a.js"]);
+    assert_input_kept(&dir, &["compile", "a.js", "-o", "./a.js"]);
+    assert_input_kept(&dir, &["compile", "a.js", "-o", absolute]);
+
+    std::os::unix::fs::symlink("a.js", dir.join("a.lnk")).unwrap();
+    assert_input_kept(&dir, &["compile", "a.js", "-o", "a.lnk"]);
+    assert_input_kept(&dir, &["build", "a.js", "-o", "a.lnk"]);
+
+    fs::hard_link(dir.join("a.js"), dir.join("a.hard")).unwrap();
+    assert_input_kept(&dir, &["compile", "a.js", "-o", "a.hard"]);
+}
+
+#[test]
+fn output_differs_from_input() {
+    let dir = work_dir("output_differs_from_input");
+    fs::write(dir.join("a.js"), "console.log(1);").unwrap();
+
+    let compile = Command::new(SJE)
+        .current_dir(&dir)
+        .args(["compile", "a.js", "-o", "a.sjec"])
+        .status()
+        .unwrap();
+    assert!(compile.success());
+    assert!(dir.join("a.sjec").is_file());
+    assert_eq!(fs::read(dir.join("a.js")).unwrap(), b"console.log(1);");
+
+    let build = Command::new(SJE)
+        .current_dir(&dir)
+        .args(["build", "a.js", "-o", "a.o"])
+        .status()
+        .unwrap();
+    assert!(build.success());
+    assert!(dir.join("a.o").is_file());
+    assert_eq!(fs::read(dir.join("a.js")).unwrap(), b"console.log(1);");
+}

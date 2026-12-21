@@ -62,6 +62,13 @@ pub(crate) fn validate_module(module: &CompiledModule) -> Result<(), &'static st
         if !str_ok(func.name_str) {
             return Err("function name out of range");
         }
+        let source = func.source;
+        if !source.is_empty()
+            && !(module.source.is_char_boundary(source.start as usize)
+                && module.source.is_char_boundary(source.end as usize))
+        {
+            return Err("function source range out of range");
+        }
         cx.check_function()?;
     }
     Ok(())

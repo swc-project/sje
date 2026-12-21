@@ -176,3 +176,26 @@ fn unhandled_rejections() {
     let out = run("Promise.reject(1).catch(() => {})");
     assert!(out.status.success());
 }
+
+#[test]
+fn uncaught() {
+    fn eval_error(source: &str) -> (bool, String) {
+        let output = Command::new(SJE).args(["-e", source]).output().unwrap();
+        (output.status.success(), stderr(&output))
+    }
+
+    let (ok, error) = eval_error("throw new Error('boom')");
+    assert!(!ok);
+    assert_eq!(error, "Uncaught Error: boom\n");
+
+    let (ok, error) = eval_error("throw 5");
+    assert!(!ok);
+    assert_eq!(error, "Uncaught 5\n");
+
+    let (ok, error) = eval_error("null.x");
+    assert!(!ok);
+    assert_eq!(
+        error,
+        "TypeError: Cannot read properties of null (reading 'x')\n"
+    );
+}
