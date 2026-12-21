@@ -1959,6 +1959,18 @@ impl Vm {
         }
     }
 
+    /// Returns the error of the evaluation of the module with namespace object `ns`, when the
+    /// evaluation failed. A module with a top-level `await` can fail after
+    /// [`Self::import_module`] returned, so the caller checks again after it drove the
+    /// microtasks.
+    pub fn module_evaluation_error(&self, ns: ObjId) -> Option<JsError> {
+        let key = self.module_key_by_ns.get(&ns)?;
+        match self.module_states.get(key) {
+            Some(ModuleEvalState::Failed(err)) => Some(err.clone()),
+            _ => None,
+        }
+    }
+
     /// Loads a source module through this VM's loader and returns its namespace.
     /// Repeated imports share the module cache. The caller drives microtasks.
     pub fn import_module(&mut self, heap: &mut Heap, spec: &str) -> JsResult<ObjId> {
