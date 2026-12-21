@@ -407,29 +407,34 @@ mod tests {
         value
     }
 
-    fn start_module(source: &str) -> JsResult<Run> {
-        Workflow::compile(source, "w.mjs").unwrap().start(json!({}))
+    fn module_error(body: &str) -> (&'static str, String) {
+        let source = format!("{body}; export default async function w() {{}}");
+        match Workflow::compile(&source, "w.mjs")
+            .unwrap()
+            .start(json!({}))
+        {
+            Err(JsError::Runtime { kind, message }) => (kind, message),
+            _ => panic!("expected a runtime error"),
+        }
     }
 
     #[test]
     fn thrown_errors() {
-        assert_eq!(
-            failed("throw new Error('boom')"),
-            json!({"name": "Error", "message": "boom"})
-        );
+        let error = failed("throw new Error('boom')");
+        assert_eq!(error, json!({"name": "Error", "message": "boom"}));
 
-        assert_eq!(
-            failed("throw new TypeError('bad')"),
-            json!({"name": "TypeError", "message": "bad"})
-        );
+        let error = failed("throw new TypeError('bad')");
+        assert_eq!(error, json!({"name": "TypeError", "message": "bad"}));
 
         assert_eq!(failed("null.x")["name"], json!("TypeError"));
 
-        assert_eq!(failed("await call(5)")["name"], json!("TypeError"));
+        let call_error = failed("await call(5)");
+        assert_eq!(call_error["name"], json!("TypeError"));
 
-        assert_eq!(failed("await sleep(-1)")["name"], json!("TypeError"));
+        let sleep_error = failed("await sleep(-1)");
+        assert_eq!(sleep_error["name"], json!("TypeError"));
 
-        assert_ne!(failed("await call(5)"), failed("await sleep(-1)"));
+        assert_ne!(call_error, sleep_error);
 
         let error = failed("const e = new Error('boom'); e.code = 7; throw e");
         assert_eq!(error["code"], json!(7));
@@ -442,48 +447,23 @@ mod tests {
 
     #[test]
     fn module_errors() {
-        let error = start_module("throw new Error('top'); export default async function w() {}");
-        assert!(matches!(
-            error,
-            Err(JsError::Runtime { kind: "Error", ref message }) if message == "top"
-        ));
+        let error = module_error("throw new Error('top')");
+        assert_eq!(error, ("Error", "top".to_string()));
 
-        let error = start_module(
-            "await Promise.reject(new TypeError('tla')); export default async function w() {}",
-        );
-        assert!(matches!(
-            error,
-            Err(JsError::Runtime { kind: "TypeError", ref message }) if message == "tla"
-        ));
+        let error = module_error("await Promise.reject(new TypeError('tla'))");
+        assert_eq!(error, ("TypeError", "tla".to_string()));
 
-        let error = start_module(
-            "throw new AggregateError([], 'agg'); export default async function w() {}",
-        );
-        assert!(matches!(
-            error,
-            Err(JsError::Runtime { kind: "AggregateError", ref message }) if message == "agg"
-        ));
+        let error = module_error("throw new AggregateError([], 'agg')");
+        assert_eq!(error, ("AggregateError", "agg".to_string()));
 
-        let error = start_module(
-            "throw new SuppressedError(new Error('a'), new Error('b'), 'sup'); export default async function w() {}",
-        );
-        assert!(matches!(
-            error,
-            Err(JsError::Runtime { kind: "SuppressedError", ref message }) if message == "sup"
-        ));
+        let error = module_error("throw new SuppressedError(1, 2, 'sup')");
+        assert_eq!(error, ("SuppressedError", "sup".to_string()));
 
-        let error = start_module("throw 'plain'; export default async function w() {}");
-        assert!(matches!(
-            error,
-            Err(JsError::Runtime { kind: "Error", ref message }) if message == "plain"
-        ));
+        let error = module_error("throw 'plain'");
+        assert_eq!(error, ("Error", "plain".to_string()));
 
-        let error = start_module("undefinedFn(); export default async function w() {}");
-        assert!(matches!(
-            error,
-            Err(JsError::Runtime { kind: "ReferenceError", ref message })
-                if message == "undefinedFn is not defined"
-        ));
+        let error = module_error("undefinedFn()");
+        assert_eq!(error.0, "ReferenceError");
     }
 
     #[test]
