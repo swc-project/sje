@@ -1281,6 +1281,13 @@ struct ColdFnStacks<B> {
     /// The hidden binding that holds the object with the variables that direct eval code
     /// declares in this function (see [`ModuleCompiler::declare_eval_var_object`]).
     eval_vars: Option<String>,
+    /// The number of locals that belong to the parameter environment, when the function has
+    /// parameter expressions and eval variables. The body then has a separate variable
+    /// environment, so these bindings are not the ones that eval code declares.
+    param_env_locals: Option<usize>,
+    /// The names of the imported bindings of eval code that are parameters of a function with
+    /// parameter expressions ([`EvalBinding::param`]).
+    param_env_names: Vec<String>,
 }
 
 impl<B> Default for ColdFnStacks<B> {
@@ -1293,6 +1300,8 @@ impl<B> Default for ColdFnStacks<B> {
             with_scopes: Vec::new(),
             derived_ctor_fn_var: None,
             eval_vars: None,
+            param_env_locals: None,
+            param_env_names: Vec::new(),
         }
     }
 }
@@ -2723,6 +2732,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
             if binding.own {
                 self.eval_own_names.push(binding.name);
+            } else if binding.param {
+                self.cur_mut().cold_mut().param_env_names.push(binding.name);
             }
         }
     }
@@ -3398,8 +3409,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .map(|(_, d)| d)
                 .or_else(|| (name == "arguments" && !fb.is_arrow && !fb.is_top_level).then_some(0));
             if let Some(cold) = fb.cold() {
+                // A parameter of a function with parameter expressions is not in the
+                // environment of the body, so the variable object of eval code hides it.
+                let param_binding = cold
+                    .param_env_locals
+                    .zip(fb.locals.iter().rposition(|l| l.name == name))
+                    .is_some_and(|(count, idx)| idx < count)
+                    || (fn_idx == 0
+                        && binding_depth.is_some_and(|d| d <= self.eval_level_base)
+                        && cold.param_env_names.iter().any(|n| n == name));
                 for (with_idx, scope) in cold.with_scopes.iter().enumerate().rev() {
-                    if binding_depth.is_some_and(|d| scope.depth <= d) {
+                    if binding_depth.is_some_and(|d| scope.depth <= d)
+                        && !(param_binding && scope.implicit)
+                    {
                         break;
                     }
                     out.push((fn_idx, with_idx));
@@ -7743,7 +7765,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_load_arguments_into(storage);
         }
 
-        self.bind_formal_params(items, rest)?;
+        self.bind_formal_params_with_eval_vars(has_eval_vars, items, rest)?;
 
         // With parameter expressions, the declarations of the body are in a separate
         // environment (ECMA-262 FunctionDeclarationInstantiation step 28). If the body
@@ -8483,7 +8505,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.capture_derived_ctor_this();
         let has_eval_vars = self.declare_eval_var_object(fn_node);
 
-        self.bind_formal_params(items, rest)?;
+        self.bind_formal_params_with_eval_vars(has_eval_vars, items, rest)?;
 
         let dst = self.cur_mut().alloc_reg();
         self.compile_expr_into(expr, dst)?;
@@ -8495,6 +8517,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
+    }
+
+    /// Binds the formal parameters `items` and `rest`. With parameter expressions and a
+    /// variable object for eval code (`has_eval_vars`), the declarations of the body are in an
+    /// environment that is separate from the parameters (ECMA-262
+    /// FunctionDeclarationInstantiation step 28). The variable object belongs to that
+    /// environment: functions in the parameter list do not see it, and the parameter bindings
+    /// are not the ones that the `var` declarations of eval code reuse.
+    fn bind_formal_params_with_eval_vars(
+        &mut self,
+        has_eval_vars: bool,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) -> CompileResult {
+        if !has_eval_vars || !self.has_param_expressions(items, rest) {
+            return self.bind_formal_params(items, rest);
+        }
+        let var_scope = self.cur_mut().cold_mut().with_scopes.pop();
+        self.active_withs -= 1;
+        let res = self.bind_formal_params(items, rest);
+        let count = self.cur().locals.len();
+        let cold = self.cur_mut().cold_mut();
+        cold.with_scopes.extend(var_scope);
+        cold.param_env_locals = Some(count);
+        self.active_withs += 1;
+        res
     }
 
     /// Whether the formal parameters `items` and `rest` have parameter expressions: an
@@ -12987,7 +13035,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let mut bindings = Vec::new();
         let last = self.fn_stack.len() - 1;
         for (fn_idx, fb) in self.fn_stack.iter().enumerate().rev() {
-            for binding in fb.locals.iter().rev() {
+            let param_env = fb.cold().and_then(|c| c.param_env_locals);
+            for (local_idx, binding) in fb.locals.iter().enumerate().rev() {
                 let name = binding.name.as_ref();
                 let kind = if name.starts_with("%evalvars") {
                     EvalBindingKind::VarObject
@@ -13006,24 +13055,33 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 // The bindings of the main function of eval code are the bindings around its
                 // call: their scope depths are their levels.
-                let (level, own) = if fn_idx == 0 && binding.scope_depth <= self.eval_level_base {
-                    // The imported bindings belong to the function of the outer call, not
-                    // to a function that this code defines.
-                    (
-                        binding.scope_depth,
-                        fn_idx == last && self.eval_own_names.iter().any(|n| n == name),
-                    )
-                } else {
-                    (
-                        self.eval_level_base + fn_idx as u32 + 1,
-                        fn_idx == last && binding.scope_depth == 0 && fn_idx != 0,
-                    )
-                };
+                let (level, own, param) =
+                    if fn_idx == 0 && binding.scope_depth <= self.eval_level_base {
+                        // The imported bindings belong to the function of the outer call, not
+                        // to a function that this code defines.
+                        (
+                            binding.scope_depth,
+                            fn_idx == last && self.eval_own_names.iter().any(|n| n == name),
+                            fb.cold()
+                                .is_some_and(|c| c.param_env_names.iter().any(|n| n == name)),
+                        )
+                    } else {
+                        let in_function = fn_idx != 0 && binding.scope_depth == 0;
+                        let param = in_function
+                            && kind != EvalBindingKind::VarObject
+                            && param_env.is_some_and(|count| local_idx < count);
+                        (
+                            self.eval_level_base + fn_idx as u32 + 1,
+                            fn_idx == last && in_function && !param,
+                            param,
+                        )
+                    };
                 bindings.push(EvalBinding {
                     name: name.to_owned(),
                     kind,
                     level,
                     own,
+                    param,
                 });
             }
         }
@@ -14552,6 +14610,17 @@ mod tests {
 
         let ctx = eval_ctx("function f(a) { return () => eval('1'); }");
         assert_eq!(bindings(&ctx), [("arguments", false), ("a", false)]);
+
+        let ctx = eval_ctx("function f(a = 1, g = () => a) { var v; eval('1'); }");
+        assert_eq!(
+            bindings(&ctx),
+            [
+                ("arguments", false),
+                ("a", false),
+                ("g", false),
+                ("v", true)
+            ]
+        );
 
         let ctx = eval_ctx("function f() { let l; { const c = 1; eval('1'); } }");
         assert_eq!(

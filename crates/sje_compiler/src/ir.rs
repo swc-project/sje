@@ -1153,6 +1153,10 @@ pub struct EvalBinding {
     /// Whether the binding is in the variable environment of the function that contains the
     /// call. A `var` or function declaration in the eval code then reuses the binding.
     pub own: bool,
+    /// Whether the binding is a parameter of a function with parameter expressions. The body
+    /// of such a function has a separate variable environment, so the variable object of the
+    /// function hides the parameter, and the binding is not `own`.
+    pub param: bool,
 }
 
 /// How eval code can use an [`EvalBinding`].
@@ -1217,7 +1221,11 @@ impl DirectEvalContext {
             out.push(' ');
             out.push(Self::BINDING_PREFIX);
             out.push(binding.kind.to_char());
-            out.push(if binding.own { 'o' } else { '-' });
+            out.push(match (binding.own, binding.param) {
+                (true, _) => 'o',
+                (false, true) => 'p',
+                (false, false) => '-',
+            });
             out.push_str(&binding.level.to_string());
             out.push(':');
             out.push_str(&binding.name);
@@ -1252,13 +1260,14 @@ impl DirectEvalContext {
     fn decode_binding(encoded: &str) -> Option<EvalBinding> {
         let mut chars = encoded.chars();
         let kind = EvalBindingKind::from_char(chars.next()?)?;
-        let own = chars.next()? == 'o';
+        let owner = chars.next()?;
         let (level, name) = chars.as_str().split_once(':')?;
         Some(EvalBinding {
             name: name.to_owned(),
             kind,
             level: level.parse().ok()?,
-            own,
+            own: owner == 'o',
+            param: owner == 'p',
         })
     }
 }

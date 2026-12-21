@@ -10400,6 +10400,23 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             ),
             "2,1"
         );
+
+        assert_eq!(
+            run_js(
+                "function f(a = 1, g = () => a) { eval('var a = 2'); return [a, g()].join(); } f()"
+            ),
+            "2,1"
+        );
+
+        assert_eq!(
+            run_js("function f(a = 1) { eval('a = 3'); return a; } f()"),
+            "3"
+        );
+
+        assert_eq!(
+            run_js("function f(a = 1) { eval('var a = 2'); return eval('a'); } f()"),
+            "2"
+        );
     }
 
     #[test]
