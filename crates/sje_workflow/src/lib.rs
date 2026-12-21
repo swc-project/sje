@@ -71,6 +71,67 @@ fn to_json(heap: &mut Heap, vm: &mut dyn JsInvoker, value: JsValue) -> JsResult<
     serde_json::from_str(heap.get_str(id)).map_err(|e| JsError::type_error(e.to_string()))
 }
 
+/// Converts a rejection reason. An `Error` object has no enumerable `name` or
+/// `message`, so it becomes an object with both and its enumerable properties.
+fn failure_json(heap: &mut Heap, vm: &mut dyn JsInvoker, reason: JsValue) -> JsResult<Json> {
+    let Some((name, message)) = error_details(heap, vm, reason)? else {
+        return to_json(heap, vm, reason);
+    };
+    let mut fields = match to_json(heap, vm, reason)? {
+        Json::Object(fields) => fields,
+        _ => Default::default(),
+    };
+    fields.insert("name".into(), name.into());
+    fields.insert("message".into(), message.into());
+    Ok(Json::Object(fields))
+}
+
+/// Reads the `name` and `message` of an `Error` object.
+fn error_details(
+    heap: &mut Heap,
+    vm: &mut dyn JsInvoker,
+    value: JsValue,
+) -> JsResult<Option<(String, String)>> {
+    if !value.as_obj_id().is_some_and(|id| heap.is_error_object(id)) {
+        return Ok(None);
+    }
+    let mut read = |field: &str, default: &str| {
+        let key = heap.intern(field);
+        let value = heap.get_property_invoker(vm, value, key)?;
+        Ok::<_, JsError>(if value.is_undefined() {
+            default.to_owned()
+        } else {
+            heap.value_to_string(value)
+        })
+    };
+    let name = read("name", "Error")?;
+    let message = read("message", "")?;
+    Ok(Some((name, message)))
+}
+
+/// Makes a module evaluation failure readable after its heap is dropped.
+fn detach(heap: &mut Heap, vm: &mut dyn JsInvoker, error: JsError) -> JsError {
+    let JsError::Thrown(value) = error else {
+        return error;
+    };
+    let (name, message) = match error_details(heap, vm, value) {
+        Ok(Some(details)) => details,
+        _ => ("Error".into(), heap.value_to_string(value)),
+    };
+    let kind = [
+        "TypeError",
+        "ReferenceError",
+        "RangeError",
+        "SyntaxError",
+        "EvalError",
+        "URIError",
+    ]
+    .into_iter()
+    .find(|kind| *kind == name)
+    .unwrap_or("Error");
+    JsError::Runtime { kind, message }
+}
+
 fn emit(
     heap: &mut Heap,
     vm: &mut dyn JsInvoker,
@@ -127,13 +188,33 @@ impl Workflow {
     }
 
     /// Starts a fresh VM without a file system module loader.
+    ///
+    /// A module that throws reports `JsError::Runtime` with the error kind and
+    /// message, because a thrown value cannot outlive the failed start.
     pub fn start(&self, input: Json) -> JsResult<Run> {
         let mut heap = Heap::new();
         let mut vm =
             Vm::with_module_loader(self.module.clone(), &mut heap, MemoryLoader::default());
+        self.start_in(&mut heap, &mut vm, input)
+            .map_err(|error| detach(&mut heap, &mut vm, error))
+            .map(|(result, requests)| Run {
+                result: heap.persist(result),
+                heap,
+                vm,
+                requests,
+                terminal: None,
+            })
+    }
+
+    fn start_in(
+        &self,
+        heap: &mut Heap,
+        vm: &mut Vm,
+        input: Json,
+    ) -> JsResult<(JsValue, Rc<RefCell<Requests>>)> {
         let requests = Rc::new(RefCell::new(Requests::default()));
-        let entry = vm.append_module(self.prelude.clone(), &mut heap);
-        let install = vm.call_proto(&mut heap, entry, None, JsValue::UNDEFINED, &[], None)?;
+        let entry = vm.append_module(self.prelude.clone(), heap);
+        let install = vm.call_proto(heap, entry, None, JsValue::UNDEFINED, &[], None)?;
         let state = heap.alloc_host_object(requests.clone());
         let callback = heap.alloc_exotic_object(
             Some(heap.protos.function_proto),
@@ -144,26 +225,20 @@ impl Workflow {
             },
         );
         vm.invoke(
-            &mut heap,
+            heap,
             install,
             JsValue::UNDEFINED,
             &[JsValue::from_obj_id(callback)],
         )?;
-        let namespace = vm.run_module(&mut heap, &self.filename)?;
+        let namespace = vm.run_module(heap, &self.filename)?;
         let key = heap.intern("default");
-        let function = heap.get_property_invoker(&mut vm, JsValue::from_obj_id(namespace), key)?;
-        let input = json_parse(&mut heap, &input.to_string())?;
-        let result = vm.invoke(&mut heap, function, JsValue::UNDEFINED, &[input])?;
+        let function = heap.get_property_invoker(vm, JsValue::from_obj_id(namespace), key)?;
+        let input = json_parse(heap, &input.to_string())?;
+        let result = vm.invoke(heap, function, JsValue::UNDEFINED, &[input])?;
         if !heap.is_promise(result) {
             return Err(JsError::type_error("workflow must return a Promise"));
         }
-        Ok(Run {
-            result: heap.persist(result),
-            heap,
-            vm,
-            requests,
-            terminal: None,
-        })
+        Ok((result, requests))
     }
 }
 
@@ -179,7 +254,8 @@ pub struct Run {
 impl Run {
     /// Drain reactions and report outstanding operations in creation order.
     /// Once the workflow settles, discard any operations it did not await.
-    /// An absent result (`undefined`) becomes JSON null.
+    /// An absent result (`undefined`) becomes JSON null. A thrown `Error`
+    /// becomes `Failed` with its `name`, `message` and enumerable properties.
     pub fn poll(&mut self) -> JsResult<Poll> {
         if let Some(result) = &self.terminal {
             return Ok(result.clone());
@@ -211,7 +287,7 @@ impl Run {
                 Poll::Done(to_json(&mut self.heap, &mut self.vm, value)?)
             }
             PromiseStatus::Rejected(reason) => {
-                Poll::Failed(to_json(&mut self.heap, &mut self.vm, reason)?)
+                Poll::Failed(failure_json(&mut self.heap, &mut self.vm, reason)?)
             }
         };
         self.requests.borrow_mut().pending.clear();
@@ -327,6 +403,70 @@ mod tests {
 
         let mut run = start("await new Promise(() => {})");
         assert!(run.poll().is_err());
+    }
+
+    fn failed(body: &str) -> Json {
+        let Poll::Failed(value) = start(body).poll().unwrap() else {
+            panic!("expected a failure")
+        };
+        value
+    }
+
+    fn start_module(source: &str) -> JsResult<Run> {
+        Workflow::compile(source, "w.mjs").unwrap().start(json!({}))
+    }
+
+    #[test]
+    fn thrown_errors() {
+        assert_eq!(
+            failed("throw new Error('boom')"),
+            json!({"name": "Error", "message": "boom"})
+        );
+        assert_eq!(
+            failed("throw new TypeError('bad')"),
+            json!({"name": "TypeError", "message": "bad"})
+        );
+        assert_eq!(failed("null.x")["name"], json!("TypeError"));
+        assert_eq!(failed("await call(5)")["name"], json!("TypeError"));
+        assert_eq!(failed("await sleep(-1)")["name"], json!("TypeError"));
+        assert_ne!(failed("await call(5)"), failed("await sleep(-1)"));
+
+        let error = failed("const e = new Error('boom'); e.code = 7; throw e");
+        assert_eq!(error["code"], json!(7));
+        assert_eq!(error["message"], json!("boom"));
+
+        assert_eq!(failed("throw 'plain'"), json!("plain"));
+        assert_eq!(failed("throw {code: 7}"), json!({"code": 7}));
+    }
+
+    #[test]
+    fn module_errors() {
+        let error = start_module("throw new Error('top'); export default async function w() {}");
+        assert!(matches!(
+            error,
+            Err(JsError::Runtime { kind: "Error", ref message }) if message == "top"
+        ));
+
+        let error = start_module(
+            "await Promise.reject(new TypeError('tla')); export default async function w() {}",
+        );
+        assert!(matches!(
+            error,
+            Err(JsError::Runtime { kind: "TypeError", ref message }) if message == "tla"
+        ));
+
+        let error = start_module("throw 'plain'; export default async function w() {}");
+        assert!(matches!(
+            error,
+            Err(JsError::Runtime { kind: "Error", ref message }) if message == "plain"
+        ));
+
+        let error = start_module("undefinedFn(); export default async function w() {}");
+        assert!(matches!(
+            error,
+            Err(JsError::Runtime { kind: "ReferenceError", ref message })
+                if message == "undefinedFn is not defined"
+        ));
     }
 
     #[test]
