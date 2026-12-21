@@ -1883,8 +1883,8 @@ fn dv_get_buffer(
     Ok(JsValue::from_obj_id(dv.buffer))
 }
 
-/// ECMA-262 25.3.4.2 `get DataView.prototype.byteLength`, which returns 0 when the
-/// view is out of bounds.
+/// ECMA-262 25.3.4.2 `get DataView.prototype.byteLength`, which throws a `TypeError`
+/// when the view is out of bounds or its buffer is detached.
 fn dv_get_byte_length(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
@@ -1892,12 +1892,14 @@ fn dv_get_byte_length(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let oid = require_data_view(h, t)?;
-    let len = h.data_view_byte_len(oid).unwrap_or(0);
+    let Some(len) = h.data_view_byte_len(oid) else {
+        return Err(dv_out_of_bounds());
+    };
     Ok(JsValue::from_number(len as f64))
 }
 
-/// ECMA-262 25.3.4.3 `get DataView.prototype.byteOffset`, which returns 0 when the
-/// view is out of bounds.
+/// ECMA-262 25.3.4.3 `get DataView.prototype.byteOffset`, which throws a `TypeError`
+/// when the view is out of bounds or its buffer is detached.
 fn dv_get_byte_offset(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
@@ -1906,12 +1908,16 @@ fn dv_get_byte_offset(
 ) -> JsResult<JsValue> {
     let oid = require_data_view(h, t)?;
     if h.data_view_byte_len(oid).is_none() {
-        return Ok(JsValue::from_number(0.0));
+        return Err(dv_out_of_bounds());
     }
     let Some(ExoticObject::DataView(dv)) = h.get_object(oid).exotic() else {
         unreachable!()
     };
     Ok(JsValue::from_number(dv.byte_offset as f64))
+}
+
+fn dv_out_of_bounds() -> JsError {
+    JsError::type_error("DataView buffer is detached or out of bounds")
 }
 
 fn dv_checked_buf_offset(
@@ -1921,9 +1927,7 @@ fn dv_checked_buf_offset(
     len: usize,
 ) -> JsResult<(ObjId, usize)> {
     let Some(dv_len) = heap.data_view_byte_len(oid) else {
-        return Err(JsError::type_error(
-            "DataView buffer is detached or out of bounds",
-        ));
+        return Err(dv_out_of_bounds());
     };
     if off.checked_add(len).is_none_or(|end| end > dv_len) {
         return Err(JsError::range_error(

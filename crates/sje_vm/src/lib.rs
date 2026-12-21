@@ -5499,9 +5499,49 @@ mod tests {
         assert_eq!(out, "TypeError");
 
         let out = run_js(
-            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(0); r.push(dv.byteLength, dv.byteOffset); r.join()",
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(1); r.push(dv.byteLength, dv.byteOffset); r.join()",
         );
-        assert_eq!(out, "true,3,1,0,0");
+        assert_eq!(out, "true,3,1,0,1");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); b.resize(0); dv.byteLength",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); b.resize(0); dv.byteOffset",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8, { maxByteLength: 16 }); const dv = new DataView(b, 2, 4); b.resize(4); dv.byteLength",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8, { maxByteLength: 16 }); const dv = new DataView(b, 2, 4); b.resize(4); dv.byteOffset",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8); const dv = new DataView(b, 4); b.transfer(); dv.byteLength",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8); const dv = new DataView(b, 4); b.transfer(); dv.byteOffset",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const dv = new DataView(new ArrayBuffer(8), 2, 4); [dv.byteLength, dv.byteOffset].join()",
+        );
+        assert_eq!(out, "4,2");
+
+        let out = run_js(
+            "const dv = new DataView(new ArrayBuffer(8), 8); [dv.byteLength, dv.byteOffset].join()",
+        );
+        assert_eq!(out, "0,8");
 
         let out = run_js_err("DataView.prototype.byteOffset");
         assert_eq!(out, "TypeError");
