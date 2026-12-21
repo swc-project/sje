@@ -429,6 +429,9 @@ pub enum ExoticObject {
     PrimitiveWrapper(JsValue),
     /// The `[[ParameterMap]]` of a mapped arguments object (ECMA-262 10.4.4).
     MappedArguments(Box<crate::arguments::MappedArgumentsState>),
+    /// A frozen object created by `JSON.rawJSON` (ECMA-262 `[[IsRawJSON]]` internal slot).
+    /// Its `rawJSON` own property holds the text that `JSON.stringify` writes.
+    RawJson,
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.

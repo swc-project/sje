@@ -615,9 +615,22 @@ impl PreparedModule {
     }
 }
 
+/// Returns an address on the host stack. Only differences between two results are useful.
+#[inline(always)]
+fn host_stack_position() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
 const NONE_U32: u32 = u32::MAX;
 const NONE_U16: u16 = u16::MAX;
 const MAX_CALL_DEPTH: usize = 10_000;
+/// The default number of host stack bytes that nested interpreter loops may use.
+///
+/// The main thread of a process has at least 8 MiB of stack on Linux and macOS. The limit
+/// leaves the rest for the host and for native functions that recurse without re-entering
+/// the interpreter.
+const DEFAULT_NATIVE_STACK_LIMIT: usize = 7 * 1024 * 1024;
 const REG_WINDOW: usize = 256;
 const INITIAL_REGS_LEN: usize = 512;
 
@@ -1011,6 +1024,12 @@ pub struct Vm {
     temp_roots: Vec<ObjId>,
     module_states: HashMap<String, ModuleEvalState>,
     module_records: ModuleRecords,
+    /// The number of interpreter loops that are active on the host stack.
+    native_depth: u32,
+    /// The host stack position where the outermost active interpreter loop started.
+    native_stack_base: usize,
+    /// The number of host stack bytes that nested interpreter loops may use.
+    native_stack_limit: usize,
 }
 
 impl Vm {
@@ -1050,7 +1069,23 @@ impl Vm {
             temp_roots: Vec::new(),
             module_states: HashMap::new(),
             module_records: ModuleRecords::default(),
+            native_depth: 0,
+            native_stack_base: 0,
+            native_stack_limit: DEFAULT_NATIVE_STACK_LIMIT,
         }
+    }
+
+    /// Sets how many bytes of host stack nested interpreter loops may use. The default is
+    /// 7 MiB.
+    ///
+    /// An interpreter loop starts for each call from a native function back into
+    /// JavaScript, such as a getter, a `map` callback, or a Proxy trap, and for each async
+    /// function and generator resume. When the loops use more than `bytes` below the
+    /// outermost loop, the next call throws a `RangeError`. Set a value below the stack size
+    /// of the thread that runs the VM, with room for the host and the native functions
+    /// that are active.
+    pub fn set_native_stack_limit(&mut self, bytes: usize) {
+        self.native_stack_limit = bytes;
     }
 
     #[inline]
@@ -1402,9 +1437,8 @@ impl Vm {
         newly_cached.push((key.to_owned(), ns));
 
         let compiled = match source {
-            ModuleSource::Source(text) if !is_json => {
-                compile_module_source(&text, key).map_err(|e| JsError::syntax_error(e.message))?
-            }
+            ModuleSource::Source(text) if !is_json => compile_module_source(&text, key)
+                .map_err(|e| JsError::syntax_error(e.to_string()))?,
             ModuleSource::Json(text) | ModuleSource::Source(text) => {
                 let parsed = sje_runtime::json::json_parse(heap, &text)?;
                 let def_key = heap.intern("default");
@@ -1919,7 +1953,10 @@ impl Vm {
         let global_this = JsValue::from_obj_id(heap.global_obj);
         let res = self.call_proto(heap, 0, None, global_this, &[], None)?;
         if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(self)?;
+            let mark = heap.push_gc_root(res);
+            let drained = heap.drain_microtasks(self);
+            heap.truncate_gc_roots(mark);
+            drained?;
         }
         Ok(res)
     }
@@ -3127,12 +3164,23 @@ impl Vm {
         }
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
-        if heap.has_execution_limits() {
+        // Each nested loop uses host stack, and the frame limit does not bound that use.
+        let stack_pos = host_stack_position();
+        if self.native_depth == 0 {
+            self.native_stack_base = stack_pos;
+        } else if stack_pos.abs_diff(self.native_stack_base) > self.native_stack_limit {
+            cold_path();
+            return Err(JsError::range_error("Maximum call stack size exceeded"));
+        }
+        self.native_depth += 1;
+        let result = if heap.has_execution_limits() {
             cold_path();
             self.run_inner_limited(heap, min_depth)
         } else {
             self.run_inner_unlimited(heap, min_depth)
-        }
+        };
+        self.native_depth -= 1;
+        result
     }
 
     #[inline(never)]
@@ -3879,7 +3927,7 @@ impl Vm {
                                     from_usize_len(heap.get_array(aid).elements.len());
                             } else if let Some(sid) = target.as_str_id() {
                                 regs[instr.a() as usize] =
-                                    from_usize_len(heap.get_string(sid).utf16_len());
+                                    from_usize_len(heap.string_utf16_len(sid));
                             } else if let Some(oid) = target.as_obj_id() {
                                 debug_assert!(
                                     (instr.d() as usize) < prepared.vm_ics[proto_id].len()
@@ -3958,13 +4006,15 @@ impl Vm {
                                         }
                                         heap.get_array_mut(aid).elements[i] = v;
                                     } else {
-                                        if i == arr.elements.len() {
+                                        let grown = i + 1 - arr.elements.len();
+                                        if grown == 1 {
                                             arr.elements.push(v);
                                         } else {
                                             arr.elements.resize(i + 1, JsValue::EMPTY);
                                             arr.elements[i] = v;
                                         }
                                         heap.sync_array_view(aid);
+                                        heap.charge_gc_growth(grown * size_of::<JsValue>());
                                     }
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
@@ -4786,6 +4836,13 @@ impl Vm {
                 heap.set_global_binding(self, key, val, strict)?;
                 Ok(None)
             }
+            Instr::InitGlobal { name, src } => {
+                let key = self.prepared.str_ids[name as usize];
+                let val = self.regs[base + src as usize];
+                let strict = self.prepared.module.functions[proto_id].strict;
+                heap.init_global_binding(self, key, val, strict)?;
+                Ok(None)
+            }
             Instr::GetLocalCell { dst, slot } => {
                 let uid = self
                     .frame_rare(frame_idx)
@@ -5508,6 +5565,65 @@ impl Vm {
         }
     }
 
+    /// Runs `Await(val)`: suspends the active async function or generator, or drains the
+    /// microtasks at the top level, and writes the settled value to `dst`.
+    fn exec_await(
+        &mut self,
+        heap: &mut Heap,
+        frame_idx: usize,
+        base: usize,
+        dst: u16,
+        val: u16,
+    ) -> JsResult<Option<FrameOutcome>> {
+        let awaited = self.regs[base + val as usize];
+        if self.frame_active_gen(frame_idx).is_some() {
+            let (finished, rare) = self.pop_frame_with_rare();
+            let saved_regs = self.regs[finished.base as usize..self.regs_top].to_vec();
+            self.regs_top = finished.base as usize;
+            if let Some(rare) = rare
+                && let Some(gen_obj) = rare.active_gen
+                && let Some(ExoticObject::Generator(g)) = heap.get_object_exotic_mut(gen_obj)
+            {
+                g.regs = saved_regs;
+                g.pc = finished.pc as usize;
+                g.local_cells = rare.local_cells;
+                g.arguments_obj = rare.arguments_obj;
+                g.yield_dst = dst;
+                g.status = GeneratorStatus::SuspendedAwait;
+            }
+            Ok(Some(FrameOutcome::Awaited(awaited)))
+        } else {
+            // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
+            match heap.promise_resolve_value(self, awaited) {
+                Ok(pid) => {
+                    heap.handle_rejection(pid);
+                    if let Err(e) = heap.drain_microtasks(self) {
+                        Err(e)
+                    } else {
+                        match heap.get_object(pid).exotic() {
+                            Some(ExoticObject::Promise(p)) => match p.status {
+                                PromiseStatus::Fulfilled(v) => {
+                                    self.regs[base + dst as usize] = v;
+                                    Ok(None)
+                                }
+                                PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
+                                PromiseStatus::Pending => {
+                                    self.regs[base + dst as usize] = JsValue::UNDEFINED;
+                                    Ok(None)
+                                }
+                            },
+                            _ => {
+                                self.regs[base + dst as usize] = awaited;
+                                Ok(None)
+                            }
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn exec_cold_instr(
@@ -6060,10 +6176,22 @@ impl Vm {
                 }
                 Ok(None)
             }
+            Instr::AddDisposable { dst, src, is_async } => {
+                let value = self.regs[base + src as usize];
+                let record = heap.add_disposable_resource(self, value, is_async)?;
+                self.regs[base + dst as usize] = record;
+                Ok(None)
+            }
             Instr::Dispose { reg, is_async } => {
-                let res_val = self.regs[base + reg as usize];
-                heap.dispose_resource(self, res_val, is_async)
-                    .map(|()| None)
+                let record = self.regs[base + reg as usize];
+                let result = heap.dispose_resource(self, record)?;
+                if !is_async {
+                    return Ok(None);
+                }
+                // An `await using` disposal awaits the result of the dispose method, and
+                // a `null` or `undefined` resource still awaits `undefined`.
+                self.regs[base + reg as usize] = result;
+                self.exec_await(heap, frame_idx, base, reg, reg)
             }
             Instr::MakeSuppressedError {
                 dst,
@@ -6181,56 +6309,7 @@ impl Vm {
                 }
                 Ok(Some(FrameOutcome::Yielded(yielded)))
             }
-            Instr::Await { dst, val } => {
-                let awaited = self.regs[base + val as usize];
-                if self.frame_active_gen(frame_idx).is_some() {
-                    let (finished, rare) = self.pop_frame_with_rare();
-                    let saved_regs = self.regs[finished.base as usize..self.regs_top].to_vec();
-                    self.regs_top = finished.base as usize;
-                    if let Some(rare) = rare
-                        && let Some(gen_obj) = rare.active_gen
-                        && let Some(ExoticObject::Generator(g)) =
-                            heap.get_object_exotic_mut(gen_obj)
-                    {
-                        g.regs = saved_regs;
-                        g.pc = finished.pc as usize;
-                        g.local_cells = rare.local_cells;
-                        g.arguments_obj = rare.arguments_obj;
-                        g.yield_dst = dst;
-                        g.status = GeneratorStatus::SuspendedAwait;
-                    }
-                    Ok(Some(FrameOutcome::Awaited(awaited)))
-                } else {
-                    // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
-                    match heap.promise_resolve_value(self, awaited) {
-                        Ok(pid) => {
-                            heap.handle_rejection(pid);
-                            if let Err(e) = heap.drain_microtasks(self) {
-                                Err(e)
-                            } else {
-                                match heap.get_object(pid).exotic() {
-                                    Some(ExoticObject::Promise(p)) => match p.status {
-                                        PromiseStatus::Fulfilled(v) => {
-                                            self.regs[base + dst as usize] = v;
-                                            Ok(None)
-                                        }
-                                        PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
-                                        PromiseStatus::Pending => {
-                                            self.regs[base + dst as usize] = JsValue::UNDEFINED;
-                                            Ok(None)
-                                        }
-                                    },
-                                    _ => {
-                                        self.regs[base + dst as usize] = awaited;
-                                        Ok(None)
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            }
+            Instr::Await { dst, val } => self.exec_await(heap, frame_idx, base, dst, val),
             Instr::NewRegExpUtf16 {
                 dst,
                 pattern,
@@ -6890,6 +6969,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         Instr::GetGlobal { name, .. }
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }
+        | Instr::InitGlobal { name, .. }
         | Instr::DeleteGlobal { name, .. }
         | Instr::GetWithBinding { name, .. }
         | Instr::SetWithBinding { name, .. }
@@ -7405,6 +7485,14 @@ impl JsInvoker for Vm {
                 ));
             }
             custom_construct_nid = slots.and_then(|slots| slots.construct);
+        }
+        if new_target != target
+            && let Some(nid) = custom_construct_nid
+            && let Some(kind) = heap.collection_kind(nid)
+        {
+            // The collection constructors read the adder method through the prototype
+            // that `new_target` supplies, so they set it before they consume the iterable.
+            return heap.construct_collection(self, kind, args, Some(new_target));
         }
         let inst = if let Some(nid) = custom_construct_nid {
             let func = heap.native_fn(nid).func;
