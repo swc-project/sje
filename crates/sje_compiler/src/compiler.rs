@@ -1093,6 +1093,9 @@ struct LoopContext<'a> {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
+    /// Scope depth that encloses the scopes which `break` and `continue` leave. They dispose
+    /// the `using` scopes deeper than this.
+    scope_depth: u32,
     /// Iterator to close when control leaves the loop early.
     iter_close: Option<LoopIterClose>,
 }
@@ -4619,14 +4622,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Emits the cleanup code for an abrupt completion that leaves the loops at
     /// `loops[loop_from..]` and the `finally` blocks at loop depth `min_loop_depth`
     /// or deeper. The cleanup runs innermost first: the `finally` blocks inside a
-    /// loop run before its iterator is closed. With `dispose`, the cleanup also
-    /// disposes all active `using` scopes, each before the `finally` blocks and
-    /// iterator closings that enclose it.
+    /// loop run before its iterator is closed. With `dispose_depth`, the cleanup also
+    /// disposes the active `using` scopes at that depth or deeper, each before the
+    /// `finally` blocks and iterator closings that enclose it.
     fn emit_abrupt_cleanup(
         &mut self,
         loop_from: usize,
         min_loop_depth: usize,
-        dispose: bool,
+        dispose_depth: Option<u32>,
     ) -> CompileResult {
         if self.cur().loops.len() <= loop_from && self.cur().cold().is_none() {
             return Ok(());
@@ -4637,7 +4640,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             loops: Vec::new(),
         };
         let result =
-            self.emit_abrupt_cleanup_steps(loop_from, min_loop_depth, dispose, &mut popped);
+            self.emit_abrupt_cleanup_steps(loop_from, min_loop_depth, dispose_depth, &mut popped);
         let cur = self.cur_mut();
         cur.loops.extend(popped.loops.into_iter().rev());
         if !popped.unwinds.is_empty() || !popped.finallies.is_empty() {
@@ -4654,10 +4657,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         loop_from: usize,
         min_loop_depth: usize,
-        dispose: bool,
+        dispose_depth: Option<u32>,
         popped: &mut PoppedCleanup<'a, B>,
     ) -> CompileResult {
-        let mut disposals = dispose.then_some(EmittedDisposals {
+        let mut disposals = dispose_depth.map(|_| EmittedDisposals {
             below: u32::MAX,
             steps: Vec::new(),
         });
@@ -4676,10 +4679,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             popped.loops.push(ctx);
         }
         self.emit_popped_finallies(min_loop_depth, disposals.as_mut(), popped)?;
-        let Some(mut disposals) = disposals else {
+        let (Some(mut disposals), Some(dispose_depth)) = (disposals, dispose_depth) else {
             return Ok(());
         };
-        self.emit_disposals_down_to(0, &mut disposals);
+        self.emit_disposals_down_to(dispose_depth, &mut disposals);
         // The handlers of a disposed scope must not catch errors from the cleanup
         // code that follows its disposal.
         let end = self.cur().current_pc();
@@ -4833,7 +4836,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_generator_return_exit(val);
             return Ok(());
         }
-        self.emit_abrupt_cleanup(0, 0, true)?;
+        self.emit_abrupt_cleanup(0, 0, Some(0))?;
         self.cur_mut().emit(Instr::Return { val });
         Ok(())
     }
@@ -5265,11 +5268,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     StmtData::ForInStatement(fin) => self.compile_for_in(fin, Some(label)),
                     StmtData::SwitchStatement(sw) => self.compile_switch(sw, Some(label)),
                     _ => {
+                        let scope_depth = self.cur().scope_depth;
                         self.cur_mut().loops.push(LoopContext {
                             label: Some(label),
                             break_jumps: Vec::new(),
                             continue_jumps: Vec::new(),
                             is_switch: true,
+                            scope_depth,
                             iter_close: None,
                         });
                         self.compile_stmt(body)?;
@@ -5292,7 +5297,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.len().checked_sub(1)
                 };
                 if let Some(idx) = target_idx {
-                    self.emit_abrupt_cleanup(idx, idx + 1, false)?;
+                    let dispose_depth = self.cur().loops[idx].scope_depth + 1;
+                    self.emit_abrupt_cleanup(idx, idx + 1, Some(dispose_depth))?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].break_jumps.push(jp);
                     Ok(())
@@ -5317,7 +5323,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.iter().rposition(|c| !c.is_switch)
                 };
                 if let Some(idx) = target_idx {
-                    self.emit_abrupt_cleanup(idx + 1, idx + 1, false)?;
+                    let dispose_depth = self.cur().loops[idx].scope_depth + 1;
+                    self.emit_abrupt_cleanup(idx + 1, idx + 1, Some(dispose_depth))?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].continue_jumps.push(jp);
                     Ok(())
@@ -6088,11 +6095,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_while(&mut self, w: WhileStatement<B>, label: Option<&'a str>) -> CompileResult {
         self.reset_completion();
         let loop_start = self.cur().current_pc();
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             iter_close: None,
         });
 
@@ -6127,11 +6136,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> CompileResult {
         self.reset_completion();
         let loop_start = self.cur().current_pc();
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             iter_close: None,
         });
 
@@ -6202,11 +6213,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             None
         };
 
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             iter_close: None,
         });
 
@@ -6347,6 +6360,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth: outer_scope_depth,
             iter_close: Some(LoopIterClose {
                 iter: iter_reg,
                 is_async: is_await,
@@ -6518,11 +6532,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         self.bind_for_left_per_iteration(fin.left(self.ast), item_reg, head_end)?;
 
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             iter_close: None,
         });
         self.compile_stmt(fin.body(self.ast))?;
@@ -6671,11 +6687,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let default_jump = self.cur_mut().emit(Instr::Jump { target: 0 });
 
+        let scope_depth = self.cur().scope_depth - 1;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: true,
+            scope_depth,
             iter_close: None,
         });
 

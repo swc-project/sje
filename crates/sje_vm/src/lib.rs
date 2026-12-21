@@ -3080,6 +3080,80 @@ mod tests {
     }
 
     #[test]
+    fn using_scope_exit_by_break_and_continue() {
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); for (const x of [1]) { using r = mk('d'); log.push('body'); break; }
+log.join(',');",
+        );
+        assert_eq!(out, "body,d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); for (let i = 0; i < 2; i++) { using r = mk('d' + i); if (i === 0) continue; log.push('body' + i); }
+log.join(',');",
+        );
+        assert_eq!(out, "d0,body1,d1");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); for (const x of [1]) { { using r = mk('d'); log.push('body'); break; } }
+log.join(',');",
+        );
+        assert_eq!(out, "body,d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); switch (1) { case 1: { using r = mk('d'); log.push('case'); break; } }
+log.join(',');",
+        );
+        assert_eq!(out, "case,d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); blk: { using r = mk('d'); log.push('body'); break blk; }
+log.join(',');",
+        );
+        assert_eq!(out, "body,d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); outer: for (const x of [1]) { for (const y of [1]) { using r = mk('d'); break outer; } }
+log.join(',');",
+        );
+        assert_eq!(out, "d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); outer: for (const x of [1, 2]) { using a = mk('a' + x); for (const y of [1]) { using b = mk('b' + x); continue outer; } }
+log.join(',');",
+        );
+        assert_eq!(out, "b1,a1,b2,a2");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); for (const x of [1]) { using r = mk('d'); try { log.push('try'); break; } finally { log.push('fin'); } }
+log.join(',');",
+        );
+        assert_eq!(out, "try,fin,d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); const it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { log.push('close'); return {}; } }; } };
+for (const x of it) { using r = mk('d'); break; }
+log.join(',');",
+        );
+        assert_eq!(out, "d,close");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); for (using h = mk('head'); ;) { using r = mk('body'); break; }
+log.join(',');",
+        );
+        assert_eq!(out, "body,head");
+
+        let out = run_js(
+            "try { for (;;) { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; break; } } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,d2");
+
+        let out = run_js(
+            "const log = []; (async () => { for (const x of [1]) { await using r = { [Symbol.asyncDispose]() { log.push('d'); } }; log.push('body'); break; } console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "body,d");
+    }
+
+    #[test]
     fn with_statement_object_environments() {
         let out = run_js(
             "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; }\no.x = 2; f();",
