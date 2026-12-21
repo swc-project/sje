@@ -4133,7 +4133,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             DeclData::VariableDeclaration(vd) => {
                 self.predeclare_tdz_var_decl(vd, None, every_ref);
             }
-            DeclData::Class(cls) => self.predeclare_tdz_class(cls, false, init_end, every_ref),
+            DeclData::Class(cls) => {
+                self.predeclare_tdz_class(cls, false, false, init_end, every_ref)
+            }
             _ => {}
         }
     }
@@ -4142,6 +4144,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         cls: Class<B>,
         is_const: bool,
+        captured: bool,
         init_end: u32,
         every_ref: bool,
     ) {
@@ -4168,7 +4171,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let var = HoistedVar {
             name: self.ast.get_utf8(id.name(self.ast)),
             node: id.node_id().into_raw(),
-            captured: self.is_captured(id.node_id().into_raw()),
+            captured: captured || self.is_captured(id.node_id().into_raw()),
             annex_b: false,
         };
         self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
@@ -8132,14 +8135,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => false,
             }
         });
-        let inner_name = name.filter(|_| !bind_decl);
-        let entered_class_scope = has_computed_keys || has_private_members || inner_name.is_some();
+        // The class body sees an immutable binding of the class name, also for a declaration,
+        // which is separate from the mutable binding that the declaration creates.
+        let entered_class_scope = has_computed_keys || has_private_members || name.is_some();
         if entered_class_scope {
             self.enter_scope();
         }
-        let inner_binding = inner_name.map(|name| {
+        let inner_binding = name.map(|name| {
             if has_super || has_computed_keys {
-                self.predeclare_tdz_class(cls, true, self.ast.span(cls.node_id()).end, false);
+                self.predeclare_tdz_class(cls, true, true, self.ast.span(cls.node_id()).end, false);
             }
             self.cur_mut()
                 .declare_local_with_const(Cow::Borrowed(name), true, true)

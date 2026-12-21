@@ -2631,6 +2631,51 @@ mod tests {
     }
 
     #[test]
+    fn class_declaration_inner_binding() {
+        let out = run_js(
+            "class A { static f() { return A; } m() { return A; } } var B = A; A = null; [B.f() === B, new B().m() === B].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "(() => { class D { static f() { return D; } } var E = D; D = 1; return E.f() === E; })()",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err("class K { static f() { K = 1; } } K.f()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("class K { static f() { try { K = 1; } catch (e) {} } } K.f(); typeof K");
+        assert_eq!(out, "function");
+
+        let out = run_js_err("class E { m() { E++; } } new E().m()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("class G { m() { ({ G } = { G: 1 }); } } new G().m()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("class H { m() { for (H of [1]); } } new H().m()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { class C { m() { C = 2; } } new C().m(); })()");
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js("class A { static m() { return A; } } A = 5; [typeof A, typeof A.m].join();");
+        assert_eq!(out, "number,undefined");
+
+        let out = run_js("(() => { class A {} A = 5; return typeof A; })()");
+        assert_eq!(out, "number");
+
+        let out = run_js_err("class A extends (() => A)() {}");
+        assert_eq!(out, "ReferenceError");
+
+        let out =
+            run_js("class A { static x = A; static { A.y = A; } } [A.x === A, A.y === A].join();");
+        assert_eq!(out, "true,true");
+    }
+
+    #[test]
     fn const_pattern_bindings() {
         let out = run_js_err("(() => { const { a } = { a: 1 }; a = 2; })()");
         assert_eq!(out, "TypeError");
