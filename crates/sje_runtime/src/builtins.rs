@@ -2965,6 +2965,53 @@ fn proxy_is_key_enumerable(
     Ok(heap.to_boolean(is_enum))
 }
 
+/// Returns the own enumerable string keys of the object `target` (the keys that
+/// `Object.keys` lists), as string values. The keys of a proxy are pushed as temporary roots
+/// onto the caller's root stack.
+pub fn enumerable_own_string_keys(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    target: JsValue,
+) -> JsResult<Vec<JsValue>> {
+    if let Some(oid) = target.as_obj_id() {
+        if heap.is_proxy_obj(oid) {
+            let own_keys = heap.proxy_own_keys(invoker, oid)?;
+            for &k in &own_keys {
+                if let PropKey::Str(s) = k {
+                    heap.push_temp_root(JsValue::from_str_id(s));
+                }
+            }
+            let k_enum = heap.intern("enumerable");
+            let mut out = Vec::new();
+            for k in own_keys {
+                if let PropKey::Str(s) = k
+                    && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
+                {
+                    out.push(JsValue::from_str_id(s));
+                }
+            }
+            Ok(out)
+        } else {
+            if heap.is_module_namespace(oid) {
+                heap.check_module_exports_initialized(oid)?;
+            }
+            Ok(heap
+                .object_own_keys_mut(oid)
+                .into_iter()
+                .map(JsValue::from_str_id)
+                .collect())
+        }
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.array_enumerable_own_keys(aid)
+    } else {
+        Ok(heap
+            .extra_props_enumerable_keys(target)?
+            .into_iter()
+            .map(JsValue::from_str_id)
+            .collect())
+    }
+}
+
 fn object_keys(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2975,45 +3022,7 @@ fn object_keys(
     heap.module_namespace_evaluate_val(invoker, target, None)?;
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(target);
-    let res = (|| -> JsResult<Vec<JsValue>> {
-        if let Some(oid) = target.as_obj_id() {
-            if heap.is_proxy_obj(oid) {
-                let own_keys = heap.proxy_own_keys(invoker, oid)?;
-                for &k in &own_keys {
-                    if let PropKey::Str(s) = k {
-                        heap.push_temp_root(JsValue::from_str_id(s));
-                    }
-                }
-                let k_enum = heap.intern("enumerable");
-                let mut out = Vec::new();
-                for k in own_keys {
-                    if let PropKey::Str(s) = k
-                        && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
-                    {
-                        out.push(JsValue::from_str_id(s));
-                    }
-                }
-                Ok(out)
-            } else {
-                if heap.is_module_namespace(oid) {
-                    heap.check_module_exports_initialized(oid)?;
-                }
-                Ok(heap
-                    .object_own_keys_mut(oid)
-                    .into_iter()
-                    .map(JsValue::from_str_id)
-                    .collect())
-            }
-        } else if let Some(aid) = target.as_arr_id() {
-            heap.array_enumerable_own_keys(aid)
-        } else {
-            Ok(heap
-                .extra_props_enumerable_keys(target)?
-                .into_iter()
-                .map(JsValue::from_str_id)
-                .collect())
-        }
-    })();
+    let res = enumerable_own_string_keys(heap, invoker, target);
     let out = res.map(|keys| JsValue::from_arr_id(heap.alloc_array(keys)));
     heap.truncate_temp_roots(root_mark);
     out

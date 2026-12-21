@@ -10966,6 +10966,57 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
 
     #[rustfmt::skip]
     #[test]
+    fn dynamic_import_options() {
+        let x = ("x.mjs", "console.log('x body'); export default 1;");
+
+        let out = run_esm("import('./x.mjs', 1).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', null).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: 1 }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: { type: 1 } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: { foo: 'bar' } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: { type: 'css' } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("let p; try { p = import('./x.mjs', 1); } catch { console.log('thrown'); } console.log(p instanceof Promise);", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { get with() { console.log('getter'); return {}; } }).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "getter\nx body\n1");
+
+        let out = run_esm("import('./x.mjs', { get with() { throw new RangeError('boom'); } }).catch(e => console.log(e.name));", &[x]);
+        assert_eq!(out, "RangeError");
+
+        let out = run_esm("import('./x.mjs').then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import('./x.mjs', undefined).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import('./x.mjs', { foo: 1 }).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import('./x.mjs', { with: {} }).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import.defer('./x.mjs', { with: { foo: 'bar' } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./d.json', { with: { type: 'json' } }).then(m => console.log(m.default.a));", &[("d.json", "{\"a\":1}")]);
+        assert_eq!(out, "1");
+    }
+
+    #[rustfmt::skip]
+    #[test]
     fn dynamic_import_from_script() {
         let src = "console.log('start'); const p = import('./a.mjs'); console.log('after'); Promise.resolve().then(() => console.log('microtask')); p.then(() => console.log('resolved'));";
         let mut heap = Heap::new();

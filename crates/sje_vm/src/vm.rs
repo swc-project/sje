@@ -2087,6 +2087,57 @@ impl Vm {
         Ok(ns)
     }
 
+    /// Validates the `options` argument of `import()` as in ECMA-262 EvaluateImportCall and
+    /// returns whether it requests a JSON module. Only the attribute `type: "json"` is
+    /// supported; every other shape of `options`, `with` or its attributes is a `TypeError`.
+    fn import_options_is_json(&mut self, heap: &mut Heap, opts: JsValue) -> JsResult<bool> {
+        if opts.is_undefined() {
+            return Ok(false);
+        }
+        if !opts.is_object_like() {
+            return Err(JsError::type_error(
+                "The second argument of import() must be an object",
+            ));
+        }
+        let with_key = heap.intern("with");
+        let with_val = heap.get_property_invoker(self, opts, with_key)?;
+        if with_val.is_undefined() {
+            return Ok(false);
+        }
+        if !with_val.is_object_like() {
+            return Err(JsError::type_error(
+                "The 'with' option of import() must be an object",
+            ));
+        }
+        let root_mark = heap.temp_roots_mark();
+        heap.push_temp_root(with_val);
+        let res = (|| -> JsResult<bool> {
+            let keys = sje_runtime::builtins::enumerable_own_string_keys(heap, self, with_val)?;
+            for &key in &keys {
+                heap.push_temp_root(key);
+            }
+            let mut is_json = false;
+            for key in keys {
+                let Some(key_id) = key.as_str_id() else {
+                    continue;
+                };
+                let value = heap.get_property_invoker(self, with_val, key_id)?;
+                let Some(value_id) = value.as_str_id() else {
+                    return Err(JsError::type_error(
+                        "Import attribute values must be strings",
+                    ));
+                };
+                if heap.get_str(key_id) != "type" || heap.get_str(value_id) != "json" {
+                    return Err(JsError::type_error("Unsupported import attribute"));
+                }
+                is_json = true;
+            }
+            Ok(is_json)
+        })();
+        heap.truncate_temp_roots(root_mark);
+        res
+    }
+
     /// Settles the promise `pid` of a dynamic import with the outcome of the evaluation of
     /// its module. When the evaluation started, the promise waits for the modules in `keys`
     /// that are evaluating asynchronously, and then fulfills with the namespace object.
@@ -6858,34 +6909,25 @@ impl Vm {
             | Instr::DynamicImportDefer { dst, spec, opts } => {
                 let is_defer = matches!(instr, Instr::DynamicImportDefer { .. });
                 let spec_val = self.regs[base + spec as usize];
-                let is_json = if opts != u16::MAX {
-                    let opts_val = self.regs[base + opts as usize];
-                    if let Some(opts_oid) = opts_val.as_obj_id() {
-                        let with_key = heap.intern("with");
-                        let with_val = heap.get_object_prop(opts_oid, with_key);
-                        if let Some(w_oid) = with_val.as_obj_id() {
-                            let type_key = heap.intern("type");
-                            let t_val = heap.get_object_prop(w_oid, type_key);
-                            t_val
-                                .as_str_id()
-                                .is_some_and(|sid| heap.get_str(sid) == "json")
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
                 let spec_res = heap
                     .to_string_checked(self, spec_val)
                     .map(|spec_sid| heap.get_str(spec_sid).to_owned());
+                // ECMA-262 EvaluateImportCall validates the options after the specifier, and
+                // rejects the returned promise on any abrupt completion.
+                let spec_res = spec_res.and_then(|specifier| {
+                    let opts_val = if opts != u16::MAX {
+                        self.regs[base + opts as usize]
+                    } else {
+                        JsValue::UNDEFINED
+                    };
+                    let is_json = self.import_options_is_json(heap, opts_val)?;
+                    Ok((specifier, is_json))
+                });
                 let pid = heap.alloc_promise();
                 self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
                 // The host loads the module later, relative to the module that called `import()`.
                 match spec_res {
-                    Ok(specifier) => heap.enqueue_dynamic_import(DynamicImport {
+                    Ok((specifier, is_json)) => heap.enqueue_dynamic_import(DynamicImport {
                         promise: pid,
                         specifier,
                         referrer: self.current_module_key().map(str::to_owned),
