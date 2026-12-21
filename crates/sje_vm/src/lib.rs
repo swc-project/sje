@@ -767,6 +767,16 @@ mod tests {
         assert_eq!(result, "1");
 
         let result = run_js(
+            "let original; function d(c) { original = c; return class extends c {}; } @d class A { static x = 1; }\nconsole.log(Object.hasOwn(original, 'x'), Object.hasOwn(A, 'x'));",
+        );
+        assert_eq!(result, "true false");
+
+        let result = run_js(
+            "let original; function d(c) { original = c; return class extends c {}; } @d class A { static x = this === original; static { console.log(this === original); } }\nconsole.log(A.x);",
+        );
+        assert_eq!(result, "true\ntrue");
+
+        let result = run_js(
             "function d(c, x) { x.addInitializer(function () { console.log(this === A); }); } @d class A { static { console.log('block'); } }",
         );
         assert_eq!(result, "block\ntrue");

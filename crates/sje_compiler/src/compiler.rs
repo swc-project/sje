@@ -8485,8 +8485,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         // The value of the class before the class decorators replace it.
         let original_class_reg = has_class_decorators.then(|| self.cur_mut().alloc_reg());
-        // The home object of the static element initializers is the class that the class
-        // definition created, not a class that a decorator returns.
+        // The static elements are defined on the class that the class definition created
+        // and run with it as `this`, not on a class that a decorator returns. It is also the
+        // home object of their initializers.
         let static_home = original_class_reg.unwrap_or(dst);
 
         // Evaluate heritage (`extends`) and capture its `prototype` before computed
@@ -9018,7 +9019,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         // The initializers that static method decorators add run before the static fields.
         if let Some(inits_reg) = static_inits_reg {
-            self.emit_run_initializers_reg(inits_reg, dst, None);
+            self.emit_run_initializers_reg(inits_reg, static_home, None);
         }
 
         // Execute static fields & static blocks in source order with `this = classCtor`.
@@ -9065,7 +9066,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().emit(Instr::CallWithThis {
                             dst: val_reg,
                             callee: fn_reg,
-                            this_reg: dst,
+                            this_reg: static_home,
                             args_start: 0,
                             argc: 0,
                         });
@@ -9073,28 +9074,32 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
                     }
                     if let Some((value_inits, _)) = field_dec_cells.get(&elem_idx) {
-                        self.emit_run_decorator_initializers(value_inits, dst, Some(val_reg));
+                        self.emit_run_decorator_initializers(
+                            value_inits,
+                            static_home,
+                            Some(val_reg),
+                        );
                     }
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        self.emit_define_private(dst, pname, val_reg, 0);
+                        self.emit_define_private(static_home, pname, val_reg, 0);
                     } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: dst,
+                            obj: static_home,
                             key: key_reg,
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
                         let key_id = self.intern_cow(fname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
-                            obj: dst,
+                            obj: static_home,
                             key: key_id,
                             val: val_reg,
                         });
                     }
                     if let Some((_, extra_inits)) = field_dec_cells.get(&elem_idx) {
-                        self.emit_run_decorator_initializers(extra_inits, dst, None);
+                        self.emit_run_decorator_initializers(extra_inits, static_home, None);
                     }
                 }
                 ClassElementData::StaticBlock(sb) => {
@@ -9125,7 +9130,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::CallWithThis {
                         dst: ignored,
                         callee: fn_reg,
-                        this_reg: dst,
+                        this_reg: static_home,
                         args_start: 0,
                         argc: 0,
                     });
