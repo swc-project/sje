@@ -15,7 +15,7 @@ use crate::ir::{
 };
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -118,9 +118,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
                 );
             }
         }
-        if !module.module_record.is_empty() {
-            encode_module_record(&mut w, &module.module_record);
-        }
+        encode_module_record(&mut w, &module.module_record);
 
         w.written()
     };
@@ -190,8 +188,7 @@ fn max_encoded_len(module: &CompiledModule) -> usize {
     len
 }
 
-/// Size of the optional flag word after the module record tables. It is present only when a
-/// flag is set, so the encoding of a module without flags is unchanged.
+/// Size of the flag word after the module record tables.
 const MODULE_RECORD_FLAGS_BYTES: usize = 4;
 /// Module record flag: the module has a top-level `await`.
 const MODULE_RECORD_TLA_BIT: u32 = 1;
@@ -232,9 +229,11 @@ fn encode_module_record(w: &mut BufWriter<'_>, record: &ModuleRecord) {
     for &request in &record.star_exports {
         w.write_u32(request);
     }
-    if record.has_top_level_await {
-        w.write_u32(MODULE_RECORD_TLA_BIT);
-    }
+    w.write_u32(if record.has_top_level_await {
+        MODULE_RECORD_TLA_BIT
+    } else {
+        0
+    });
 }
 
 /// Deserializes a `.sjec` binary artifact back into a `CompiledModule`.
@@ -356,12 +355,7 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     } else {
         decode_template_sites_and_deps(&mut cur)?
     };
-    // A module record follows only when the module has one.
-    let module_record = if cur.rest.is_empty() {
-        ModuleRecord::default()
-    } else {
-        decode_module_record(&mut cur)?
-    };
+    let module_record = decode_module_record(&mut cur)?;
 
     Ok(CompiledModule {
         module_record,
@@ -607,11 +601,7 @@ fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr>
             import_name: word(b, 8),
         })?;
     let star_exports = decode_table::<MODULE_STAR_EXPORT_BYTES, _>(cur, |b| word(b, 0))?;
-    let flags = if cur.rest.is_empty() {
-        0
-    } else {
-        cur.read_u32()?
-    };
+    let flags = cur.read_u32()?;
     Ok(ModuleRecord {
         imports,
         local_exports,
@@ -3316,7 +3306,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile_source;
+    use crate::{compile_module_source, compile_source};
 
     fn assert_module_roundtrip(module: &CompiledModule) {
         let encoded = encode_module(module);
@@ -5467,8 +5457,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x04\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(4)), true));
+        let res = decode_rejection(b"SJEC\x05\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(5)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
@@ -5739,6 +5729,42 @@ mod tests {
         for cut in 0..valid.len() {
             assert_eq!(decode_rejection(&valid[..cut]), (Err(DecodeErr::Eof), true));
         }
+    }
+
+    fn encoded_module(source: &str) -> Vec<u8> {
+        encode_module(&compile_module_source(source, "t.mjs").unwrap())
+    }
+
+    fn assert_strict_prefixes_eof(bytes: &[u8]) {
+        for cut in 0..bytes.len() {
+            assert_eq!(decode_rejection(&bytes[..cut]), (Err(DecodeErr::Eof), true));
+        }
+    }
+
+    #[test]
+    fn module_record_truncation() {
+        let exports = encoded_module("export const a = 1;");
+        assert_strict_prefixes_eof(&exports);
+        let record = decode_module(&exports).unwrap().module_record;
+        assert_eq!(record.local_exports.len(), 1);
+
+        let tla = encoded_module("await 1;");
+        assert_strict_prefixes_eof(&tla);
+        assert!(
+            decode_module(&tla)
+                .unwrap()
+                .module_record
+                .has_top_level_await
+        );
+
+        let both = encoded_module("export const a = await 1;");
+        assert_strict_prefixes_eof(&both);
+        let record = decode_module(&both).unwrap().module_record;
+        assert!(record.has_top_level_await && record.local_exports.len() == 1);
+
+        let empty = encoded_module("const a = 1;");
+        assert_strict_prefixes_eof(&empty);
+        assert!(decode_module(&empty).unwrap().module_record.is_empty());
     }
 
     fn module_with_strings(strings: Vec<String>) -> CompiledModule {
@@ -6139,6 +6165,7 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes()); // template_sites
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 module_dep
         bytes.extend_from_slice(&[0, 0, 0, 0, 0x99]); // spec = 0, is_json = 0x99 -> true
+        bytes.extend_from_slice(&[0; MODULE_RECORD_COUNT_BYTES + MODULE_RECORD_FLAGS_BYTES]); // empty module record
 
         let decoded = decode_module(&bytes).unwrap();
         assert_eq!(
