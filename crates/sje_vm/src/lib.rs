@@ -1728,6 +1728,44 @@ mod tests {
     }
 
     #[test]
+    fn parse_int_rounding() {
+        assert_eq!(
+            run_js("parseInt('1234567890123456789')"),
+            "1234567890123456800"
+        );
+
+        assert_eq!(
+            run_js("parseInt('99999999999999999')"),
+            "100000000000000000"
+        );
+
+        assert_eq!(run_js("parseInt('9'.repeat(20)) === 1e20"), "true");
+
+        assert_eq!(run_js("parseInt('1' + '0'.repeat(25))"), "1e+25");
+
+        assert_eq!(run_js("parseInt('1234567890123456')"), "1234567890123456");
+
+        assert_eq!(run_js("parseInt('9007199254740993')"), "9007199254740992");
+
+        assert_eq!(run_js("parseInt('1' + '0'.repeat(400))"), "Infinity");
+
+        assert_eq!(
+            run_js("parseInt('1' + '0'.repeat(53) + '1', 2) === 2 ** 54"),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("parseInt('1' + '0'.repeat(52) + '11', 2) === 2 ** 54 + 4"),
+            "true"
+        );
+
+        assert_eq!(
+            run_js("parseInt('ffffffffffffffffff', 16) === 2 ** 72"),
+            "true"
+        );
+    }
+
+    #[test]
     fn decimal_number_strings() {
         assert_eq!(run_js("isNaN({ valueOf() { return 5; } })"), "false");
 

@@ -3,7 +3,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
-use num_traits::{FromPrimitive, Signed};
+use num_traits::{FromPrimitive, Signed, ToPrimitive};
 use sje_value::{JsValue, StrId};
 
 use crate::{
@@ -738,9 +738,19 @@ fn global_parse_int(
     if digits.is_empty() {
         return Ok(JsValue::NAN);
     }
-    let acc = digits.chars().fold(0.0f64, |acc, ch| {
-        acc * f64::from(radix_u32) + f64::from(ch.to_digit(radix_u32).unwrap_or(0))
-    });
+    let acc = if radix == 10 {
+        // `str::parse` rounds correctly; per-digit `f64` arithmetic accumulates errors.
+        digits.parse::<f64>().unwrap_or(f64::NAN)
+    } else if radix_u32.is_power_of_two() {
+        // The specification requires the exact value for radix 2, 4, 8, 16 and 32.
+        BigInt::parse_bytes(digits.as_bytes(), radix_u32)
+            .and_then(|n| n.to_f64())
+            .unwrap_or(f64::NAN)
+    } else {
+        digits.chars().fold(0.0f64, |acc, ch| {
+            acc * f64::from(radix_u32) + f64::from(ch.to_digit(radix_u32).unwrap_or(0))
+        })
+    };
     Ok(JsValue::from_number(if neg { -acc } else { acc }))
 }
 
