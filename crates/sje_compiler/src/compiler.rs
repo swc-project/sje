@@ -3494,17 +3494,41 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         // The variable object of a function is not a `with` object: its functions get an
         // `undefined` this value.
-        let only_var_objects =
-            self.with_object_scopes(name)
-                .into_iter()
-                .all(|(fn_idx, with_idx)| {
-                    self.fn_stack[fn_idx].cold().unwrap().with_scopes[with_idx].implicit
-                });
+        let scopes = self.with_object_scopes(name);
+        let var_objects: Vec<String> = scopes
+            .iter()
+            .map(|&(fn_idx, with_idx)| &self.fn_stack[fn_idx].cold().unwrap().with_scopes[with_idx])
+            .filter(|scope| scope.implicit)
+            .map(|scope| scope.binding.clone())
+            .collect();
+        let only_var_objects = var_objects.len() == scopes.len();
         self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
         self.emit_resolve_with_into(name, this_reg);
         self.emit_load_resolved_var(this_reg, callee_reg, name);
         if only_var_objects {
             self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
+        } else {
+            // Both kinds of object can supply the binding: the this value depends on the
+            // object that the name resolved to.
+            let save = self.cur().next_reg;
+            let obj = self.cur_mut().alloc_reg();
+            let same = self.cur_mut().alloc_reg();
+            for binding in var_objects {
+                self.emit_load_lexical_var(obj, &binding);
+                self.cur_mut().emit(Instr::StrictEq {
+                    dst: same,
+                    lhs: this_reg,
+                    rhs: obj,
+                });
+                let skip = self.cur_mut().emit(Instr::JumpIfFalse {
+                    cond: same,
+                    target: 0,
+                });
+                self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
+                let end = self.cur().current_pc();
+                self.cur_mut().patch_jump(skip, end);
+            }
+            self.cur_mut().next_reg = save;
         }
         if self.needs_tdz_check(ident.node_id().into_raw()) {
             self.emit_check_tdz(callee_reg, name);

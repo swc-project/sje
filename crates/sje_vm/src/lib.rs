@@ -10403,6 +10403,20 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
 
         assert_eq!(
             run_js(
+                "function f() { eval(\"var g = function () { 'use strict'; return this; }\"); with ({}) { return g() === undefined; } } f()"
+            ),
+            "true"
+        );
+
+        assert_eq!(
+            run_js(
+                "function f() { eval('var g = function () { return this.k; }'); with ({ g, k: 5 }) { return g(); } } f()"
+            ),
+            "5"
+        );
+
+        assert_eq!(
+            run_js(
                 "function f(a = 1, g = () => a) { eval('var a = 2'); return [a, g()].join(); } f()"
             ),
             "2,1"
