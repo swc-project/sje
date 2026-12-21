@@ -35,9 +35,9 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 
 pub use error::{JsError, JsResult};
 pub use exotic::{
-    AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask, PromiseReaction,
-    PromiseState, PromiseStatus,
+    AsyncGenRequest, BoundFunctionState, DynamicImport, ExoticObject, GeneratorResumeKind,
+    GeneratorState, GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
+    PromiseReaction, PromiseState, PromiseStatus,
 };
 pub use for_in::FOR_IN_DENSE_ARRAY;
 pub use global_env::{GlobalDeclarationNames, GlobalLexical};

@@ -12,10 +12,10 @@ use sje_compiler::{
     compile_direct_eval_source, compile_module_source, compile_source,
 };
 use sje_runtime::{
-    AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
+    AsyncGenRequest, DynamicImport, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
     GeneratorStatus, GlobalDeclarationNames, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker,
-    JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction,
-    PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
+    JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction, PropKey,
+    PropKind, ShapeIc, UpvalueId,
     arguments::ArgumentsCallee,
     decorators::DecoratorKind,
     from_usize_len,
@@ -997,8 +997,35 @@ enum ModuleEvalState {
     Evaluating {
         eval_fn: JsValue,
     },
+    /// A module whose body runs or waits for a dependency, because it has a top-level
+    /// `await` or an asynchronous dependency (ECMA-262 status evaluating-async). It has an
+    /// entry in `Vm::async_modules`.
+    EvaluatingAsync {
+        eval_fn: JsValue,
+    },
     Evaluated,
     Failed(JsError),
+}
+
+/// A dynamic `import()` that waits for modules that are evaluating asynchronously before
+/// it fulfills its promise.
+struct ImportWait {
+    promise: ObjId,
+    /// The namespace object that fulfills the promise.
+    namespace: ObjId,
+    /// The keys of the modules that are not evaluated yet.
+    awaiting: Vec<String>,
+}
+
+/// The asynchronous evaluation of a module (ECMA-262 [[AsyncEvaluation]],
+/// [[PendingAsyncDependencies]], and [[AsyncParentModules]]).
+struct AsyncModule {
+    /// Orders the modules in the order in which their asynchronous evaluation started.
+    order: u64,
+    /// The number of dependencies that are not evaluated yet.
+    pending: usize,
+    /// The modules that wait for this module.
+    parents: Vec<String>,
 }
 
 /// High-performance register bytecode virtual machine.
@@ -1024,6 +1051,12 @@ pub struct Vm {
     /// evaluation of the cycle (ECMA-262 [[CycleRoot]]). The cycle is complete when that
     /// module is evaluated.
     cycle_roots: HashMap<String, String>,
+    /// The modules that have a top-level `await` or an asynchronous dependency and are not
+    /// evaluated yet.
+    async_modules: HashMap<String, AsyncModule>,
+    /// The number of modules that started asynchronous evaluation.
+    async_order: u64,
+    import_waits: Vec<ImportWait>,
     module_meta: HashMap<String, ObjId>,
     virtual_modules: MemoryLoader,
     module_loader: Box<dyn ModuleLoader>,
@@ -1069,6 +1102,9 @@ impl Vm {
             module_graph: HashMap::new(),
             evaluation_stack: Vec::new(),
             cycle_roots: HashMap::new(),
+            async_modules: HashMap::new(),
+            async_order: 0,
+            import_waits: Vec::new(),
             module_meta: HashMap::new(),
             virtual_modules: MemoryLoader::default(),
             module_loader: Box::new(loader),
@@ -1285,11 +1321,21 @@ impl Vm {
             return Err(err);
         }
         self.init_module_namespaces(heap, &newly_cached);
-        self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
-        if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(self)?;
+        // The jobs that the modules queued before the failure still run, as in an ES module
+        // entry point of Node.js, whose evaluation failure is a promise rejection.
+        let evaluated = self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key);
+        let drained = if heap.has_pending_microtask_work() {
+            heap.drain_microtasks(self)
+        } else {
+            Ok(())
+        };
+        evaluated?;
+        drained?;
+        // The module stays unevaluated when an `await` in its graph never settles.
+        match self.module_states.get(&key) {
+            Some(ModuleEvalState::Failed(err)) => Err(err.clone()),
+            _ => Ok(ns),
         }
-        Ok(ns)
     }
 
     fn alloc_module_namespace(&self, heap: &mut Heap) -> ObjId {
@@ -1579,7 +1625,9 @@ impl Vm {
         };
         let collect = match self.module_states.get(key) {
             Some(ModuleEvalState::Instantiated { .. }) => *has_tla,
-            Some(ModuleEvalState::Evaluating { .. }) => true,
+            Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::EvaluatingAsync { .. }) => {
+                true
+            }
             Some(ModuleEvalState::Evaluated) => !self.is_cycle_evaluated(key),
             Some(ModuleEvalState::Failed(_)) => *has_tla,
             Some(ModuleEvalState::Linked { .. }) | None => return,
@@ -1607,9 +1655,31 @@ impl Vm {
         self.cycle_root_chain(key).iter().all(|root| {
             !matches!(
                 self.module_states.get(*root),
-                Some(ModuleEvalState::Evaluating { .. })
+                Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::EvaluatingAsync { .. })
             )
         })
+    }
+
+    /// Returns whether the module `key`, or a cycle root of it, is still evaluating, so that
+    /// the module is on the evaluation stack of ECMA-262 InnerModuleEvaluation.
+    fn is_cycle_open(&self, key: &str) -> bool {
+        std::iter::once(key)
+            .chain(self.cycle_root_chain(key))
+            .any(|module| {
+                matches!(
+                    self.module_states.get(module),
+                    Some(ModuleEvalState::Evaluating { .. })
+                )
+            })
+    }
+
+    /// Returns the error of the cycle root of the module `key`, when the cycle root failed.
+    fn cycle_root_error(&self, key: &str) -> Option<JsError> {
+        let root = self.cycle_root_chain(key).last().copied().unwrap_or(key);
+        match self.module_states.get(root) {
+            Some(ModuleEvalState::Failed(err)) => Some(err.clone()),
+            _ => None,
+        }
     }
 
     /// Returns the cycle roots of the module `key`, then the cycle roots of that root, and
@@ -1637,7 +1707,9 @@ impl Vm {
         }
         seen.push(key.to_owned());
         match self.module_states.get(key) {
-            Some(ModuleEvalState::Evaluating { .. }) => false,
+            Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::EvaluatingAsync { .. }) => {
+                false
+            }
             // A module in a cycle is evaluating until the whole cycle is evaluated.
             Some(ModuleEvalState::Evaluated) => self.is_cycle_evaluated(key),
             Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) => {
@@ -1687,17 +1759,20 @@ impl Vm {
 
     fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
         heap.check_execution()?;
-        let (eval_fn, deps) = match self.module_states.get(key) {
-            Some(
-                ModuleEvalState::Evaluated
-                | ModuleEvalState::Evaluating { .. }
-                | ModuleEvalState::Linked { .. },
-            )
-            | None => return Ok(()),
-            Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
-            Some(ModuleEvalState::Instantiated { eval_fn, deps, .. }) => {
-                (*eval_fn, self.evaluation_list(deps))
+        let (eval_fn, deps, has_tla) = match self.module_states.get(key) {
+            Some(ModuleEvalState::Evaluated | ModuleEvalState::EvaluatingAsync { .. }) => {
+                // A module of a cycle fails when the cycle root failed.
+                return self.cycle_root_error(key).map_or(Ok(()), Err);
             }
+            Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::Linked { .. }) | None => {
+                return Ok(());
+            }
+            Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
+            Some(ModuleEvalState::Instantiated {
+                eval_fn,
+                deps,
+                has_tla,
+            }) => (*eval_fn, self.evaluation_list(deps), *has_tla),
         };
 
         // Keep `eval_fn` rooted while dependencies evaluate and block cyclic re-entry.
@@ -1708,7 +1783,8 @@ impl Vm {
         // The lowest evaluation stack index of a module in the same cycle as `key`.
         let mut cycle_index = index;
 
-        let res = (|| -> JsResult<()> {
+        // Returns whether the body of the module runs asynchronously.
+        let res = (|| -> JsResult<bool> {
             for dep_key in &deps {
                 if let Some(pos) = self.evaluation_stack.iter().position(|k| k == dep_key) {
                     cycle_index = cycle_index.min(pos);
@@ -1721,61 +1797,343 @@ impl Vm {
                     }
                 }
             }
-            if let Some(fid) = eval_fn.as_func_id() {
-                let eval_proto = heap.get_closure(fid).proto_id;
-                self.module_stack.push(key.to_owned());
-                let eval_res =
-                    self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
-                self.module_stack.pop();
-                eval_res?;
+            // A module waits for the dependencies that are still evaluating asynchronously,
+            // and for the cycle roots of the dependencies that are evaluated or in a cycle
+            // (ECMA-262 InnerModuleEvaluation step 11.d). A dependency in a cycle that still
+            // evaluates stands for itself, because its cycle root is not known yet.
+            let mut pending: Vec<String> = Vec::new();
+            for dep in &deps {
+                let open = self.is_cycle_open(dep);
+                let chain = if open {
+                    Vec::new()
+                } else {
+                    self.cycle_root_chain(dep)
+                };
+                for module in std::iter::once(dep.as_str()).chain(chain) {
+                    if self.async_modules.contains_key(module)
+                        && !pending.iter().any(|k| k == module)
+                    {
+                        pending.push(module.to_owned());
+                    }
+                }
             }
-            Ok(())
+            if has_tla || !pending.is_empty() {
+                self.async_order += 1;
+                for dep in &pending {
+                    if let Some(dep) = self.async_modules.get_mut(dep) {
+                        dep.parents.push(key.to_owned());
+                    }
+                }
+                self.async_modules.insert(
+                    key.to_owned(),
+                    AsyncModule {
+                        order: self.async_order,
+                        pending: pending.len(),
+                        parents: Vec::new(),
+                    },
+                );
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::EvaluatingAsync { eval_fn });
+                if pending.is_empty() {
+                    self.execute_async_module(heap, key)?;
+                }
+                return Ok(true);
+            }
+            self.execute_module_body(heap, key, eval_fn)?;
+            Ok(false)
         })();
         self.evaluation_stack.truncate(index);
-        if let Err(err) = res {
-            self.module_states
-                .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
-            return Err(err);
-        }
+        let is_async = match res {
+            Ok(is_async) => is_async,
+            Err(err) => {
+                self.fail_open_cycle_members(&err);
+                self.async_modules.remove(key);
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
+                return Err(err);
+            }
+        };
         if cycle_index < index {
             self.cycle_roots
                 .insert(key.to_owned(), self.evaluation_stack[cycle_index].clone());
         }
+        if !is_async {
+            self.module_states
+                .insert(key.to_owned(), ModuleEvalState::Evaluated);
+        }
+        Ok(())
+    }
+
+    /// Fails the modules that are in a cycle that still evaluates, when a module on the
+    /// evaluation stack fails. ECMA-262 Evaluate gives every module that is still on the stack
+    /// the error, including the evaluated members of the cycle.
+    fn fail_open_cycle_members(&mut self, err: &JsError) {
+        let members: Vec<String> = self
+            .module_states
+            .iter()
+            .filter(|(key, state)| {
+                matches!(
+                    state,
+                    ModuleEvalState::Evaluated | ModuleEvalState::EvaluatingAsync { .. }
+                ) && self.is_cycle_open(key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for member in members {
+            self.async_modules.remove(&member);
+            self.module_states
+                .insert(member, ModuleEvalState::Failed(err.clone()));
+        }
+    }
+
+    /// Runs the body of the module `key` that has no top-level `await`, to the end.
+    fn execute_module_body(
+        &mut self,
+        heap: &mut Heap,
+        key: &str,
+        eval_fn: JsValue,
+    ) -> JsResult<()> {
+        let Some(fid) = eval_fn.as_func_id() else {
+            return Ok(());
+        };
+        let eval_proto = heap.get_closure(fid).proto_id;
+        self.module_stack.push(key.to_owned());
+        let eval_res = self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
+        self.module_stack.pop();
+        eval_res.map(|_| ())
+    }
+
+    /// ECMA-262 ExecuteAsyncModule: starts the body of the module `key` as an async
+    /// function. The body runs to its first `await`, and the module is evaluated when the
+    /// promise of the body settles.
+    fn execute_async_module(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
+        let Some(&ModuleEvalState::EvaluatingAsync { eval_fn }) = self.module_states.get(key)
+        else {
+            return Ok(());
+        };
+        let (Some(fid), Some(&ns)) = (eval_fn.as_func_id(), self.module_cache.get(key)) else {
+            return self.async_module_fulfilled(heap, key);
+        };
+        let eval_proto = heap.get_closure(fid).proto_id;
+        self.module_stack.push(key.to_owned());
+        let promise =
+            self.start_async_function(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[]);
+        self.module_stack.pop();
+        if let Some(promise) = promise?.as_obj_id() {
+            heap.attach_promise_reaction(promise, PromiseReaction::ModuleAsync { namespace: ns });
+        }
+        Ok(())
+    }
+
+    /// ECMA-262 AsyncModuleExecutionFulfilled: marks the module `key` evaluated, and runs the
+    /// modules that waited only for it.
+    fn async_module_fulfilled(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
+        let Some(module) = self.complete_async_module(heap, key) else {
+            return Ok(());
+        };
+        let mut ready = Vec::new();
+        self.gather_available_ancestors(module.parents, &mut ready);
+        ready.sort_by_key(|m| self.async_modules[m].order);
+        for module in ready {
+            // An earlier module of the list can fail this one.
+            let Some(&ModuleEvalState::EvaluatingAsync { eval_fn }) =
+                self.module_states.get(&module)
+            else {
+                continue;
+            };
+            if self.module_graph.get(&module).is_some_and(|(_, tla)| *tla) {
+                if let Err(err) = self.execute_async_module(heap, &module) {
+                    self.async_module_rejected(heap, &module, err);
+                }
+            } else {
+                match self.execute_module_body(heap, &module, eval_fn) {
+                    Ok(()) => {
+                        self.complete_async_module(heap, &module);
+                    }
+                    Err(err) => self.async_module_rejected(heap, &module, err),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the module `key` evaluated. Returns its asynchronous evaluation, or `None` when
+    /// the module was not evaluating asynchronously.
+    fn complete_async_module(&mut self, heap: &mut Heap, key: &str) -> Option<AsyncModule> {
+        let module = self.async_modules.remove(key)?;
         self.module_states
             .insert(key.to_owned(), ModuleEvalState::Evaluated);
-        Ok(())
+        self.import_waits.retain_mut(|wait| {
+            wait.awaiting.retain(|k| k != key);
+            if !wait.awaiting.is_empty() {
+                return true;
+            }
+            heap.fulfill_promise_direct(wait.promise, JsValue::from_obj_id(wait.namespace));
+            false
+        });
+        Some(module)
+    }
+
+    /// ECMA-262 GatherAvailableAncestors: appends to `ready` the modules of `parents`, which
+    /// wait for an evaluated module, and their ancestors that have no other dependency to
+    /// wait for. The modules without a top-level `await` evaluate in the same job, so their
+    /// ancestors become available too.
+    fn gather_available_ancestors(&mut self, parents: Vec<String>, ready: &mut Vec<String>) {
+        for parent in parents {
+            if ready.contains(&parent) {
+                continue;
+            }
+            // A module in a cycle whose root failed never runs.
+            if self.cycle_root_error(&parent).is_some() {
+                continue;
+            }
+            let Some(entry) = self.async_modules.get_mut(&parent) else {
+                continue;
+            };
+            entry.pending -= 1;
+            if entry.pending > 0 {
+                continue;
+            }
+            ready.push(parent.clone());
+            if !self.module_graph.get(&parent).is_some_and(|(_, tla)| *tla) {
+                let grandparents = self.async_modules[&parent].parents.clone();
+                self.gather_available_ancestors(grandparents, ready);
+            }
+        }
+    }
+
+    /// ECMA-262 AsyncModuleExecutionRejected: fails the module `key` and the modules that
+    /// wait for it with `err`.
+    fn async_module_rejected(&mut self, heap: &mut Heap, key: &str, err: JsError) {
+        let Some(module) = self.async_modules.remove(key) else {
+            return;
+        };
+        let err = match err {
+            err @ JsError::Thrown(_) => err,
+            err => JsError::Thrown(error_to_js_value(heap, err)),
+        };
+        self.module_states
+            .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
+        if let JsError::Thrown(reason) = err {
+            self.import_waits.retain(|wait| {
+                let waits = wait.awaiting.iter().any(|k| k == key);
+                if waits {
+                    heap.reject_promise(wait.promise, reason);
+                }
+                !waits
+            });
+        }
+        for parent in module.parents {
+            self.async_module_rejected(heap, &parent, err.clone());
+        }
+    }
+
+    /// Returns the error of the evaluation of the module with namespace object `ns`, when the
+    /// evaluation failed. A module with a top-level `await` can fail after
+    /// [`Self::import_module`] returned, so the caller checks again after it drove the
+    /// microtasks.
+    pub fn module_evaluation_error(&self, ns: ObjId) -> Option<JsError> {
+        let key = self.module_key_by_ns.get(&ns)?;
+        match self.module_states.get(key) {
+            Some(ModuleEvalState::Failed(err)) => Some(err.clone()),
+            _ => None,
+        }
     }
 
     /// Loads a source module through this VM's loader and returns its namespace.
     /// Repeated imports share the module cache. The caller drives microtasks.
     pub fn import_module(&mut self, heap: &mut Heap, spec: &str) -> JsResult<ObjId> {
         heap.check_execution()?;
-        self.load_module(heap, spec, false)
+        let referrer = self.current_module_key().map(str::to_owned);
+        self.load_module(heap, spec, referrer.as_deref(), false)
     }
 
-    fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
-        let (key, ns) = self.load_and_link_module(heap, spec, is_json)?;
+    /// Loads, links, and starts to evaluate the module that `spec` names. Returns its
+    /// namespace object. The module can still evaluate asynchronously.
+    fn load_module(
+        &mut self,
+        heap: &mut Heap,
+        spec: &str,
+        referrer: Option<&str>,
+        is_json: bool,
+    ) -> JsResult<ObjId> {
+        let (key, ns) = self.load_and_link_module(heap, spec, referrer, is_json)?;
         self.evaluate_module_by_key(heap, &key)?;
         Ok(ns)
     }
 
-    /// Loads the module that `spec` names for `import.defer()` (ECMA-262 ContinueDynamicImport
-    /// with the phase `defer`). Evaluates only the asynchronous dependencies of the module, and
-    /// returns its deferred namespace object.
-    fn load_module_deferred(
+    /// Settles the promise `pid` of a dynamic import with the outcome of the evaluation of
+    /// its module. When the evaluation started, the promise waits for the modules in `keys`
+    /// that are evaluating asynchronously, and then fulfills with the namespace object.
+    /// As in ECMA-262 ContinueDynamicImport, `pid` settles in a reaction job to the promise
+    /// of the evaluation, one job after the evaluation settles.
+    fn settle_import(
         &mut self,
         heap: &mut Heap,
-        spec: &str,
-        is_json: bool,
-    ) -> JsResult<ObjId> {
-        let (key, _) = self.load_and_link_module(heap, spec, is_json)?;
-        let mut gathered = Vec::new();
-        self.gather_async_deps(&key, &mut Vec::new(), &mut gathered);
-        for module in gathered {
-            self.evaluate_module_by_key(heap, &module)?;
+        pid: ObjId,
+        outcome: JsResult<(ObjId, Vec<String>)>,
+    ) {
+        let evaluation = heap.alloc_promise();
+        heap.attach_promise_reaction(
+            evaluation,
+            PromiseReaction::Then {
+                on_fulfilled: None,
+                on_rejected: None,
+                target_promise: pid,
+            },
+        );
+        let (namespace, keys) = match outcome {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let reason = error_to_js_value(heap, err);
+                heap.reject_promise(evaluation, reason);
+                return;
+            }
+        };
+        let mut awaiting: Vec<String> = Vec::new();
+        for key in keys {
+            // An evaluated module of a cycle is not complete until the cycle root is
+            // (ECMA-262 IsModuleSCCEvaluated), so the import also waits for the cycle roots.
+            for module in std::iter::once(key.as_str()).chain(self.cycle_root_chain(&key)) {
+                match self.module_states.get(module) {
+                    Some(ModuleEvalState::Failed(err)) => {
+                        let reason = error_to_js_value(heap, err.clone());
+                        heap.reject_promise(evaluation, reason);
+                        return;
+                    }
+                    Some(ModuleEvalState::EvaluatingAsync { .. })
+                        if !awaiting.iter().any(|k| k == module) =>
+                    {
+                        awaiting.push(module.to_owned());
+                    }
+                    _ => {}
+                }
+            }
         }
-        self.deferred_namespace(heap, &key)
-            .ok_or_else(|| JsError::error(format!("Unlinked module '{spec}'")))
+        if awaiting.is_empty() {
+            heap.fulfill_promise_direct(evaluation, JsValue::from_obj_id(namespace));
+        } else {
+            self.import_waits.push(ImportWait {
+                promise: evaluation,
+                namespace,
+                awaiting,
+            });
+        }
+    }
+
+    /// Evaluates the asynchronous dependencies of the linked module `key` for `import.defer()`
+    /// (ECMA-262 ContinueDynamicImport with the phase `defer`), and returns the deferred
+    /// namespace object of the module with the modules that it evaluated.
+    fn evaluate_deferred(&mut self, heap: &mut Heap, key: &str) -> JsResult<(ObjId, Vec<String>)> {
+        let mut gathered = Vec::new();
+        self.gather_async_deps(key, &mut Vec::new(), &mut gathered);
+        for module in &gathered {
+            self.evaluate_module_by_key(heap, module)?;
+        }
+        let ns = self
+            .deferred_namespace(heap, key)
+            .ok_or_else(|| JsError::error(format!("Unlinked module '{key}'")))?;
+        Ok((ns, gathered))
     }
 
     /// Loads, links, and instantiates the module that `spec` names and its dependencies, and
@@ -1784,9 +2142,10 @@ impl Vm {
         &mut self,
         heap: &mut Heap,
         spec: &str,
+        referrer: Option<&str>,
         is_json: bool,
     ) -> JsResult<(String, ObjId)> {
-        let key = self.resolve_module_key(spec, self.current_module_key())?;
+        let key = self.resolve_module_key(spec, referrer)?;
         if let Some(&ns) = self.module_cache.get(&key) {
             return Ok((key, ns));
         }
@@ -5607,8 +5966,8 @@ impl Vm {
         }
     }
 
-    /// Runs `Await(val)`: suspends the active async function or generator, or drains the
-    /// microtasks at the top level, and writes the settled value to `dst`.
+    /// Runs `Await(val)`: suspends the active async function or generator. A module body with
+    /// a top-level `await` runs as an async function, so no other frame reaches this path.
     fn exec_await(
         &mut self,
         heap: &mut Heap,
@@ -5635,34 +5994,10 @@ impl Vm {
             }
             Ok(Some(FrameOutcome::Awaited(awaited)))
         } else {
-            // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
-            match heap.promise_resolve_value(self, awaited) {
-                Ok(pid) => {
-                    heap.handle_rejection(pid);
-                    if let Err(e) = heap.drain_microtasks(self) {
-                        Err(e)
-                    } else {
-                        match heap.get_object(pid).exotic() {
-                            Some(ExoticObject::Promise(p)) => match p.status {
-                                PromiseStatus::Fulfilled(v) => {
-                                    self.regs[base + dst as usize] = v;
-                                    Ok(None)
-                                }
-                                PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
-                                PromiseStatus::Pending => {
-                                    self.regs[base + dst as usize] = JsValue::UNDEFINED;
-                                    Ok(None)
-                                }
-                            },
-                            _ => {
-                                self.regs[base + dst as usize] = awaited;
-                                Ok(None)
-                            }
-                        }
-                    }
-                }
-                Err(e) => Err(e),
-            }
+            // A module body with a top-level `await` runs as an async function.
+            Err(JsError::syntax_error(
+                "await is only valid in async functions",
+            ))
         }
     }
 
@@ -6488,24 +6823,18 @@ impl Vm {
                     .map(|spec_sid| heap.get_str(spec_sid).to_owned());
                 let pid = heap.alloc_promise();
                 self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
-                let load = |vm: &mut Self, heap: &mut Heap, spec: &str| {
-                    if is_defer {
-                        vm.load_module_deferred(heap, spec, is_json)
-                    } else {
-                        vm.load_module(heap, spec, is_json)
-                    }
-                };
+                // The host loads the module later, relative to the module that called `import()`.
                 match spec_res {
-                    Ok(spec_str) => match load(self, heap, &spec_str) {
-                        Ok(ns) => heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns)),
-                        Err(e) => {
-                            let ev = error_to_js_value(heap, e);
-                            heap.reject_promise(pid, ev);
-                        }
-                    },
-                    Err(e) => {
-                        let ev = error_to_js_value(heap, e);
-                        heap.reject_promise(pid, ev);
+                    Ok(specifier) => heap.enqueue_dynamic_import(DynamicImport {
+                        promise: pid,
+                        specifier,
+                        referrer: self.current_module_key().map(str::to_owned),
+                        is_json,
+                        is_defer,
+                    }),
+                    Err(err) => {
+                        let reason = error_to_js_value(heap, err);
+                        heap.reject_promise(pid, reason);
                     }
                 }
                 Ok(None)
@@ -6732,7 +7061,8 @@ impl Vm {
         for state in self.module_states.values() {
             match state {
                 ModuleEvalState::Instantiated { eval_fn, .. }
-                | ModuleEvalState::Evaluating { eval_fn } => roots.push(*eval_fn),
+                | ModuleEvalState::Evaluating { eval_fn }
+                | ModuleEvalState::EvaluatingAsync { eval_fn } => roots.push(*eval_fn),
                 ModuleEvalState::Failed(JsError::Thrown(val)) => roots.push(*val),
                 ModuleEvalState::Linked { .. }
                 | ModuleEvalState::Evaluated
@@ -6741,6 +7071,10 @@ impl Vm {
         }
         for &oid in self.module_cache.values() {
             roots.push(JsValue::from_obj_id(oid));
+        }
+        for wait in &self.import_waits {
+            roots.push(JsValue::from_obj_id(wait.promise));
+            roots.push(JsValue::from_obj_id(wait.namespace));
         }
         for &oid in self.deferred_namespaces.values() {
             roots.push(JsValue::from_obj_id(oid));
@@ -7309,6 +7643,46 @@ impl JsInvoker for Vm {
             self.drain_async_gen_queue(heap, gen_obj)
         } else {
             self.drive_async_frame(heap, gen_obj, promise_id, Some((val, is_throw)))
+        }
+    }
+
+    fn run_dynamic_import(&mut self, heap: &mut Heap, import: DynamicImport) -> JsResult<()> {
+        let referrer = import.referrer.as_deref();
+        let linked = self.load_and_link_module(heap, &import.specifier, referrer, import.is_json);
+        let (key, ns) = match linked {
+            Ok(linked) => linked,
+            Err(err) => {
+                // A load or link error rejects the promise at once.
+                let reason = error_to_js_value(heap, err);
+                heap.reject_promise(import.promise, reason);
+                return Ok(());
+            }
+        };
+        let outcome = if import.is_defer {
+            self.evaluate_deferred(heap, &key)
+        } else {
+            self.evaluate_module_by_key(heap, &key)
+                .map(|()| (ns, vec![key]))
+        };
+        self.settle_import(heap, import.promise, outcome);
+        Ok(())
+    }
+
+    fn finish_async_module(
+        &mut self,
+        heap: &mut Heap,
+        namespace: ObjId,
+        outcome: Result<JsValue, JsValue>,
+    ) -> JsResult<()> {
+        let Some(key) = self.module_key_by_ns.get(&namespace).cloned() else {
+            return Ok(());
+        };
+        match outcome {
+            Ok(_) => self.async_module_fulfilled(heap, &key),
+            Err(reason) => {
+                self.async_module_rejected(heap, &key, JsError::Thrown(reason));
+                Ok(())
+            }
         }
     }
 

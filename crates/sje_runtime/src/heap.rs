@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
-    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
+    exotic::{DynamicImport, ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
     global_env::GlobalLexical,
     shape::{ShapeIc, ShapeTable},
 };
@@ -114,6 +114,26 @@ pub trait JsInvoker {
     ) -> JsResult<()> {
         Err(crate::JsError::type_error(
             "async functions require an active VM",
+        ))
+    }
+
+    /// Settles the asynchronous evaluation of the module with namespace object `namespace`
+    /// after the promise of its body settled with `outcome`.
+    fn finish_async_module(
+        &mut self,
+        _heap: &mut Heap,
+        _namespace: ObjId,
+        _outcome: Result<JsValue, JsValue>,
+    ) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "module evaluation requires an active VM",
+        ))
+    }
+
+    /// Loads, links, and evaluates the module of a dynamic `import()` and settles its promise.
+    fn run_dynamic_import(&mut self, _heap: &mut Heap, _import: DynamicImport) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "dynamic import requires an active VM",
         ))
     }
 
@@ -1983,6 +2003,8 @@ pub struct Heap {
     pub(crate) unhandled_rejections: Option<FxHashSet<ObjId>>,
     /// FIFO microtask queue for Promises, `async`/`await`, and `queueMicrotask`.
     pub microtasks: VecDeque<Microtask>,
+    /// Dynamic imports that the host starts when the microtask queue is empty.
+    pub(crate) dynamic_imports: VecDeque<DynamicImport>,
     /// Pending `Atomics.waitAsync` waiters awaiting `Atomics.notify` or timeout.
     pub atomic_waiters: Vec<crate::binary::AtomicWaiter>,
 
@@ -2307,6 +2329,7 @@ impl Heap {
             has_deferred_namespaces: false,
             unhandled_rejections: None,
             microtasks: VecDeque::new(),
+            dynamic_imports: VecDeque::new(),
             atomic_waiters: Vec::new(),
             captured_output: None,
             console_groups: 0,
@@ -6717,6 +6740,9 @@ impl Heap {
 
         for mt in &self.microtasks {
             mt.for_each_value(|v| worklist.push(v));
+        }
+        for import in &self.dynamic_imports {
+            worklist.push(JsValue::from_obj_id(import.promise));
         }
 
         loop {

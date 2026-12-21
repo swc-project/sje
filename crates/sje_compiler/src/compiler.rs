@@ -2910,7 +2910,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
 
             self.emit_using_scope_exit(1);
-            let body_ret = self.cur().completion_reg.unwrap();
+            // A module body returns `undefined`, not its completion value: the body runs as
+            // an async function when the module has a top-level `await`, and its promise
+            // would assimilate a thenable completion value.
+            let body_ret = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: body_ret });
             self.cur_mut().emit(Instr::Return { val: body_ret });
             let body_proto = self.pop_builder();
             if body_proto.code.iter().any(|instr| {

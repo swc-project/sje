@@ -335,6 +335,31 @@ mod tests {
         assert_eq!(reason, TerminationReason::Microtasks);
     }
 
+    fn run_script_failed(src: &str) -> (bool, Vec<String>) {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        let failed = vm.run(&mut heap).is_err();
+        (failed, heap.captured_output().to_vec())
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn microtask_exceptions() {
+        let (failed, output) = run_script_failed("queueMicrotask(() => { throw new Error('boom') }); queueMicrotask(() => console.log('later'))");
+        assert!(failed);
+        assert!(output.is_empty());
+
+        let (failed, output) = run_script_failed("queueMicrotask(() => { try { throw 1 } catch (e) { console.log('caught') } })");
+        assert!(!failed);
+        assert_eq!(output, ["caught"]);
+
+        let (failed, output) = run_script_failed("Promise.resolve({ then() { throw 1 } }).catch(() => console.log('rejected'))");
+        assert!(!failed);
+        assert_eq!(output, ["rejected"]);
+    }
+
     #[test]
     fn completion_value_survives_microtask_gc() {
         let churn = "Promise.resolve().then(() => { for (let i = 0; i < 64; i++) globalThis.sink = { i }; });";
@@ -10483,6 +10508,166 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         assert_eq!(out, "undefined,Deferred Module,1,d");
     }
 
+    fn run_esm_failed(entry_src: &str, modules: &[(&str, &str)]) -> (bool, String) {
+        let compiled = sje_compiler::compile_module_source(entry_src, "entry.mjs").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(compiled, &mut heap);
+        for &(spec, src) in modules {
+            vm.register_virtual_module(spec, src);
+        }
+        let failed = vm.run_module(&mut heap, "entry.mjs").is_err();
+        (failed, heap.captured_output().join(","))
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn async_modules() {
+        let a = ("a.mjs", "globalThis.log ||= []; log.push('a1'); await null; log.push('a2');");
+        let b = ("b.mjs", "globalThis.log ||= []; log.push('b1'); await null; log.push('b2');");
+        let s = ("s.mjs", "import './a.mjs'; log.push('s');");
+
+        let out = run_esm("import './a.mjs'; import './b.mjs'; log.push('main'); console.log(log.join());", &[a, b]);
+        assert_eq!(out, "a1,b1,a2,b2,main");
+
+        let out = run_esm("import './a.mjs'; import './s.mjs'; log.push('main'); console.log(log.join());", &[a, s]);
+        assert_eq!(out, "a1,a2,s,main");
+
+        let out = run_esm("import './s.mjs'; log.push('main'); console.log(log.join());", &[a, s]);
+        assert_eq!(out, "a1,a2,s,main");
+
+        let out = run_esm("import './a.mjs'; export default globalThis.v;", &[("a.mjs", "await null; globalThis.v = 'set';")]);
+        assert_eq!(out, "set");
+
+        let slow = ("a.mjs", "globalThis.log ||= []; log.push('a1'); await null; await null; log.push('a2');");
+        let out = run_esm("import './a.mjs'; import './b.mjs'; log.push('main'); console.log(log.join());", &[slow, b]);
+        assert_eq!(out, "a1,b1,b2,a2,main");
+
+        let out = run_esm_with_gc("import './a.mjs'; import './b.mjs'; log.push('main'); console.log(log.join());", &[a, b], Some(1));
+        assert_eq!(out, "a1,b1,a2,b2,main");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn async_module_pending() {
+        let out = run_esm("Promise.resolve().then(() => console.log('micro')); await new Promise(() => {}); console.log('after');", &[]);
+        assert_eq!(out, "micro");
+
+        let (failed, output) = run_esm_failed("const r = await new Promise(() => {}); console.log('after', r);", &[]);
+        assert!(!failed);
+        assert_eq!(output, "");
+
+        let out = run_esm("import './a.mjs'; console.log('done');", &[("a.mjs", "await null; new Promise(() => {});")]);
+        assert_eq!(out, "done");
+
+        let out = run_esm("import './a.mjs'; console.log('done');", &[("a.mjs", "await null; Promise.resolve().then(() => {});")]);
+        assert_eq!(out, "done");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn async_module_errors() {
+        let (failed, output) = run_esm_failed("import './rej.mjs'; console.log('importer');", &[("rej.mjs", "await Promise.reject(new Error('x'));")]);
+        assert!(failed);
+        assert_eq!(output, "");
+
+        let rej = ("rej.mjs", "await null; throw new Error('x');");
+        let (failed, output) = run_esm_failed("import './s.mjs'; console.log('importer');", &[("s.mjs", "import './rej.mjs'; console.log('s');"), rej]);
+        assert!(failed);
+        assert_eq!(output, "");
+
+        let (failed, output) = run_esm_failed("try { await Promise.reject(1); } catch { console.log('caught'); }", &[]);
+        assert!(!failed);
+        assert_eq!(output, "caught");
+
+        let (failed, output) = run_esm_failed("import './a.mjs'; import './b.mjs';", &[("a.mjs", "await null; console.log('a');"), ("b.mjs", "throw new Error('x');")]);
+        assert!(failed);
+        assert_eq!(output, "a");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn async_module_cycles() {
+        let out = run_esm("import './a.mjs'; import './c.mjs';", &[("a.mjs", "import './b.mjs'; await null; export const x = 1;"), ("b.mjs", "import './a.mjs'; export { x } from './a.mjs';"), ("c.mjs", "import { x } from './b.mjs'; console.log(x);")]);
+        assert_eq!(out, "1");
+
+        // A module that a cycle member imports does not wait for the cycle while it evaluates.
+        let out = run_esm("import './a.mjs';", &[("a.mjs", "import './b.mjs'; import './d.mjs';"), ("b.mjs", "import './a.mjs'; import './c.mjs'; await null; console.log('b');"), ("c.mjs", "import './b.mjs';"), ("d.mjs", "import './c.mjs'; console.log('d');")]);
+        assert_eq!(out, "d\nb");
+
+        // A failure of the cycle root stops the importers of its members.
+        let src = "try { await import('./a.mjs'); } catch (e) { console.log('fail', e.message); }";
+        let out = run_esm(src, &[("a.mjs", "import './b.mjs'; import './d.mjs'; console.log('a');"), ("b.mjs", "import './e.mjs'; throw new Error('x');"), ("d.mjs", "import './f.mjs'; console.log('d');"), ("f.mjs", "import './a.mjs'; await null; console.log('f');"), ("e.mjs", "await null;")]);
+        assert_eq!(out, "f\nfail x");
+
+        // A later import of a member of a failed cycle fails too.
+        let src = "try { await import('./a.mjs'); } catch { console.log('first'); } try { await import('./c.mjs'); console.log('ok'); } catch { console.log('second'); }";
+        let out = run_esm(src, &[("a.mjs", "import './b.mjs'; throw new Error('x');"), ("b.mjs", "import './f.mjs';"), ("f.mjs", "import './a.mjs'; await null;"), ("c.mjs", "import './f.mjs';")]);
+        assert_eq!(out, "first\nsecond");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn dynamic_import_async() {
+        let out = run_esm("import('./t.mjs').then(() => console.log('resolved', globalThis.v));", &[("t.mjs", "await null; await null; globalThis.v = 1;")]);
+        assert_eq!(out, "resolved 1");
+
+        let out = run_esm("import('./t.mjs').catch(e => console.log(e.message));", &[("t.mjs", "await null; throw new Error('x');")]);
+        assert_eq!(out, "x");
+
+        // The promise of the import rejects after the evaluation of the module fails.
+        let out = run_esm("import('./a.mjs').catch(() => console.log('fail'));", &[("a.mjs", "import './b.mjs'; import './c.mjs';"), ("b.mjs", "throw new Error('x'); await 0;"), ("c.mjs", "await null; await null; console.log('c');")]);
+        assert_eq!(out, "c\nfail");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn dynamic_import_of_async_cycle_member() {
+        let modules = [("a.mjs", "import './b.mjs'; await import('./c.mjs'); export const x = 1;"), ("b.mjs", "export { x } from './a.mjs';"), ("c.mjs", "console.log('c');")];
+        let out = run_esm("import('./a.mjs'); import('./b.mjs').then(ns => console.log(ns.x));", &modules);
+        assert_eq!(out, "c\n1");
+
+        let out = run_esm("import('./a.mjs'); import.defer('./b.mjs').then(() => console.log('resolved'));", &modules);
+        assert_eq!(out, "c\nresolved");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn dynamic_import_timing() {
+        let a = ("a.mjs", "console.log('a body');");
+
+        let out = run_esm("console.log('start'); const p = import('./a.mjs'); console.log('after'); Promise.resolve().then(() => console.log('microtask')); p.then(() => console.log('resolved')); console.log('end');", &[a]);
+        assert_eq!(out, "start\nafter\nend\nmicrotask\na body\nresolved");
+
+        let out = run_esm("import('./b.mjs'); globalThis.flag = 'set'; console.log('end');", &[("b.mjs", "console.log('b sees', globalThis.flag);")]);
+        assert_eq!(out, "end\nb sees set");
+
+        let out = run_esm("console.log('start'); import('./t.mjs').catch(e => console.log('caught', e.message)); console.log('end');", &[("t.mjs", "console.log('body'); throw new Error('boom');")]);
+        assert_eq!(out, "start\nend\nbody\ncaught boom");
+
+        let out = run_esm("import('./missing.mjs').catch(() => console.log('rejected')); console.log('sync');", &[]);
+        assert_eq!(out, "sync\nrejected");
+
+        let d = ("d.mjs", "console.log('d'); export const x = 1;");
+        let out = run_esm("import './d.mjs'; import('./d.mjs').then(ns => console.log(ns.x));", &[d]);
+        assert_eq!(out, "d\n1");
+
+        let out = run_esm("const p = import.defer('./d.mjs'); console.log('sync'); p.then(ns => console.log(ns.x));", &[d]);
+        assert_eq!(out, "sync\nd\n1");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn dynamic_import_from_script() {
+        let src = "console.log('start'); const p = import('./a.mjs'); console.log('after'); Promise.resolve().then(() => console.log('microtask')); p.then(() => console.log('resolved'));";
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(compile_source(src, "script.js").unwrap(), &mut heap);
+        vm.register_virtual_module("./a.mjs", "console.log('a body');");
+        vm.run(&mut heap).unwrap();
+        assert_eq!(heap.captured_output().join("\n"), "start\nafter\nmicrotask\na body\nresolved");
+    }
+
     #[test]
     fn es_modules() {
         let out = run_esm(
@@ -10814,10 +10999,10 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             "import './a.mjs'; console.log('entry');",
             &[(
                 "a.mjs",
-                "export const first = 1; const selfNs = await import('./a.mjs'); const entryNs = await import('./entry.mjs'); console.log(selfNs.first + ':' + typeof entryNs);",
+                "export const first = 1; import('./a.mjs').then(selfNs => import('./entry.mjs').then(entryNs => console.log(selfNs.first + ':' + typeof entryNs)));",
             )],
         );
-        assert_eq!(out, "1:object\nentry");
+        assert_eq!(out, "entry\n1:object");
     }
 
     #[test]

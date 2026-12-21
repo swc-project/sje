@@ -219,11 +219,14 @@ impl Context {
     /// inside the module resolve relative to that file. The context caches the
     /// module and returns its namespace. Read exports with [`Self::get`].
     pub fn import_module(&mut self, path: &str) -> Result<Value> {
-        let result = self
-            .vm
-            .import_module(&mut self.heap, path)
-            .map(JsValue::from_obj_id);
-        self.finish_execution(result)
+        let loaded = self.vm.import_module(&mut self.heap, path);
+        let namespace = loaded.as_ref().ok().copied();
+        let value = self.finish_execution(loaded.map(JsValue::from_obj_id))?;
+        // A module with a top-level `await` can fail while the checkpoint drains jobs.
+        match namespace.and_then(|ns| self.vm.module_evaluation_error(ns)) {
+            Some(error) => finish(&mut self.heap, Err(error)),
+            None => Ok(value),
+        }
     }
 
     /// Calls a function with an undefined receiver.
@@ -303,6 +306,24 @@ mod tests {
 
         let result = cx.import_module(&format!("{path}.missing"));
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn async_modules() -> Result<()> {
+        let mut cx = context();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/async-value.mjs");
+        let module = cx.import_module(path)?;
+        let value = cx.get(&module, "default")?;
+        assert_eq!(cx.read::<i32>(&value)?, 7);
+
+        let mut cx = context();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/async-failure.mjs");
+        let result = cx.import_module(path);
+        assert!(matches!(result, Err(Error::Exception { .. })));
+
+        let result = cx.import_module(path);
+        assert!(matches!(result, Err(Error::Exception { .. })));
         Ok(())
     }
 

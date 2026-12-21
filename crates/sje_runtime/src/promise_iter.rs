@@ -9,8 +9,8 @@ use sje_value::{ArrId, JsValue, MapId, NativeFnId, ObjId, SetId, StrId, SymId};
 use crate::{
     error::{JsError, JsResult},
     exotic::{
-        ExoticObject, GeneratorResumeKind, GeneratorStatus, IterKind, IteratorHelperState,
-        Microtask, PromiseReaction, PromiseState, PromiseStatus,
+        DynamicImport, ExoticObject, GeneratorResumeKind, GeneratorStatus, IterKind,
+        IteratorHelperState, Microtask, PromiseReaction, PromiseState, PromiseStatus,
     },
     heap::{Heap, IteratorKindNextFns, JsInvoker, NativeFn, PropKey, PropKind},
 };
@@ -455,14 +455,24 @@ impl Heap {
         self.microtasks.push_back(task);
     }
 
-    /// Returns `true` if queued microtasks or pending `Atomics.waitAsync` waiters
-    /// require checkpoint processing.
-    #[inline]
-    pub fn has_pending_microtask_work(&self) -> bool {
-        !self.microtasks.is_empty() || !self.atomic_waiters.is_empty()
+    /// Queues a dynamic `import()` for the host to start when the microtask queue is empty.
+    pub fn enqueue_dynamic_import(&mut self, import: DynamicImport) {
+        self.charge_heap(size_of::<DynamicImport>());
+        self.dynamic_imports.push_back(import);
     }
 
-    /// Drains all queued microtasks in strict FIFO order.
+    /// Returns `true` if queued microtasks, queued dynamic imports, or pending
+    /// `Atomics.waitAsync` waiters require checkpoint processing.
+    #[inline]
+    pub fn has_pending_microtask_work(&self) -> bool {
+        !self.microtasks.is_empty()
+            || !self.dynamic_imports.is_empty()
+            || !self.atomic_waiters.is_empty()
+    }
+
+    /// Drains all queued microtasks in strict FIFO order. A queued dynamic import starts
+    /// each time the microtask queue becomes empty, so the module of `import()` evaluates
+    /// after the microtasks that the calling code queued.
     pub fn drain_microtasks(&mut self, invoker: &mut dyn JsInvoker) -> JsResult<()> {
         self.check_execution()?;
         self.sweep_expired_atomic_waiters();
@@ -470,7 +480,14 @@ impl Heap {
             let Some(task) = self.microtasks.pop_front() else {
                 self.sweep_expired_atomic_waiters();
                 if self.microtasks.is_empty() {
-                    break;
+                    let Some(import) = self.dynamic_imports.pop_front() else {
+                        break;
+                    };
+                    let mark = self.push_gc_roots(&[JsValue::from_obj_id(import.promise)]);
+                    let res = invoker.run_dynamic_import(self, import);
+                    self.truncate_gc_roots(mark);
+                    self.check_execution()?;
+                    res?;
                 }
                 continue;
             };
@@ -498,12 +515,14 @@ impl Heap {
                 args,
             } => {
                 // For thenable calls (`then(resolve, reject)`), synchronous throw rejects via args[1].
-                if let Err(e) = invoker.invoke(self, callee, this_val, &args)
-                    && args.len() >= 2
-                    && self.is_callable_val(args[1])
-                {
-                    let ev = error_to_js_value(self, e);
-                    let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
+                // Any other throw, such as that of a `queueMicrotask` callback, is uncaught.
+                match invoker.invoke(self, callee, this_val, &args) {
+                    Err(e) if args.len() >= 2 && self.is_callable_val(args[1]) => {
+                        let ev = error_to_js_value(self, e);
+                        let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
+                    }
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
                 }
             }
             Microtask::ResolveThenable {
@@ -588,6 +607,15 @@ impl Heap {
                         }
                         PromiseStatus::Rejected(reason) => {
                             invoker.resume_async(self, gen_obj, target_promise, reason, true)?;
+                        }
+                        PromiseStatus::Pending => {}
+                    },
+                    PromiseReaction::ModuleAsync { namespace } => match status {
+                        PromiseStatus::Fulfilled(val) => {
+                            invoker.finish_async_module(self, namespace, Ok(val))?;
+                        }
+                        PromiseStatus::Rejected(reason) => {
+                            invoker.finish_async_module(self, namespace, Err(reason))?;
                         }
                         PromiseStatus::Pending => {}
                     },
