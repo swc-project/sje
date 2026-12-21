@@ -574,30 +574,40 @@ impl Heap {
         format!("[ {} ]", items.join(", "))
     }
 
-    /// Formats a `Date`, `RegExp`, `Promise`, or primitive wrapper object, or returns
-    /// `None` for any other object.
+    /// Formats a `Date`, `RegExp`, `Promise`, or primitive wrapper object with its own
+    /// enumerable properties, or returns `None` for any other object.
     fn format_console_exotic(&self, oid: ObjId, depth: usize) -> Option<String> {
         let obj = self.get_object(oid);
         if !obj.has_exotic() {
             return None;
         }
-        match obj.exotic()? {
-            ExoticObject::Date(ms) => Some(
-                crate::builtins_ext::format_iso(*ms).unwrap_or_else(|_| "Invalid Date".to_owned()),
-            ),
-            ExoticObject::RegExp(state) => {
-                Some(crate::regexp::regexp_literal_text(&state.compiled))
+        let props = self.format_console_properties(oid, depth);
+        let with_props = |base: String| {
+            if props.is_empty() {
+                base
+            } else {
+                console_braced(&base, &props)
             }
-            ExoticObject::Promise(state) => Some(match state.status {
-                PromiseStatus::Pending => "Promise { <pending> }".to_owned(),
-                PromiseStatus::Fulfilled(v) => {
-                    format!("Promise {{ {} }}", self.format_console_nested(v, depth + 1))
-                }
-                PromiseStatus::Rejected(v) => format!(
-                    "Promise {{ <rejected> {} }}",
-                    self.format_console_nested(v, depth + 1)
-                ),
-            }),
+        };
+        match obj.exotic()? {
+            ExoticObject::Date(ms) => Some(with_props(
+                crate::builtins_ext::format_iso(*ms).unwrap_or_else(|_| "Invalid Date".to_owned()),
+            )),
+            ExoticObject::RegExp(state) => Some(with_props(crate::regexp::regexp_literal_text(
+                &state.compiled,
+            ))),
+            ExoticObject::Promise(state) => {
+                let state_text = match state.status {
+                    PromiseStatus::Pending => "<pending>".to_owned(),
+                    PromiseStatus::Fulfilled(v) => self.format_console_nested(v, depth + 1),
+                    PromiseStatus::Rejected(v) => {
+                        format!("<rejected> {}", self.format_console_nested(v, depth + 1))
+                    }
+                };
+                let mut items = vec![state_text];
+                items.extend(props);
+                Some(console_braced("Promise", &items))
+            }
             ExoticObject::PrimitiveWrapper(prim) => {
                 let kind = if prim.is_string() {
                     "String"
@@ -610,19 +620,20 @@ impl Heap {
                 } else {
                     "Number"
                 };
-                Some(format!(
+                Some(with_props(format!(
                     "[{kind}: {}]",
                     self.format_console_nested(*prim, depth + 1)
-                ))
+                )))
             }
             _ => None,
         }
     }
 
-    fn format_console_object(&self, oid: ObjId, depth: usize) -> String {
+    /// Formats each own enumerable property of `oid` as `key: value`, showing an accessor
+    /// as `[Getter]`, `[Setter]`, or `[Getter/Setter]` without calling it.
+    fn format_console_properties(&self, oid: ObjId, depth: usize) -> Vec<String> {
         let attrs = self.get_object(oid).attrs();
-        let items = self
-            .object_own_keys(oid)
+        self.object_own_keys(oid)
             .into_iter()
             .map(|key| {
                 let accessor = attrs
@@ -641,7 +652,11 @@ impl Heap {
                 };
                 format!("{}: {text}", self.get_str(key))
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn format_console_object(&self, oid: ObjId, depth: usize) -> String {
+        let items = self.format_console_properties(oid, depth);
         let prefix = match self.console_constructor_name(oid) {
             None => "[Object: null prototype]".to_owned(),
             Some(name) if name == "Object" => String::new(),

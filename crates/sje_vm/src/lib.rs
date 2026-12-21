@@ -489,6 +489,18 @@ mod tests {
         let out = run_js("console.log(/a+/g, new RegExp('a/b'), new RegExp(''))");
         assert_eq!(out, "/a+/g /a\\/b/ /(?:)/");
 
+        let out = run_js("const d = new Date(0); d.tag = 'saved'; console.log(d)");
+        assert_eq!(out, "1970-01-01T00:00:00.000Z { tag: 'saved' }");
+
+        let out = run_js("const r = /a/g; r.tag = 1; console.log(r)");
+        assert_eq!(out, "/a/g { tag: 1 }");
+
+        let out = run_js("const p = Promise.resolve(1); p.tag = 2; console.log(p)");
+        assert_eq!(out, "Promise { 1, tag: 2 }");
+
+        let out = run_js("const n = new Number(3); n.tag = 'x'; console.log(n)");
+        assert_eq!(out, "[Number: 3] { tag: 'x' }");
+
         let out = run_js("console.log(Promise.resolve(1), new Promise(() => {}))");
         assert_eq!(out, "Promise { 1 } Promise { <pending> }");
 
