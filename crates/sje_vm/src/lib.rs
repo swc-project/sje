@@ -12677,6 +12677,20 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn native_host_keeps_computed_keys() {
+        let src = "for (let i = 0; i < 3000; i++) { const o = {}; o['k' + i] = i; } 'done';";
+        let module = compile_source(src, "native_host.js").unwrap();
+        let mut heap = Heap::new();
+        heap.set_gc_threshold(64);
+        let mut vm = Vm::new(module, &mut heap);
+        vm.enter_native_host();
+        vm.run(&mut heap).unwrap();
+        vm.leave_native_host();
+        assert!(heap.gc_collections > 0);
+        assert!(heap.shapes.live_len() > 3000);
+    }
+
+    #[test]
     fn coerced_short_string_gc_rooting() {
         let out = run_js_with_gc(
             "({ valueOf() { return 'x'.repeat(2); } }) + ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 1; } });",

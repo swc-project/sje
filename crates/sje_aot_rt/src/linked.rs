@@ -269,7 +269,9 @@ pub unsafe fn execute_native(
     // of the module, which has this signature.
     let entry_fn: extern "C" fn(*mut AotContext, u64) -> u64 =
         unsafe { std::mem::transmute(entry) };
+    vm.enter_native_host();
     let raw = entry_fn(&mut ctx as *mut AotContext, global_this);
+    vm.leave_native_host();
     if raw == EXCEPTION_SENTINEL {
         Err(ctx
             .last_error

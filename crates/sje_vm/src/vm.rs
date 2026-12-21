@@ -1091,6 +1091,10 @@ pub struct Vm {
     module_records: ModuleRecords,
     /// The number of interpreter loops that are active on the host stack.
     native_depth: u32,
+    /// Whether compiled native code is running as the outermost host. Its frames hold
+    /// computed property keys in Rust locals, as an interpreter loop does, but they are not
+    /// counted in `native_depth`.
+    native_host: bool,
     /// The host stack position where the outermost active interpreter loop started.
     native_stack_base: usize,
     /// The number of host stack bytes that nested interpreter loops may use.
@@ -1138,6 +1142,7 @@ impl Vm {
             module_states: HashMap::new(),
             module_records: ModuleRecords::default(),
             native_depth: 0,
+            native_host: false,
             native_stack_base: 0,
             native_stack_limit: DEFAULT_NATIVE_STACK_LIMIT,
         }
@@ -1154,6 +1159,19 @@ impl Vm {
     /// that are active.
     pub fn set_native_stack_limit(&mut self, bytes: usize) {
         self.native_stack_limit = bytes;
+    }
+
+    /// Records that compiled native code runs as the outermost host. Its callbacks into
+    /// the interpreter then count as nested for the collector, as they do under an
+    /// interpreter loop. Call [`Self::leave_native_host`] when the native code returns.
+    pub fn enter_native_host(&mut self) {
+        self.native_host = true;
+    }
+
+    /// Records that the compiled native code that [`Self::enter_native_host`] announced
+    /// has returned.
+    pub fn leave_native_host(&mut self) {
+        self.native_host = false;
     }
 
     #[inline]
@@ -7171,7 +7189,7 @@ impl Vm {
         }
         // Native code that runs a nested interpreter loop can hold a computed property key
         // in a Rust local, which the collector does not see.
-        heap.set_weak_intern_sweep(self.native_depth <= 1);
+        heap.set_weak_intern_sweep(self.native_depth + u32::from(self.native_host) <= 1);
         heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
         // Scrub unused register slots above `regs_top` after sweeping so
         // functions with `needs_reg_init == false` never inherit freed heap
