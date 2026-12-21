@@ -426,9 +426,13 @@ mod tests {
             failed("throw new TypeError('bad')"),
             json!({"name": "TypeError", "message": "bad"})
         );
+
         assert_eq!(failed("null.x")["name"], json!("TypeError"));
+
         assert_eq!(failed("await call(5)")["name"], json!("TypeError"));
+
         assert_eq!(failed("await sleep(-1)")["name"], json!("TypeError"));
+
         assert_ne!(failed("await call(5)"), failed("await sleep(-1)"));
 
         let error = failed("const e = new Error('boom'); e.code = 7; throw e");
