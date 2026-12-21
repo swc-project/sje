@@ -193,7 +193,7 @@ fn main() -> ExitCode {
                         .to_string_lossy()
                         .into_owned()
                 });
-                if Path::new(path) == Path::new(&output) {
+                if same_file(path, &output) {
                     eprintln!("error: bytecode output would overwrite the input");
                     return ExitCode::FAILURE;
                 }
@@ -223,6 +223,10 @@ fn main() -> ExitCode {
                         output.to_string_lossy().into_owned()
                     }
                 });
+                if same_file(path, &output) {
+                    eprintln!("error: build output would overwrite the input");
+                    return ExitCode::FAILURE;
+                }
                 build_native(path, &output, emit, &link_options, profile)
             }
             None => {
@@ -505,6 +509,26 @@ fn compile_file(input: &str, output: &str, profile: bool) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// Returns whether `output` names the same file as `input`. Different spellings, such as
+/// `a.js` and `./a.js`, an absolute path, a symbolic link or a hard link, name the same file.
+fn same_file(input: &str, output: &str) -> bool {
+    if Path::new(input) == Path::new(output) {
+        return true;
+    }
+    // An output that does not exist yet cannot be the input.
+    if let (Ok(input), Ok(output)) = (fs::canonicalize(input), fs::canonicalize(output)) {
+        if input == output {
+            return true;
+        }
+        #[cfg(unix)]
+        if let (Ok(input), Ok(output)) = (fs::metadata(input), fs::metadata(output)) {
+            use std::os::unix::fs::MetadataExt;
+            return input.dev() == output.dev() && input.ino() == output.ino();
+        }
+    }
+    false
 }
 
 fn has_object_extension(path: &str) -> bool {
