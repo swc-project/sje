@@ -1919,7 +1919,10 @@ impl Vm {
         let global_this = JsValue::from_obj_id(heap.global_obj);
         let res = self.call_proto(heap, 0, None, global_this, &[], None)?;
         if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(self)?;
+            let mark = heap.push_gc_root(res);
+            let drained = heap.drain_microtasks(self);
+            heap.truncate_gc_roots(mark);
+            drained?;
         }
         Ok(res)
     }

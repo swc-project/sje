@@ -247,9 +247,13 @@ pub unsafe fn execute_native(
             .last_error
             .unwrap_or_else(|| JsError::error("Unknown native exception")))
     } else {
+        let value = JsValue::from_raw_bits(raw);
         if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(vm)?;
+            let mark = heap.push_gc_root(value);
+            let drained = heap.drain_microtasks(vm);
+            heap.truncate_gc_roots(mark);
+            drained?;
         }
-        Ok(JsValue::from_raw_bits(raw))
+        Ok(value)
     }
 }

@@ -844,6 +844,20 @@ mod tests {
     }
 
     #[test]
+    fn completion_value_survives_microtask_gc() {
+        let churn = "Promise.resolve().then(() => { for (let i = 0; i < 64; i++) globalThis.sink = { i }; });";
+
+        let (out, heap) = run_all_native_with_gc_threshold(&format!("{churn} [1, 2, 3];"), 8);
+        assert_eq!(out, "1,2,3");
+        assert!(heap.gc_collections > 0);
+
+        let (out, heap) =
+            run_all_native_with_gc_threshold(&format!("{churn} ({{ marker: 1 }});"), 8);
+        assert_eq!(out, "[object Object]");
+        assert!(heap.gc_collections > 0);
+    }
+
+    #[test]
     fn native_frames_are_gc_roots() {
         // `vmOnly` uses `arguments`, so the VM runs it and collects garbage
         // while native frames hold the only references to `keep`.

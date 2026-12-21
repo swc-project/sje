@@ -246,6 +246,20 @@ mod tests {
     }
 
     #[test]
+    fn completion_value_survives_microtask_gc() {
+        let churn = "Promise.resolve().then(() => { for (let i = 0; i < 64; i++) globalThis.sink = { i }; });";
+
+        let out = run_js_with_temp_root_gc(&format!("{churn} [1, 2, 3];"));
+        assert_eq!(out, "1,2,3");
+
+        let out = run_js_with_temp_root_gc(&format!("{churn} ({{ marker: 1 }});"));
+        assert_eq!(out, "[object Object]");
+
+        let out = run_js_with_temp_root_gc(&format!("{churn} (() => 7);"));
+        assert!(out.starts_with("function"));
+    }
+
+    #[test]
     fn heap_budget() {
         let limits = ExecutionLimits {
             heap_bytes: Some(4096),
