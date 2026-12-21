@@ -1327,6 +1327,9 @@ pub struct JsClosure {
     /// `true` when the closure has a `[[Construct]]` method: it is not an
     /// arrow, generator, async function, or method.
     pub is_constructor: bool,
+    /// `true` when the closure is the constructor of a class. Calling it without `new`
+    /// throws a `TypeError` (ECMA-262 [[Call]] of a class constructor).
+    pub is_class_constructor: bool,
     /// `true` when the closure has an own `prototype` property: it is a constructor or a
     /// generator function (ECMA-262 MakeConstructor and the generator `prototype`).
     pub has_prototype: bool,

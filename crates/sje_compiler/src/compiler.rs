@@ -1620,6 +1620,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_generator: self.is_generator,
             is_async: self.is_async,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: self.uses_arguments,
             mapped_arguments: self.mapped_arguments,
             strict: self.strict,
@@ -1645,6 +1646,7 @@ fn placeholder_proto() -> FunctionProto {
         is_generator: false,
         is_async: false,
         is_method: false,
+        is_class_constructor: false,
         uses_arguments: false,
         mapped_arguments: false,
         strict: false,
@@ -8350,6 +8352,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.functions.push(fb.finish());
             id
         };
+        self.functions[ctor_proto_id as usize].is_class_constructor = true;
 
         // The class evaluation creates each instance private method or accessor function
         // once, and every instance shares it (ECMA-262 ClassDefinitionEvaluation). The

@@ -4116,6 +4116,7 @@ impl Vm {
                                 if !HAS_LIMITS
                                     && meta.is_simple
                                     && cl.module_exports.is_none()
+                                    && !cl.is_class_constructor
                                     && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
                                 {
                                     let effective_this =
@@ -5473,6 +5474,7 @@ impl Vm {
                     bound_this,
                     is_arrow: child.is_arrow,
                     is_constructor,
+                    is_class_constructor: child.is_class_constructor,
                     has_prototype,
                     generator,
                     extra_props: None,
@@ -6398,6 +6400,10 @@ impl Vm {
         if let Some(fid) = callee_val.as_func_id() {
             let (proto_id, effective_this, module_exports) = {
                 let cl = heap.get_closure(fid);
+                if cl.is_class_constructor {
+                    cold_path();
+                    return Err(class_constructor_call_error(heap, fid));
+                }
                 (
                     cl.proto_id,
                     cl.bound_this.unwrap_or(this_val),
@@ -7210,6 +7216,10 @@ impl JsInvoker for Vm {
         heap.check_execution()?;
         if let Some(fid) = callee.as_func_id() {
             let cl = heap.get_closure(fid);
+            if cl.is_class_constructor {
+                cold_path();
+                return Err(class_constructor_call_error(heap, fid));
+            }
             let proto_id = cl.proto_id;
             let effective_this = cl.bound_this.unwrap_or(this_val);
             return self.call_proto(heap, proto_id, Some(fid), effective_this, args, None);
@@ -7441,6 +7451,15 @@ impl JsInvoker for Vm {
         }
         Ok(inst)
     }
+}
+
+/// Returns the `TypeError` for a call of the class constructor `fid` without `new`.
+#[cold]
+pub fn class_constructor_call_error(heap: &Heap, fid: FuncId) -> JsError {
+    let name = heap.get_str(heap.get_closure(fid).name);
+    JsError::type_error(format!(
+        "Class constructor {name} cannot be invoked without 'new'"
+    ))
 }
 
 /// Returns the `TypeError` for `new` on the non-constructor native function `nid`.

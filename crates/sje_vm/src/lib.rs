@@ -28,6 +28,7 @@ mod vm;
 pub use loader::{FileSystemLoader, HostModule, MemoryLoader, ModuleLoader, ModuleSource};
 pub use vm::{
     GlobalCacheEntry, NO_PURE_CTOR, PreparedFuncMeta, PreparedModule, PureCtorFastPath, Vm, VmIc,
+    class_constructor_call_error,
 };
 
 use sje_compiler::compile_source;
@@ -3077,6 +3078,49 @@ mod tests {
             "const Custom = { [Symbol.hasInstance](x) { return x && x.magic === 7; } }; [{ magic: 7 } instanceof Custom, { magic: 1 } instanceof Custom].join(',');",
         );
         assert_eq!(out, "true,false");
+    }
+
+    #[test]
+    fn class_constructor_requires_new() {
+        let result = run_js_err_name("class A {} A()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class A {} A.call({})");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class A {} Reflect.apply(A, undefined, [])");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class A {} [1].map(A)");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class A {} A.bind(null)()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("(class {})()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class A {} class B extends A {} B()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("class A { x = 1 } A()");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "let n = 0; class D extends Object { constructor() { n++; super(); } } try { D(); } catch (e) {} n",
+        );
+        assert_eq!(result, "0");
+
+        let result = run_js(
+            "class A { constructor() { this.x = 1; } } class B extends A { constructor() { super(); } } new B().x",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js("class A {} Reflect.construct(A, []) instanceof A");
+        assert_eq!(result, "true");
+
+        let result = run_js("function F() { return 7; } F()");
+        assert_eq!(result, "7");
     }
 
     #[test]
@@ -11596,6 +11640,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 is_method: false,
+                is_class_constructor: false,
                 uses_arguments: false,
                 mapped_arguments: false,
                 strict: false,
@@ -11627,6 +11672,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 is_method: false,
+                is_class_constructor: false,
                 uses_arguments: false,
                 mapped_arguments: false,
                 strict: false,
@@ -11661,6 +11707,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 is_method: false,
+                is_class_constructor: false,
                 uses_arguments: false,
                 mapped_arguments: false,
                 strict: false,
@@ -11702,6 +11749,7 @@ mod tests {
                 bound_this: None,
                 is_arrow: false,
                 is_constructor: true,
+                is_class_constructor: false,
                 has_prototype: true,
                 generator: sje_runtime::GeneratorKind::None,
                 extra_props: None,
@@ -12665,6 +12713,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 is_method: false,
+                is_class_constructor: false,
                 uses_arguments: false,
                 mapped_arguments: false,
                 strict: false,

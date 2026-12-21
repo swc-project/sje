@@ -40,6 +40,8 @@ const HAS_REST_BIT: u8 = 1;
 const HAS_REST_STRICT_BIT: u8 = 2;
 /// Bit of the function header byte 6 that holds `FunctionProto::is_method`.
 const IS_METHOD_BIT: u8 = 4;
+/// Bit of the function header byte 6 that holds `FunctionProto::is_class_constructor`.
+const IS_CLASS_CONSTRUCTOR_BIT: u8 = 8;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -627,7 +629,12 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
         | (u64::from(
             if f.has_rest { HAS_REST_BIT } else { 0 }
                 | if f.strict { HAS_REST_STRICT_BIT } else { 0 }
-                | if f.is_method { IS_METHOD_BIT } else { 0 },
+                | if f.is_method { IS_METHOD_BIT } else { 0 }
+                | if f.is_class_constructor {
+                    IS_CLASS_CONSTRUCTOR_BIT
+                } else {
+                    0
+                },
         ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
@@ -794,6 +801,7 @@ unsafe fn write_function_proto(
             mapped_arguments: prefix[10] & 2 != 0,
             strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
             is_method: prefix[6] & IS_METHOD_BIT != 0,
+            is_class_constructor: prefix[6] & IS_CLASS_CONSTRUCTOR_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -3341,6 +3349,7 @@ mod tests {
             assert_eq!(dec.mapped_arguments, orig.mapped_arguments);
             assert_eq!(dec.strict, orig.strict);
             assert_eq!(dec.is_method, orig.is_method);
+            assert_eq!(dec.is_class_constructor, orig.is_class_constructor);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3362,6 +3371,7 @@ mod tests {
             is_generator: true,
             is_async: true,
             is_method: true,
+            is_class_constructor: true,
             uses_arguments: true,
             mapped_arguments: false,
             strict: true,
@@ -4814,6 +4824,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: false,
             mapped_arguments: false,
             strict: false,
@@ -4838,6 +4849,7 @@ mod tests {
             is_generator: false,
             is_async: true,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: true,
             mapped_arguments: false,
             strict: false,
