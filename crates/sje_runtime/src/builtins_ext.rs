@@ -169,14 +169,14 @@ pub(crate) fn make_date_ms(
     time_clip(day_ms)
 }
 
-/// Parses a `Date.parse` string: the ISO 8601 date time string format, then the formats
-/// of `Date.prototype.toString` and `Date.prototype.toUTCString`.
+/// Parses a `Date.parse` string: the ISO 8601 date time string format, then the legacy layouts
+/// of `parse_legacy_date_string`.
 fn parse_date_string(s: &str) -> f64 {
     let iso = parse_iso_date_string(s);
     if !iso.is_nan() {
         return iso;
     }
-    parse_display_date_string(s).unwrap_or(f64::NAN)
+    parse_legacy_date_string(s).unwrap_or(f64::NAN)
 }
 
 /// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
@@ -228,6 +228,20 @@ fn parse_iso_date_string(s: &str) -> f64 {
         1
     };
 
+    // Only the padded `YYYY-MM-DD` form is a UTC date-only string; `2021-6-15` is read as
+    // local time, as other engines do.
+    let padded = dparts.iter().skip(1).all(|part| part.len() == 2);
+    if time_part.is_none() && !padded {
+        return utc_from_local(make_date_ms(
+            year as f64,
+            month as f64,
+            day as f64,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ));
+    }
     let (mut hour, mut min, mut sec, mut ms, mut tz_offset_ms) = (0.0, 0.0, 0.0, 0.0, 0.0);
     if let Some(tp) = time_part {
         let (hms, tz) = if let Some(stripped) = tp.strip_suffix(['Z', 'z']) {
@@ -241,7 +255,7 @@ fn parse_iso_date_string(s: &str) -> f64 {
                     a.parse::<f64>().unwrap_or(f64::NAN),
                     b.parse::<f64>().unwrap_or(f64::NAN),
                 )
-            } else if tz_body.len() == 4 {
+            } else if tz_body.len() == 4 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
                 (
                     tz_body[..2].parse::<f64>().unwrap_or(f64::NAN),
                     tz_body[2..].parse::<f64>().unwrap_or(f64::NAN),
@@ -302,7 +316,7 @@ fn parse_iso_date_string(s: &str) -> f64 {
     time_clip(raw - tz_offset_ms)
 }
 
-fn format_iso(ms: f64) -> JsResult<String> {
+pub(crate) fn format_iso(ms: f64) -> JsResult<String> {
     let Some((y, m, d, _, hh, mm, ss, msec)) = decompose_ms(ms) else {
         return Err(JsError::range_error("Invalid time value"));
     };
@@ -399,88 +413,208 @@ fn format_utc_string(ms: f64) -> String {
     )
 }
 
-/// Parses the strings that `Date.prototype.toString` (`Www Mmm DD YYYY HH:mm:ss GMT±HHmm`
-/// with an optional ` (zone name)`), `toDateString`, and `toUTCString`
-/// (`Www, DD Mmm YYYY HH:mm:ss GMT`) produce.
-fn parse_display_date_string(s: &str) -> Option<f64> {
-    let s = s.trim();
-    // Drop the optional time zone name.
-    let s = match s.find(" (") {
-        Some(idx) if s.ends_with(')') => &s[..idx],
-        _ => s,
+const WEEKDAY_FULL_NAMES: [&str; 7] = [
+    "sunday",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+];
+const MONTH_FULL_NAMES: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// Parses a non-empty run of at most `max_len` ASCII digits.
+fn ascii_number(s: &str, max_len: usize) -> Option<u32> {
+    (!s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// Maps a one- or two-digit year to 1950..=2049 and keeps longer years as they are.
+fn legacy_year(digits: &str) -> Option<i64> {
+    let year = i64::from(ascii_number(digits, 6)?);
+    Some(match digits.len() {
+        1 | 2 => year + if year < 50 { 2000 } else { 1900 },
+        _ => year,
+    })
+}
+
+/// Parses a numeric zone offset `±HH`, `±HHMM`, or `±HH:MM` into milliseconds.
+fn legacy_offset_ms(s: &str) -> Option<f64> {
+    let sign = match s.as_bytes().first()? {
+        b'+' => 1.0,
+        b'-' => -1.0,
+        _ => return None,
     };
-    let mut tokens = s.split_ascii_whitespace();
-    let weekday = tokens.next()?;
-    let (weekday, utc_form) = match weekday.strip_suffix(',') {
-        Some(name) => (name, true),
-        None => (weekday, false),
-    };
-    if !WEEKDAY_NAMES.contains(&weekday) {
-        return None;
-    }
-    let parse_month = |name: &str| MONTH_NAMES.iter().position(|&m| m == name);
-    let parse_day = |day: &str| {
-        (day.len() == 2 && day.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| day.parse::<u32>().ok())
-            .flatten()
-            .filter(|day| (1..=31).contains(day))
-    };
-    let (month, day) = if utc_form {
-        let day = parse_day(tokens.next()?)?;
-        (parse_month(tokens.next()?)?, day)
-    } else {
-        let month = parse_month(tokens.next()?)?;
-        (month, parse_day(tokens.next()?)?)
-    };
-    let year = tokens.next()?;
-    let digits = year.strip_prefix('-').unwrap_or(year);
-    if !(4..=6).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let year = year.parse::<i64>().ok()?;
-    let (mut hour, mut min, mut sec) = (0, 0, 0);
-    let mut offset_ms = None;
-    if let Some(time) = tokens.next() {
-        let mut fields = time.split(':').map(|field| {
-            (field.len() == 2 && field.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| field.parse::<u32>().ok())
-                .flatten()
-        });
-        hour = fields.next()??;
-        min = fields.next()??;
-        sec = fields.next()??;
-        if fields.next().is_some() || hour > 23 || min > 59 || sec > 59 {
-            return None;
+    let body = &s[1..];
+    let (hours, minutes) = match body.split_once(':') {
+        Some((hours, minutes)) => (ascii_number(hours, 2)?, ascii_number(minutes, 2)?),
+        None if body.len() == 4 && body.is_ascii() => {
+            (ascii_number(&body[..2], 2)?, ascii_number(&body[2..], 2)?)
         }
-        let zone = tokens.next()?;
-        let offset = zone.strip_prefix("GMT")?;
-        offset_ms = Some(if offset.is_empty() {
-            0.0
-        } else {
-            let (sign, digits) = match offset.as_bytes()[0] {
-                b'+' => (1.0, &offset[1..]),
-                b'-' => (-1.0, &offset[1..]),
-                _ => return None,
-            };
-            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        None => (ascii_number(body, 2)?, 0),
+    };
+    (hours <= 23 && minutes <= 59)
+        .then(|| sign * (f64::from(hours) * 60.0 + f64::from(minutes)) * 60_000.0)
+}
+
+/// Parses `HH:mm[:ss[.sss]]` into `(hour, minute, second, millisecond)`.
+fn legacy_time(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut fields = s.split(':');
+    let hour = ascii_number(fields.next()?, 2)?;
+    let min = ascii_number(fields.next()?, 2)?;
+    let (sec, ms) = match fields.next() {
+        None => (0, 0),
+        Some(field) => match field.split_once('.') {
+            None => (ascii_number(field, 2)?, 0),
+            Some((sec, fraction)) => {
+                if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let ms = fraction
+                    .bytes()
+                    .chain(std::iter::repeat(b'0'))
+                    .take(3)
+                    .fold(0, |ms, digit| ms * 10 + u32::from(digit - b'0'));
+                (ascii_number(sec, 2)?, ms)
+            }
+        },
+    };
+    (fields.next().is_none() && hour <= 23 && min <= 59 && sec <= 59)
+        .then_some((hour, min, sec, ms))
+}
+
+/// Stores `value` in an empty slot; a filled slot means the string repeats a field.
+fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(value);
+    Some(())
+}
+
+/// Parses the date layouts that ECMA-262 leaves implementation-defined and that other engines
+/// accept: the output of `Date.prototype.toString` and `toUTCString`, month names in either
+/// order (`Jun 15, 2021`, `15 June 2021`), slash dates (`6/15/2021`, `2021/06/15`), an optional
+/// weekday and `(comment)`, a 12-hour clock with `AM`/`PM`, and a `UTC`, `GMT`, `Z`, or numeric
+/// zone (`GMT+0900`, `+02:00`). Without a zone the time is local.
+fn parse_legacy_date_string(s: &str) -> Option<f64> {
+    let mut text = String::with_capacity(s.len());
+    let mut depth = 0u32;
+    for c in s.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                text.push(' ');
+            }
+            ')' => depth = depth.checked_sub(1)?,
+            _ if depth == 0 => text.push(c),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let (mut year, mut month, mut day) = (None, None, None);
+    let (mut time, mut offset_ms, mut pm) = (None, None, None);
+    let tokens = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|token| !token.is_empty());
+    for token in tokens {
+        let first = token.as_bytes()[0];
+        if token.contains('/') {
+            let mut parts = token.split('/');
+            let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() {
                 return None;
             }
-            let hours: f64 = digits[..2].parse().ok()?;
-            let minutes: f64 = digits[2..].parse().ok()?;
-            sign * (hours * 60.0 + minutes) * 60_000.0
-        });
+            let (y, m, d) = if a.len() > 2 { (a, b, c) } else { (c, a, b) };
+            set_once(&mut year, legacy_year(y)?)?;
+            set_once(
+                &mut month,
+                ascii_number(m, 2).filter(|m| (1..=12).contains(m))? - 1,
+            )?;
+            set_once(
+                &mut day,
+                ascii_number(d, 2).filter(|d| (1..=31).contains(d))?,
+            )?;
+        } else if first.is_ascii_digit() && token.contains(':') {
+            set_once(&mut time, legacy_time(token)?)?;
+        } else if first.is_ascii_alphabetic() {
+            let end = token
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(token.len());
+            let (word, rest) = token.split_at(end);
+            let word = word.to_ascii_lowercase();
+            let named = |names: &[&str]| {
+                names
+                    .iter()
+                    .position(|name| word == *name || (word.len() == 3 && name.starts_with(&word)))
+            };
+            if !rest.is_empty() {
+                if !matches!(word.as_str(), "gmt" | "utc" | "ut") {
+                    return None;
+                }
+                set_once(&mut offset_ms, legacy_offset_ms(rest)?)?;
+            } else if matches!(word.as_str(), "z" | "gmt" | "utc" | "ut") {
+                set_once(&mut offset_ms, 0.0)?;
+            } else if matches!(word.as_str(), "am" | "pm") {
+                set_once(&mut pm, word == "pm")?;
+            } else if let Some(index) = named(&MONTH_FULL_NAMES) {
+                set_once(&mut month, index as u32)?;
+            } else if named(&WEEKDAY_FULL_NAMES).is_none() {
+                return None;
+            }
+        } else if first == b'+' || first == b'-' {
+            let digits = &token[1..];
+            if first == b'-'
+                && time.is_none()
+                && year.is_none()
+                && (4..=6).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                set_once(&mut year, -i64::from(ascii_number(digits, 6)?))?;
+            } else {
+                set_once(&mut offset_ms, legacy_offset_ms(token)?)?;
+            }
+        } else if token.len() >= 3 || day.is_some() {
+            set_once(&mut year, legacy_year(token)?)?;
+        } else {
+            set_once(
+                &mut day,
+                ascii_number(token, 2).filter(|d| (1..=31).contains(d))?,
+            )?;
+        }
     }
-    if tokens.next().is_some() || (utc_form && offset_ms != Some(0.0)) {
-        return None;
+    let (mut hour, min, sec, ms) = time.unwrap_or_default();
+    if let Some(pm) = pm {
+        if time.is_none() || !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour = hour % 12 + if pm { 12 } else { 0 };
     }
     let date = make_date_ms(
-        year as f64,
-        month as f64,
-        f64::from(day),
+        year? as f64,
+        f64::from(month?),
+        f64::from(day?),
         f64::from(hour),
         f64::from(min),
         f64::from(sec),
-        0.0,
+        f64::from(ms),
     );
     Some(match offset_ms {
         Some(offset_ms) => time_clip(date - offset_ms),
@@ -3098,7 +3232,7 @@ fn function_bind(
 }
 fn function_to_string(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -3106,6 +3240,11 @@ fn function_to_string(
         return Err(JsError::type_error(
             "Function.prototype.toString requires a callable receiver",
         ));
+    }
+    if let Some(fid) = this_val.as_func_id()
+        && let Some(source) = invoker.closure_source_text(heap, fid)
+    {
+        return Ok(JsValue::from_str_id(heap.alloc_string(source)));
     }
     let name = if let Some(fid) = this_val.as_func_id() {
         heap.get_str(heap.get_closure(fid).name).to_owned()

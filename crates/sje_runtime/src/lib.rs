@@ -6,6 +6,7 @@ mod array_proto;
 pub mod binary;
 pub mod builtins;
 pub mod builtins_ext;
+pub mod decorators;
 pub mod disposable;
 pub mod error;
 pub mod exotic;
@@ -322,6 +323,7 @@ mod tests {
             bound_this: None,
             is_arrow: false,
             is_constructor: true,
+            is_class_constructor: false,
             has_prototype: true,
             generator: GeneratorKind::None,
             extra_props: None,

@@ -171,6 +171,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ToPropKey { src, .. }
         | Instr::ObjectKeys { obj: src, .. }
         | Instr::FreezeObject { obj: src }
+        | Instr::CloseDecoratorContext { ctx: src }
         | Instr::GetSuperElem { key: src, .. }
         | Instr::EnterWith { obj: src }
         | Instr::GetWithBinding { obj: src, .. }
@@ -283,6 +284,13 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
             key,
             idx,
         } => reg == state || reg == obj || reg == key || reg == idx,
+        Instr::NewDecoratorContext { name, inits, .. } => reg == name || reg == inits,
+        Instr::RunInitializers {
+            list,
+            this_reg,
+            val,
+            ..
+        } => reg == list || reg == this_reg || reg == val,
 
         Instr::SetElem { obj, key, val }
         | Instr::SetSuperRef {
@@ -464,6 +472,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::HasPrivate { dst, .. }
         | Instr::MakeSuppressedError { dst, .. }
         | Instr::ObjectRest { dst, .. }
+        | Instr::NewDecoratorContext { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::Call { dst, .. }
         | Instr::DirectEval { dst, .. }

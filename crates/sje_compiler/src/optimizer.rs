@@ -357,6 +357,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: false,
             mapped_arguments: false,
             strict: false,
@@ -367,6 +368,7 @@ mod tests {
             ic_count: 0,
             handlers,
             return_handlers,
+            source: Default::default(),
             code,
         }
     }
@@ -377,6 +379,7 @@ mod tests {
         return_handlers: Vec<ReturnHandler>,
     ) -> FunctionProto {
         let mut module = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -860,6 +863,7 @@ mod tests {
         second_large.push(Instr::LoadInt { dst: 2, imm: 99 });
 
         let mut module = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),

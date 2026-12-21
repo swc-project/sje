@@ -481,6 +481,9 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::AddDisposable { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
+            | Instr::NewDecoratorContext { .. }
+            | Instr::RunInitializers { .. }
+            | Instr::CloseDecoratorContext { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }
@@ -11039,6 +11042,9 @@ fn lower_function(
             | Instr::AddDisposable { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
+            | Instr::NewDecoratorContext { .. }
+            | Instr::RunInitializers { .. }
+            | Instr::CloseDecoratorContext { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }

@@ -922,6 +922,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: false,
             mapped_arguments: false,
             strict: false,
@@ -932,6 +933,7 @@ mod tests {
             ic_count: 0,
             handlers: Vec::new(),
             return_handlers: Vec::new(),
+            source: Default::default(),
             code: vec![
                 Instr::AddIntImm {
                     dst: 0,

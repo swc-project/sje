@@ -54,6 +54,20 @@ fn typescript() {
     );
     assert_eq!(out, "3000\n");
 
+    let out = run_entry(
+        &dir,
+        "main.ts",
+        "function dec(c: any, ctx: any) { console.log(ctx.kind, ctx.name); return c; } @dec class A { @dec m() {} }",
+    );
+    assert_eq!(out, "method m\nclass A\n");
+
+    let out = run_entry(
+        &dir,
+        "main.mjs",
+        "function dec(c, ctx) { console.log(ctx.kind, ctx.name); return c; } @dec class A { @dec static f = 1; }",
+    );
+    assert_eq!(out, "field f\nclass A\n");
+
     let source = "const x: number = 1";
     assert!(sje_compiler::compile_module_source(source, "main.js").is_err());
     assert!(sje_compiler::compile_module_source("const x: = 1", "main.ts").is_err());

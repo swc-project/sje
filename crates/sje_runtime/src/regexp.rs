@@ -4230,6 +4230,13 @@ fn regexp_get_source(
     ))
 }
 
+/// Returns the `/source/flags` text of `re` for console output.
+pub(crate) fn regexp_literal_text(re: &CompiledRegExp) -> String {
+    let source = String::from_utf16_lossy(&escape_regexp_pattern(re.source.encode_utf16()));
+    let source = if source.is_empty() { "(?:)" } else { &source };
+    format!("/{source}/{}", re.flags.canonical_string())
+}
+
 /// EscapeRegExpPattern leaves lone surrogates and existing escapes intact.
 fn escape_regexp_pattern(source: impl Iterator<Item = u16>) -> Vec<u16> {
     let mut out = Vec::with_capacity(source.size_hint().0);
