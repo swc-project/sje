@@ -1502,6 +1502,13 @@ mod tests {
         m.captures[0].unwrap().1
     }
 
+    fn regexp_match_span(pattern: &str, input: &str) -> Option<(usize, usize)> {
+        let m = CompiledRegExp::compile(pattern, "")
+            .unwrap()
+            .exec_at(input, 0)?;
+        m.captures[0]
+    }
+
     fn regexp_rejects(pattern: &str, flags: &str) -> bool {
         CompiledRegExp::compile(pattern, flags).is_err()
     }
@@ -1553,6 +1560,35 @@ mod tests {
 
         assert!(!regexp_matches("^(a+)+$", "", &("a".repeat(30) + "b")));
         assert!(!regexp_matches("(a+)+b", "", &"a".repeat(30)));
+    }
+
+    #[test]
+    fn regexp_nested_quantifier_backtracking() {
+        assert_eq!(regexp_match_span("(a+)+b|a", &"a".repeat(18)), Some((0, 1)));
+        assert_eq!(regexp_match_span("(a+)+b|a", &"a".repeat(20)), Some((0, 1)));
+
+        let input = "lorem ipsum dolor sit amet";
+        assert_eq!(
+            regexp_match_span("^(\\w+\\s?)*!$|\\w+$", input),
+            Some((22, 26))
+        );
+
+        let input = "?lorem ipsum dolor sit amet?!";
+        assert_eq!(regexp_match_span("(\\w+\\s?)*!", input), Some((28, 29)));
+
+        let input = "the quick brown fox jumps over dog!! warn";
+        assert_eq!(
+            regexp_match_span("(\\w+\\s?)*(error|warn)", input),
+            Some((37, 41))
+        );
+
+        let input = "users/abcdefghijklmn#f?x=1";
+        assert_eq!(
+            regexp_match_span("(\\w+\\/?)*\\?x=1", input),
+            Some((21, 26))
+        );
+
+        assert_eq!(regexp_match_span("(a+)+b", &"a".repeat(40)), None);
     }
 
     #[test]
