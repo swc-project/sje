@@ -254,6 +254,9 @@ const _: () = {
     assert!(core::mem::size_of::<UpvalueId>() == 4);
 };
 
+/// Largest number of spare bytes that a concatenation result reserves for later appends.
+const MAX_SHARED_SPARE: usize = 64 << 20;
+
 /// Maximum byte length of a non-interned string stored in [`StringArena`].
 pub(crate) const STRING_ARENA_MAX_LEN: usize = 256;
 
@@ -263,14 +266,19 @@ const STRING_ARENA_CHUNK_SIZE: usize = 64 * 1024;
 pub(crate) const STR_FLAG_ASCII: u32 = 1 << 31;
 const STR_FLAG_INTERNED: u32 = 1 << 30;
 const STR_FLAG_ARENA: u32 = 1 << 29;
-const STR_CHUNK_MASK: u32 = (1 << 29) - 1;
+/// The bytes live in a [`SharedStringBufs`](crate::shared_string::SharedStringBufs) buffer
+/// that other strings may share.
+const STR_FLAG_SHARED: u32 = 1 << 28;
+const STR_CHUNK_MASK: u32 = (1 << 28) - 1;
 
 /// Heap-allocated JavaScript string with cached ASCII flag.
 ///
 /// Stores a direct non-null UTF-8 byte pointer and byte length so `as_str()`
 /// has zero branches and `Option<JsString>` occupies 16 bytes via the `NonNull`
 /// niche. Short dynamic strings point into [`StringArena`] chunks; longer and
-/// interned strings own an exact-sized `Box<[u8]>`.
+/// interned strings own an exact-sized `Box<[u8]>`. The results of long
+/// concatenations point into a shared buffer, so appending to the end of such a
+/// string does not copy it.
 pub struct JsString {
     ptr: NonNull<u8>,
     len: u32,
@@ -292,8 +300,8 @@ impl fmt::Debug for JsString {
 impl Drop for JsString {
     #[inline]
     fn drop(&mut self) {
-        if !self.is_arena() && self.len > 0 {
-            // SAFETY: Non-arena `JsString` with `len > 0` owns a `Box<[u8]>` of exact
+        if !self.is_arena() && !self.is_shared() && self.len > 0 {
+            // SAFETY: Non-arena, non-shared `JsString` with `len > 0` owns a `Box<[u8]>` of exact
             // length `self.len` produced via `Box::into_raw`.
             unsafe {
                 let slice =
@@ -399,6 +407,20 @@ impl JsString {
     }
 
     #[inline(always)]
+    pub(crate) fn from_shared(ptr: NonNull<u8>, len: usize, buf_id: u32, is_ascii: bool) -> Self {
+        debug_assert!(len > 0 && buf_id <= STR_CHUNK_MASK);
+        let mut meta = STR_FLAG_SHARED | buf_id;
+        if is_ascii {
+            meta |= STR_FLAG_ASCII;
+        }
+        Self {
+            ptr,
+            len: u32::try_from(len).expect("string length exceeds u32::MAX"),
+            meta,
+        }
+    }
+
+    #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: `self.ptr` is valid for `self.len` readable UTF-8 bytes for the lifetime
         // of `self` (either an owned `Box<[u8]>`, `NonNull::dangling()` for `len == 0`, or
@@ -449,6 +471,17 @@ impl JsString {
     }
 
     #[inline(always)]
+    pub(crate) fn is_shared(&self) -> bool {
+        (self.meta & STR_FLAG_SHARED) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn shared_id(&self) -> u32 {
+        debug_assert!(self.is_shared());
+        self.meta & STR_CHUNK_MASK
+    }
+
+    #[inline(always)]
     fn set_interned(&mut self) {
         self.meta |= STR_FLAG_INTERNED;
     }
@@ -458,16 +491,6 @@ impl JsString {
         debug_assert!(self.is_arena());
         debug_assert!(chunk_id <= STR_CHUNK_MASK);
         self.meta = (self.meta & !STR_CHUNK_MASK) | chunk_id;
-    }
-
-    /// Length in UTF-16 code units per ECMAScript semantics.
-    #[inline]
-    pub fn utf16_len(&self) -> usize {
-        if self.is_ascii() {
-            self.len as usize
-        } else {
-            self.as_str().encode_utf16().count()
-        }
     }
 }
 
@@ -1779,6 +1802,9 @@ pub struct Heap {
     // cannot move an arena-backed `JsString` out of its owning `Heap`.
     pub(crate) strings: Vec<Option<JsString>>,
     string_arena: StringArena,
+    shared_strings: crate::shared_string::SharedStringBufs,
+    /// Position tables for the UTF-16 indices of long non-ASCII strings.
+    pub(crate) utf16_index: crate::utf16_index::Utf16IndexCache,
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
     /// Exact code units for strings with unpaired surrogates. Their UTF-8
@@ -2118,6 +2144,8 @@ impl Heap {
             shapes: ShapeTable::new(),
             strings,
             string_arena: StringArena::new(),
+            shared_strings: crate::shared_string::SharedStringBufs::default(),
+            utf16_index: crate::utf16_index::Utf16IndexCache::default(),
             intern_map,
             free_strings: Vec::new(),
             unpaired_strings: FxHashMap::default(),
@@ -2351,6 +2379,12 @@ impl Heap {
             let owned = JsString::from_owned_with_ascii(key.clone(), is_ascii, true);
             self.strings[sid.index()] = Some(owned);
             self.string_arena.release_string_live(chunk_id, len);
+        } else if s.is_shared() {
+            // An interned string lives as long as the heap, so it must not pin a buffer.
+            let buf_id = s.shared_id();
+            let owned = JsString::from_owned_with_ascii(key.clone(), is_ascii, true);
+            self.strings[sid.index()] = Some(owned);
+            self.shared_strings.release(buf_id);
         } else {
             self.strings[sid.index()]
                 .as_mut()
@@ -2448,6 +2482,7 @@ impl Heap {
     #[inline]
     pub(crate) unsafe fn alloc_concat_two_raw_inner<const CHECK_LIMITS: bool>(
         &mut self,
+        a_id: StrId,
         a_ptr: *const u8,
         a_len: usize,
         b_ptr: *const u8,
@@ -2470,30 +2505,67 @@ impl Heap {
                 dst, total, chunk_id, is_ascii, false,
             ));
         }
-        unsafe { self.alloc_concat_two_raw_large(a_ptr, a_len, b_ptr, b_len, total, is_ascii) }
+        // SAFETY: `b_ptr..b_ptr+b_len` is valid UTF-8 and stays valid while the buffer
+        // is allocated, and `write` initializes exactly `b_len` bytes.
+        unsafe {
+            self.alloc_concat_append(a_id, b_len, is_ascii, |dst| {
+                core::ptr::copy_nonoverlapping(b_ptr, dst, b_len);
+            })
+        }
     }
 
+    /// Allocates the string `a` followed by `tail_len` bytes that `write` produces, for
+    /// a result longer than [`STRING_ARENA_MAX_LEN`].
+    ///
+    /// The result shares the buffer of `a` when `a` ends at the used end of the buffer
+    /// and the buffer has room, so appending to a string in a loop does not copy it.
+    /// Otherwise the result gets a new buffer. The new buffer has room for further
+    /// appends when `a` is already the result of an append.
+    ///
+    /// # Safety
+    /// - `write` must initialize exactly `tail_len` bytes starting at its argument, and
+    ///   those bytes must be valid UTF-8 that begins at a character boundary.
+    /// - `is_ascii` must accurately reflect whether all result bytes are `< 0x80`.
     #[cold]
     #[inline(never)]
-    unsafe fn alloc_concat_two_raw_large(
+    unsafe fn alloc_concat_append(
         &mut self,
-        a_ptr: *const u8,
-        a_len: usize,
-        b_ptr: *const u8,
-        b_len: usize,
-        total: usize,
+        a_id: StrId,
+        tail_len: usize,
         is_ascii: bool,
+        write: impl FnOnce(*mut u8),
     ) -> StrId {
-        let mut out = Vec::<u8>::with_capacity(total);
-        // SAFETY: `out` has capacity >= `total`, and `a` + `b` are valid UTF-8.
-        unsafe {
-            let dst = out.as_mut_ptr();
-            core::ptr::copy_nonoverlapping(a_ptr, dst, a_len);
-            core::ptr::copy_nonoverlapping(b_ptr, dst.add(a_len), b_len);
-            out.set_len(total);
-            let s = String::from_utf8_unchecked(out);
-            self.alloc_string_with_ascii(s, is_ascii)
+        let a = self.get_string(a_id);
+        let (a_ptr, a_len, a_shared) = (a.ptr, a.len(), a.is_shared());
+        let a_buf = a_shared.then(|| a.shared_id());
+        let total = a_len.checked_add(tail_len).expect("string length overflow");
+        u32::try_from(total).expect("string length exceeds u32::MAX");
+        if let Some(buf_id) = a_buf {
+            // SAFETY: `a_ptr + a_len` is the end of the bytes of `a`.
+            let end = unsafe { a_ptr.as_ptr().add(a_len) };
+            if let Some(dst) = self.shared_strings.try_extend(buf_id, end, tail_len) {
+                write(dst.as_ptr());
+                self.charge_alloc::<JsString>(tail_len);
+                return self.place_string(JsString::from_shared(a_ptr, total, buf_id, is_ascii));
+            }
         }
+        // Room for the next appends, so that building a string piece by piece
+        // reallocates a number of times that is logarithmic in its length.
+        let spare = if a_shared {
+            (total / 2).min(MAX_SHARED_SPARE)
+        } else {
+            0
+        };
+        let cap = total + spare;
+        let (buf_id, base) = self.shared_strings.alloc(cap);
+        // SAFETY: The buffer has `cap >= total` bytes and is disjoint from `a`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(a_ptr.as_ptr(), base.as_ptr(), a_len);
+            write(base.as_ptr().add(a_len));
+        }
+        self.shared_strings.set_used(buf_id, total);
+        self.charge_alloc::<JsString>(cap);
+        self.place_string(JsString::from_shared(base, total, buf_id, is_ascii))
     }
 
     /// Allocates a new string by concatenating `sa_id` with base-10 `n` directly
@@ -2554,13 +2626,14 @@ impl Heap {
         }
         // SAFETY: `a_ptr..a_ptr.add(a_len)` remains valid until the slow path finishes
         // copying because no GC or arena compaction runs inside this call.
-        unsafe { self.alloc_concat_str_i32_slow::<CHECK_LIMITS>(a_ptr, a_len, is_ascii, n) }
+        unsafe { self.alloc_concat_str_i32_slow::<CHECK_LIMITS>(sa_id, a_ptr, a_len, is_ascii, n) }
     }
 
     #[cold]
     #[inline(never)]
     unsafe fn alloc_concat_str_i32_slow<const CHECK_LIMITS: bool>(
         &mut self,
+        a_id: StrId,
         a_ptr: *const u8,
         a_len: usize,
         is_ascii: bool,
@@ -2588,32 +2661,13 @@ impl Heap {
         if !CHECK_LIMITS {
             debug_assert!(self.execution.is_none());
         }
-        self.alloc_concat_str_i32_large(a_ptr, a_len, n, num_len, total, is_ascii)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_concat_str_i32_large(
-        &mut self,
-        a_ptr: *const u8,
-        a_len: usize,
-        n: i32,
-        num_len: usize,
-        total: usize,
-        is_ascii: bool,
-    ) -> StrId {
-        let mut out = Vec::<u8>::with_capacity(total);
-        // SAFETY: `out` has capacity >= `total`, `num_out.len() == i32_decimal_len(n)`,
-        // and both parts are valid UTF-8.
+        // SAFETY: `write` initializes the `num_len` digits of `n`, which are ASCII.
         unsafe {
-            let dst = out.as_mut_ptr();
-            core::ptr::copy_nonoverlapping(a_ptr, dst, a_len);
-            let num_out =
-                core::slice::from_raw_parts_mut(dst.add(a_len).cast::<MaybeUninit<u8>>(), num_len);
-            sje_value::write_i32_exact_unchecked(n, num_out);
-            out.set_len(total);
-            let s = String::from_utf8_unchecked(out);
-            self.alloc_string_with_ascii(s, is_ascii)
+            self.alloc_concat_append(a_id, num_len, is_ascii, |dst| {
+                let num_out =
+                    core::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), num_len);
+                sje_value::write_i32_exact_unchecked(n, num_out);
+            })
         }
     }
 
@@ -3174,6 +3228,12 @@ impl Heap {
     #[inline]
     fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
         self.charge_alloc::<JsString>(js_str.len());
+        self.place_string(js_str)
+    }
+
+    /// Stores `js_str` in a free or new string slot without charging it.
+    #[inline]
+    fn place_string(&mut self, js_str: JsString) -> StrId {
         if let Some(slot) = self.free_strings.pop() {
             self.strings[slot as usize] = Some(js_str);
             StrId(slot)
@@ -3182,6 +3242,11 @@ impl Heap {
             self.strings.push(Some(js_str));
             id
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_string_buffers(&self) -> usize {
+        self.shared_strings.len()
     }
 
     #[cfg(test)]
@@ -6804,6 +6869,8 @@ impl Heap {
                     self.string_arena
                         .release_string_flushed(s.chunk_id(), s.len());
                     had_arena_frees = true;
+                } else if s.is_shared() {
+                    self.shared_strings.release(s.shared_id());
                 }
                 *slot = None;
                 if !self.unpaired_strings.is_empty() {
@@ -6817,6 +6884,7 @@ impl Heap {
             self.string_arena.reclaim_and_compact(&mut self.strings);
         }
         self.regexp_input_cache.invalidate_dead(&self.strings);
+        self.utf16_index.retain_live(&self.strings);
         for (i, slot) in self.bigints.iter_mut().enumerate() {
             if slot.is_some() && !marked.bigints.contains(&(i as u32)) {
                 *slot = None;

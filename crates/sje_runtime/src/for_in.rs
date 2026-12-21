@@ -354,7 +354,7 @@ impl Heap {
             };
             if prim
                 .as_str_id()
-                .is_some_and(|sid| self.get_string(sid).utf16_len() != 0)
+                .is_some_and(|sid| !self.get_string(sid).is_empty())
             {
                 return false;
             }

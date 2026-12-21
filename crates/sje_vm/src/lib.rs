@@ -13139,6 +13139,66 @@ mod tests {
     }
 
     #[test]
+    fn string_append_in_loop() {
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 200000; i++) s += 'ab'; s === 'ab'.repeat(200000)",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 200000; i++) s += i; s.length + ',' + s.slice(-6)",
+        );
+        assert_eq!(out, "1088890,199999");
+
+        let out = run_js("var s = ''; for (var i = 0; i < 200000; i++) s = s + 'ab' + i; s.length");
+        assert_eq!(out, "1488890");
+
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 200000; i++) s += 'é'; s.length + ',' + s.charCodeAt(199999)",
+        );
+        assert_eq!(out, "200000,233");
+    }
+
+    #[test]
+    fn string_append_aliasing() {
+        let out = run_js("var a = 'x'.repeat(300); var b = a + 'y'; a.length + ',' + b.length");
+        assert_eq!(out, "300,301");
+
+        let out = run_js(
+            "var a = ''; for (var i = 0; i < 1000; i++) a += 'ab'; var b = a; a += 'c'; b += 'd'; a.slice(-3) + b.slice(-3)",
+        );
+        assert_eq!(out, "abcabd");
+
+        let out = run_js(
+            "var a = 'x'.repeat(300); var b = a + 'y'; var c = a + 'z'; var d = b + 'w'; var e = b + 'v'; [b, c, d, e].map(s => s.slice(-2)).join()",
+        );
+        assert_eq!(out, "xy,xz,yw,yv");
+
+        let out = run_js(
+            "var s = 'xy'.repeat(200); for (var i = 0; i < 4; i++) s += s; s === 'xy'.repeat(3200)",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("('x'.repeat(255) + 'y').length + ',' + ('x'.repeat(256) + 'y').length");
+        assert_eq!(out, "256,257");
+
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 500; i++) s += 'ab'; var o = {}; o[s] = 1; s += 'c'; s.length + ',' + Object.keys(o)[0].length",
+        );
+        assert_eq!(out, "1001,1000");
+    }
+
+    #[test]
+    fn string_append_with_gc() {
+        let (out, collections) = run_js_gc(
+            "var s = ''; var kept = []; for (var i = 0; i < 20000; i++) { s += 'ab'; if (i % 1000 === 0) kept.push(s); } kept[3] === 'ab'.repeat(3001) && s === 'ab'.repeat(20000)",
+            64,
+        );
+        assert_eq!(out, "true");
+        assert!(collections > 0);
+    }
+
+    #[test]
     fn string_constructor_function_coercion() {
         let out = run_js("String.fromCharCode({ valueOf() { return 65; } })");
         assert_eq!(out, "A");
@@ -13247,6 +13307,72 @@ mod tests {
 
         let out = run_js("'x'.padEnd(5, '\\u00e9') === 'x\\u00e9\\u00e9\\u00e9\\u00e9'");
         assert_eq!(out, "true");
+    }
+
+    #[test]
+    fn string_non_ascii_index_loops() {
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(100000); var x = 0; for (var i = 0; i < s.length; i++) x += s.charCodeAt(i); x",
+        );
+        assert_eq!(out, "9700233");
+
+        let out = run_js(
+            "var s = '한국어 '.repeat(50000); var c = 0; for (var i = 0; i < s.length; i++) if (s[i] === ' ') c++; c + ',' + s.length",
+        );
+        assert_eq!(out, "50000,200000");
+
+        let out = run_js(
+            "var s = '😀a'.repeat(20000); var x = 0; for (var i = 0; i < s.length; i++) x += s.charCodeAt(i) + s.codePointAt(i); x",
+        );
+        assert_eq!(out, "5954540000");
+
+        let out = run_js(
+            "var s = 'é' + 'abcdefghij'.repeat(10000); var x = 0; for (var i = 0; i < s.length; i++) x += s.slice(i, i + 1).length + s.substring(i, i + 1).length + s.charAt(i).length + s.at(i).length; x",
+        );
+        assert_eq!(out, "400004");
+
+        let out = run_js(
+            "var s = 'é' + 'abcdefghij'.repeat(10000); var x = 0; for (var i = 0; i < s.length; i++) x += s.indexOf('a', i); x",
+        );
+        assert_eq!(out, "4999599983");
+
+        let out = run_js(
+            "var s = 'é' + 'abcdefghij'.repeat(10000); var x = 0; for (var i = 0; i < s.length; i++) if (s.startsWith('a', i)) x++; x",
+        );
+        assert_eq!(out, "10000");
+    }
+
+    #[test]
+    fn string_non_ascii_index_positions() {
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.length + ',' + s.indexOf('😀') + ',' + s.lastIndexOf('b') + ',' + s.indexOf('b', 1002)",
+        );
+        assert_eq!(out, "2003,1001,2002,1003");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.charCodeAt(1001) + ',' + s.charCodeAt(1002) + ',' + s.codePointAt(1001) + ',' + s.codePointAt(1002)",
+        );
+        assert_eq!(out, "55357,56832,128512,56832");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.slice(1001, 1003) === '😀' && s.slice(1002, 1004).length === 2 && s.slice(1000, 1002).length === 2",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.startsWith('😀', 1001) + ',' + s.startsWith('b', 1003) + ',' + s.endsWith('😀', 1003) + ',' + s.includes('😀b')",
+        );
+        assert_eq!(out, "true,true,true,true");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000); s.charCodeAt(1001) + ',' + s[1001] + ',' + s.at(-1)",
+        );
+        assert_eq!(out, "NaN,undefined,a");
+
+        let out = run_js(
+            "var s = '한'.repeat(5000); var t = s + 'x'; s.length + ',' + t.length + ',' + s.charCodeAt(4999) + ',' + t.charAt(5000)",
+        );
+        assert_eq!(out, "5000,5001,54620,x");
     }
 
     #[test]

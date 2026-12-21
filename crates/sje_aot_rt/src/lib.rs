@@ -1430,7 +1430,7 @@ unsafe extern "C" fn sje_rt_get_prop(
                     return box_usize(heap.get_array(aid).elements.len());
                 }
                 if let Some(sid) = recv.as_str_id() {
-                    return box_usize(heap.get_string(sid).utf16_len());
+                    return box_usize(heap.string_utf16_len(sid));
                 }
             }
         }
