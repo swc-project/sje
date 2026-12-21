@@ -51,7 +51,7 @@ impl<'a> JsonSource<'a> {
         let text = &self.text[span.clone()];
         if self.surrogates.is_empty() || !text.contains(char::REPLACEMENT_CHARACTER) {
             return if intern {
-                heap.intern(text)
+                heap.intern_weak(text)
             } else {
                 heap.alloc_str(text)
             };

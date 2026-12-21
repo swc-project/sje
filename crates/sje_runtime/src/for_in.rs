@@ -295,7 +295,7 @@ impl Heap {
         let mut keys = Vec::with_capacity(len);
         for i in 0..len {
             if overrides && let Some(extra) = extra {
-                let key = self.intern(&i.to_string());
+                let key = self.intern_weak(&i.to_string());
                 match self.get_own_prop_attrs(extra, PropKey::Str(key)) {
                     Some(attrs) if !attrs.enumerable => continue,
                     None if self.get_array(aid).elements[i].is_empty() => continue,

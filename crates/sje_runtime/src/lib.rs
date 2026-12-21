@@ -932,6 +932,91 @@ mod tests {
         );
     }
 
+    fn set_weak_prop(heap: &mut Heap, obj: ObjId, name: &str) -> StrId {
+        let key = heap.intern_weak(name);
+        heap.set_object_prop(obj, key, JsValue::from_i32(1));
+        key
+    }
+
+    #[test]
+    fn weak_interned_keys_gc() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        let base_shapes = heap.shapes.live_len();
+
+        let dead = heap.alloc_object();
+        let dead_key = set_weak_prop(&mut heap, dead, "weak-dead");
+        heap.collect_garbage(&[]);
+        assert!(heap.strings[dead_key.index()].is_none());
+        assert_eq!(heap.shapes.live_len(), base_shapes);
+
+        let live = heap.alloc_object();
+        let live_key = set_weak_prop(&mut heap, live, "weak-live");
+        heap.collect_garbage(&[JsValue::from_obj_id(live)]);
+        assert_eq!(heap.get_str(live_key), "weak-live");
+        assert_eq!(heap.intern_weak("weak-live"), live_key);
+        assert_eq!(heap.get_object_prop(live, live_key), JsValue::from_i32(1));
+        assert_eq!(heap.shapes.live_len(), base_shapes + 1);
+    }
+
+    #[test]
+    fn weak_interned_key_pinning() {
+        let mut heap = Heap::new();
+        let obj = heap.alloc_object();
+        let weak = set_weak_prop(&mut heap, obj, "weak-then-pinned");
+        let pinned = heap.intern("weak-then-pinned");
+        assert_eq!(pinned, weak);
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.get_str(pinned), "weak-then-pinned");
+        assert_eq!(heap.intern("weak-then-pinned"), pinned);
+
+        let again = heap.alloc_object();
+        heap.set_object_prop(again, pinned, JsValue::from_i32(2));
+        assert_eq!(heap.get_object_prop(again, pinned), JsValue::from_i32(2));
+    }
+
+    #[test]
+    fn weak_interned_shape_chain_gc() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        let base_shapes = heap.shapes.live_len();
+        let fixed = heap.intern("fixed-first");
+
+        let parent = heap.alloc_object();
+        heap.set_object_prop(parent, fixed, JsValue::from_i32(0));
+        let child = heap.alloc_object();
+        heap.set_object_prop(child, fixed, JsValue::from_i32(0));
+        let weak = set_weak_prop(&mut heap, child, "weak-second");
+        let both = [JsValue::from_obj_id(parent), JsValue::from_obj_id(child)];
+        heap.collect_garbage(&both);
+        assert_eq!(heap.get_object_prop(child, weak), JsValue::from_i32(1));
+        assert_eq!(heap.shapes.live_len(), base_shapes + 2);
+
+        heap.collect_garbage(&[JsValue::from_obj_id(parent)]);
+        assert_eq!(heap.shapes.live_len(), base_shapes + 1);
+        let rebuilt = set_weak_prop(&mut heap, parent, "weak-second");
+        assert_eq!(heap.get_object_prop(parent, rebuilt), JsValue::from_i32(1));
+        assert_eq!(heap.get_object_prop(parent, fixed), JsValue::from_i32(0));
+    }
+
+    #[test]
+    fn weak_interned_keys_stay_while_unswept() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        let base_shapes = heap.shapes.live_len();
+        let obj = heap.alloc_object();
+        let key = set_weak_prop(&mut heap, obj, "weak-nested");
+        heap.set_weak_intern_sweep(false);
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.get_str(key), "weak-nested");
+        assert_eq!(heap.shapes.live_len(), base_shapes + 1);
+
+        heap.set_weak_intern_sweep(true);
+        heap.collect_garbage(&[]);
+        assert!(heap.strings[key.index()].is_none());
+        assert_eq!(heap.shapes.live_len(), base_shapes);
+    }
+
     #[test]
     fn string_allocation_equality_and_gc() {
         let mut heap = Heap::new();
@@ -2052,12 +2137,12 @@ mod tests {
         heap.collect_garbage(&[]);
         assert!(heap.string_arena_active_chunks() <= 1);
 
-        // Promoting an arena string to interned keeps it pinned across GC.
+        // A promoted arena string survives GC while a root uses it.
         let dyn_arena = heap.alloc_str("arena-promoted-key");
         let promoted = heap.intern_str_id(dyn_arena);
         assert_eq!(promoted, dyn_arena);
         assert!(heap.get_string(promoted).is_interned());
-        heap.collect_garbage(&[]);
+        heap.collect_garbage(&[JsValue::from_str_id(promoted)]);
         assert_eq!(heap.get_str(promoted), "arena-promoted-key");
 
         // Promoting every string across multiple chunks must reclaim empty chunks on GC.

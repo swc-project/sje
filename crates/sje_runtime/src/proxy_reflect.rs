@@ -1349,7 +1349,7 @@ impl Heap {
             let len = self.get_array(aid).elements.len();
             let extra = self.get_array(aid).extra_props;
             for i in 0..len {
-                let s = self.intern(&i.to_string());
+                let s = self.intern_weak(&i.to_string());
                 // A hole is not an own property unless the extra properties object
                 // holds a property at that index.
                 if self.get_array(aid).elements[i].is_empty()

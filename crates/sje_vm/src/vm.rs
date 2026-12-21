@@ -7169,6 +7169,9 @@ impl Vm {
         for &oid in &self.temp_roots {
             roots.push(JsValue::from_obj_id(oid));
         }
+        // Native code that runs a nested interpreter loop can hold a computed property key
+        // in a Rust local, which the collector does not see.
+        heap.set_weak_intern_sweep(self.native_depth <= 1);
         heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
         // Scrub unused register slots above `regs_top` after sweeping so
         // functions with `needs_reg_init == false` never inherit freed heap
