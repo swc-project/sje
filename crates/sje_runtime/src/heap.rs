@@ -1262,6 +1262,13 @@ impl JsArray {
     }
 }
 
+/// Shape and slot of the `push` property of `Array.prototype`.
+#[derive(Clone, Copy, Debug)]
+struct ArrayPushSlot {
+    shape_id: u32,
+    slot: u32,
+}
+
 /// State of the `length` or `name` own property of a closure or native function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FnNameSlot {
@@ -1839,6 +1846,11 @@ pub struct Heap {
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
+    /// Location of the intrinsic `Array.prototype.push` in the shape-mode slots of
+    /// `Array.prototype`, which the one-argument push fast paths check.
+    array_push_slot: Option<ArrayPushSlot>,
+    /// The native function of the intrinsic `Array.prototype.push`.
+    pub array_push_fn: Option<NativeFnId>,
     pub string_methods: FxHashMap<StrId, NativeFnId>,
     pub number_methods: FxHashMap<StrId, NativeFnId>,
     pub boolean_methods: FxHashMap<StrId, NativeFnId>,
@@ -2161,6 +2173,8 @@ impl Heap {
             for_in_initial_state: JsValue::TRUE,
             throw_type_error: None,
             array_methods: FxHashMap::default(),
+            array_push_slot: None,
+            array_push_fn: None,
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
             boolean_methods: FxHashMap::default(),
@@ -3773,12 +3787,67 @@ impl Heap {
         };
     }
 
+    /// Returns whether `Array.prototype.push` is still the intrinsic function, so
+    /// that `array.push(value)` on a plain array cannot run other code.
+    ///
+    /// A replaced, deleted, or redefined `push` makes the fast paths decline, so
+    /// that the call looks the property up like any other method call.
+    #[inline(always)]
+    pub fn array_push_is_intrinsic(&mut self) -> bool {
+        let proto = self.protos.array_proto;
+        if let Some(cached) = self.array_push_slot
+            && let obj = self.get_object(proto)
+            && obj.shape_id == cached.shape_id
+            && !obj.has_dict()
+        {
+            return self.array_push_value_matches(obj.get_slot(cached.slot as usize));
+        }
+        self.array_push_is_intrinsic_slow()
+    }
+
+    #[inline(always)]
+    fn array_push_value_matches(&self, value: JsValue) -> bool {
+        value.as_native_fn_id().is_some() && value.as_native_fn_id() == self.array_push_fn
+    }
+
+    /// Looks `push` up on `Array.prototype` after its shape changed, and caches the
+    /// slot when the property is a data property of a shape-mode object.
+    #[cold]
+    #[inline(never)]
+    fn array_push_is_intrinsic_slow(&mut self) -> bool {
+        let proto = self.protos.array_proto;
+        let key = self.well_known.push;
+        let Some((owner, attrs, value)) = self.lookup_prop_in_chain(proto, PropKey::Str(key))
+        else {
+            return false;
+        };
+        if owner != proto
+            || !matches!(attrs.kind, PropKind::Data { .. })
+            || !self.array_push_value_matches(value)
+        {
+            return false;
+        }
+        let obj = self.get_object(proto);
+        if !obj.has_dict()
+            && let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key)
+        {
+            self.array_push_slot = Some(ArrayPushSlot {
+                shape_id: obj.shape_id,
+                slot,
+            });
+        }
+        true
+    }
+
     #[inline(always)]
     fn array_push_one_fast_inner<const CHECK_LIMITS: bool>(
         &mut self,
         id: ArrId,
         val: JsValue,
     ) -> Option<usize> {
+        if !self.array_push_is_intrinsic() {
+            return None;
+        }
         let idx = id.index();
         let arr = self.arrays[idx].as_mut().expect("valid ArrId");
         if arr.frozen || !arr.length_writable || arr.extra_props.is_some() {

@@ -518,6 +518,28 @@ mod tests {
     }
 
     #[test]
+    fn array_push_intrinsic_tracking() {
+        let mut heap = Heap::new();
+        let push = heap.well_known.push;
+        let proto = heap.protos.array_proto;
+        assert!(heap.array_push_is_intrinsic());
+
+        let extra = heap.intern("extra");
+        heap.set_object_prop(proto, extra, JsValue::from_i32(1));
+        assert!(heap.array_push_is_intrinsic());
+
+        let original = heap.get_object_prop(proto, push);
+        heap.set_object_prop(proto, push, JsValue::from_i32(2));
+        assert!(!heap.array_push_is_intrinsic());
+
+        heap.set_object_prop(proto, push, original);
+        assert!(heap.array_push_is_intrinsic());
+
+        heap.delete_object_prop(proto, push);
+        assert!(!heap.array_push_is_intrinsic());
+    }
+
+    #[test]
     fn array_join_behavior() {
         let mut heap = Heap::new();
 

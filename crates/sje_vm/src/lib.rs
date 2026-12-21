@@ -11194,6 +11194,21 @@ mod tests {
         assert_eq!(out, "205,5");
 
         let out = run_push(
+            "Array.prototype.push = function(x) { return 42; };\nconst a = [];\n`${doPush(a, 1)},${a.length}`",
+        );
+        assert_eq!(out, "42,0");
+
+        let out = run_push(
+            "delete Array.prototype.push;\nconst a = [];\nlet err = '';\ntry { doPush(a, 1); } catch (e) { err = e.name; }\n`${err},${a.length}`",
+        );
+        assert_eq!(out, "TypeError,0");
+
+        let out = run_push(
+            "const a = [];\nArray.prototype.extra = 1;\ndoPush(a, 1);\nArray.prototype.push = function(x) { return 42; };\n`${doPush(a, 2)},${a.length}`",
+        );
+        assert_eq!(out, "42,1");
+
+        let out = run_push(
             "let err = '';\ntry { doPush(Object.freeze([1]), 2); } catch (e) { err = e.name; }\nerr",
         );
         assert_eq!(out, "TypeError");

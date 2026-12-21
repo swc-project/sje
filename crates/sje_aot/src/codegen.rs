@@ -2705,6 +2705,7 @@ enum Helper {
     ArrayPushOne,
     LocalBufGrow,
     LocalBufFree,
+    ArrayPushIntact,
     ArraySpread,
     ObjectSpread,
     GetProp,
@@ -2739,7 +2740,7 @@ enum Helper {
     DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 74;
+const HELPER_COUNT: usize = 75;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2911,6 +2912,7 @@ impl HelperTable {
             Helper::ArrayPushOne => ("sje_rt_array_push_one", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::LocalBufGrow => ("sje_rt_local_buf_grow", &[ptr_ty, i32t], Some(i64t)),
             Helper::LocalBufFree => ("sje_rt_local_buf_free", &[ptr_ty, ptr_ty, i32t], None),
+            Helper::ArrayPushIntact => ("sje_rt_array_push_intact", &[ptr_ty], Some(i32t)),
             Helper::ArraySpread => ("sje_rt_array_spread", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::ObjectSpread => ("sje_rt_object_spread", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::GetProp => (
@@ -3028,6 +3030,9 @@ impl HelperTable {
 struct I32Twin {
     id: ClFuncId,
     recursive: bool,
+    /// The twin appends to a local array as `Array.prototype.push` would, so its
+    /// callers must first check that `push` is still the intrinsic function.
+    guard_push: bool,
 }
 
 impl I32Twin {
@@ -3824,6 +3829,7 @@ fn compile_to_cranelift_inner(
             let twin = I32Twin {
                 id: ifid,
                 recursive,
+                guard_push: false,
             };
             i32_twins[proto_id] = Some(twin);
             if allow_direct_twin {
@@ -3846,6 +3852,7 @@ fn compile_to_cranelift_inner(
                 sig.params.push(AbiParam::new(types::I32));
             }
             sig.returns.push(AbiParam::new(types::I64));
+            let has_push = plan.has_push;
             let afid = cl_module
                 .declare_anonymous_function(&sig)
                 .map_err(|e| e.to_string())?;
@@ -3857,6 +3864,7 @@ fn compile_to_cranelift_inner(
                 direct_twins[proto_id] = Some(DirectTwin::I32(I32Twin {
                     id: afid,
                     recursive: false,
+                    guard_push: has_push,
                 }));
             }
         }
@@ -4072,7 +4080,7 @@ fn compile_to_cranelift_inner(
                     ptr_ty,
                 )?;
                 CompileProfile::Fast
-            } else if let Some((cl_afid, _)) =
+            } else if let Some((cl_afid, plan)) =
                 i32_array_twins.get(proto_id).and_then(Option::as_ref)
             {
                 lower_pure_i32_wrapper(
@@ -4081,6 +4089,7 @@ fn compile_to_cranelift_inner(
                     I32Twin {
                         id: *cl_afid,
                         recursive: false,
+                        guard_push: plan.has_push,
                     },
                     &mut helpers,
                     cl_module,
@@ -5853,6 +5862,15 @@ fn lower_pure_i32_wrapper(
     b.ins().brif(all_int, fast_call_blk, &[], fallback_blk, &[]);
 
     b.switch_to_block(fast_call_blk);
+    if i32_twin.guard_push {
+        let guard_id = helpers.get_or_declare(cl_module, Helper::ArrayPushIntact)?;
+        let guard = cl_module.declare_func_in_func(guard_id, b.func);
+        let call = b.ins().call(guard, &[ctx_val]);
+        let intact = b.inst_results(call)[0];
+        let push_blk = b.create_block();
+        b.ins().brif(intact, push_blk, &[], fallback_blk, &[]);
+        b.switch_to_block(push_blk);
+    }
     let mut i32_args = [ctx_val; MAX_DIRECT_ARITY as usize];
     for i in 0..proto.arity as usize {
         i32_args[i] = b.ins().ireduce(types::I32, entry_params[2 + i]);
@@ -13331,6 +13349,14 @@ fn emit_inline_direct_twin_call(
                 b.switch_to_block(fast_call_blk);
             }
 
+            if twin.guard_push {
+                let h = refs.helper(b.func, Helper::ArrayPushIntact)?;
+                let call = b.ins().call(h, &[ctx_val]);
+                let intact = b.inst_results(call)[0];
+                let push_blk = b.create_block();
+                b.ins().brif(intact, push_blk, &[], fallback_blk, &[]);
+                b.switch_to_block(push_blk);
+            }
             let mut i32_args = [ctx_val; MAX_DIRECT_ARITY as usize];
             for i in 0..arity {
                 i32_args[i] = match arg_known[i].const_i32() {
