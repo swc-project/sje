@@ -813,14 +813,10 @@ impl Heap {
     /// A symbol key yields `"[description]"`, or `""` for a symbol without a description.
     /// Does nothing when `target` is not a closure or its `name` was already redefined,
     /// for example by a class `static name` member.
-    pub fn set_function_name(&mut self, target: JsValue, key: JsValue, prefix: Option<&str>) {
-        let Some(fid) = target.as_func_id() else {
-            return;
-        };
-        if self.get_closure(fid).name_slot != FnNameSlot::Builtin {
-            return;
-        }
-        let base = if let Some(sym) = key.as_sym_id() {
+    /// Returns the name that `SetFunctionName` gives a function for the property key `key`: the
+    /// description of a symbol in brackets, or the string of any other key.
+    pub fn function_name_from_key(&mut self, key: JsValue) -> String {
+        if let Some(sym) = key.as_sym_id() {
             match self.get_symbol(sym).description {
                 Some(desc) => format!("[{}]", self.get_str(desc)),
                 None => String::new(),
@@ -830,7 +826,17 @@ impl Heap {
                 PropKey::Str(s) => self.get_str(s).to_owned(),
                 PropKey::Sym(_) => String::new(),
             }
+        }
+    }
+
+    pub fn set_function_name(&mut self, target: JsValue, key: JsValue, prefix: Option<&str>) {
+        let Some(fid) = target.as_func_id() else {
+            return;
         };
+        if self.get_closure(fid).name_slot != FnNameSlot::Builtin {
+            return;
+        }
+        let base = self.function_name_from_key(key);
         let name = match prefix {
             Some(prefix) => format!("{prefix} {base}"),
             None => base,

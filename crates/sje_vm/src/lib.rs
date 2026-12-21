@@ -744,6 +744,11 @@ mod tests {
         let result = run_js("function d(c, x) { console.log(typeof x.name); } (@d class {});");
         assert_eq!(result, "undefined");
 
+        let result = run_js(
+            "function d(c, x) { console.log(typeof x.name, x.name); } const k = Symbol('x'); const o = { [k]: @d class {} };",
+        );
+        assert_eq!(result, "string [x]");
+
         let result =
             run_js("function d(n) { return () => console.log(n); } @d(1) @d(2) @d(3) class A {}");
         assert_eq!(result, "3\n2\n1");

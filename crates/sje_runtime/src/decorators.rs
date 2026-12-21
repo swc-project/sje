@@ -76,6 +76,15 @@ impl Heap {
         let res = (|| {
             let kind_str = self.intern(kind.name());
             self.define_context_prop(invoker, ctx_val, "kind", JsValue::from_str_id(kind_str))?;
+            // The name of a class that is named by a property key is a string, like the
+            // name that `SetFunctionName` gives the class.
+            let name = if kind == DecoratorKind::Class && !name.is_undefined() && !name.is_string()
+            {
+                let text = self.function_name_from_key(name);
+                JsValue::from_str_id(self.intern(&text))
+            } else {
+                name
+            };
             self.define_context_prop(invoker, ctx_val, "name", name)?;
             if kind != DecoratorKind::Class {
                 self.define_context_prop(
