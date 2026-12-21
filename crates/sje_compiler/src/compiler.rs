@@ -1,7 +1,7 @@
 //! SWC Next AST & semantic analysis lowering to SJE register bytecode IR.
 
 use std::borrow::Cow;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use swc_next_allocator::{Allocator, Idx};
@@ -1257,6 +1257,17 @@ struct FunctionBuilder<'a, B> {
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
+    /// On the fast path, the names of the variables that code of this function resolved to
+    /// a global or an enclosing function. A `let` or `const` declaration of one of these names
+    /// later in the function means that the reference ran in the temporal dead zone.
+    fast_refs: Vec<&'a str>,
+    /// Whether `fast_refs` dropped a name because it was full.
+    fast_refs_overflow: bool,
+    /// On the fast path, the name of the `let` or `const` binding whose initializer is being
+    /// compiled.
+    uninit_name: Option<&'a str>,
+    /// Whether the code of the initializer in `uninit_name` referenced that binding.
+    uninit_hit: Cell<bool>,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1316,6 +1327,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
             in_loop_head: false,
             derived_ctor: false,
             this_initialized: false,
+            fast_refs: Vec::new(),
+            fast_refs_overflow: false,
+            uninit_name: None,
+            uninit_hit: Cell::new(false),
+        }
+    }
+
+    /// Records, on the fast path, that code of this function referenced the variable `name`
+    /// without resolving it to a binding of this function.
+    fn note_fast_ref(&mut self, name: &'a str) {
+        if self.fast_refs.contains(&name) {
+            return;
+        }
+        if self.fast_refs.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+            self.fast_refs_overflow = true;
+        } else {
+            self.fast_refs.push(name);
+        }
+    }
+
+    /// Notes that code looked up the local binding `name`. While the initializer of that
+    /// binding is compiled, the lookup is a reference in its temporal dead zone.
+    #[inline]
+    fn note_local_lookup(&self, name: &str) {
+        if self.uninit_name == Some(name) {
+            self.uninit_hit.set(true);
         }
     }
 
@@ -1523,24 +1560,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
 
     /// Declares a lexical binding on the single-pass fast path, reusing the
     /// same-scope scan to reject duplicates and scopes exceeding the linear limit.
+    ///
+    /// The fast path does not model the temporal dead zone, so it gives up when code that was
+    /// compiled earlier in the function can have referenced the binding before this
+    /// declaration: the code resolved `name` to a global or to an enclosing function, or
+    /// the binding hides another binding of this function.
     fn declare_local_fast(
         &mut self,
         name: Cow<'a, str>,
         captured: bool,
         is_const: bool,
     ) -> CompileResult<VarStorage> {
-        let mut count = 0usize;
-        for b in self.locals.iter().rev() {
-            if b.scope_depth != self.scope_depth {
-                break;
-            }
-            if b.name == name {
-                return Err(CompileFailure::Bail);
-            }
-            count += 1;
-            if count >= FAST_ANALYZE_LINEAR_LIMIT {
-                return Err(CompileFailure::Bail);
-            }
+        if self.fast_refs_overflow || self.fast_refs.contains(&name.as_ref()) {
+            return Err(CompileFailure::Bail);
+        }
+        if self.locals.iter().any(|b| b.name == name) {
+            return Err(CompileFailure::Bail);
+        }
+        if self
+            .locals
+            .iter()
+            .rev()
+            .take_while(|b| b.scope_depth == self.scope_depth)
+            .count()
+            >= FAST_ANALYZE_LINEAR_LIMIT
+        {
+            return Err(CompileFailure::Bail);
         }
         let storage = if captured {
             self.alloc_binding_cell()
@@ -1566,6 +1611,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_depth(&self, name: &str) -> Option<(VarStorage, u32)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth));
@@ -1575,6 +1621,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, BindingKind)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth, b.kind));
@@ -1584,6 +1631,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.kind == BindingKind::Const));
@@ -1602,6 +1650,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some(b.kind == BindingKind::Const);
@@ -2796,7 +2845,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Resolves `name` across the function builder stack, creating upvalue
     /// forwarding links if found in an outer function.
-    fn resolve_variable(&mut self, name: &str) -> Option<VarStorage> {
+    /// Resolves the reference to `name` from the current function. On the fast path, records
+    /// a reference that does not resolve to a binding of the current function, see
+    /// [`FunctionBuilder::declare_local_fast`].
+    fn resolve_variable(&mut self, name: &'a str) -> Option<VarStorage> {
+        let storage = self.resolve_variable_untracked(name);
+        if self.is_fast() && matches!(storage, None | Some(VarStorage::Upvalue(_))) {
+            self.cur_mut().note_fast_ref(name);
+        }
+        storage
+    }
+
+    fn resolve_variable_untracked(&mut self, name: &str) -> Option<VarStorage> {
         let fn_idx = self.fn_stack.len() - 1;
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
@@ -3027,7 +3087,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
         let storage = self
-            .resolve_variable(name)
+            .resolve_variable_untracked(name)
             .expect("synthetic lexical variable must exist");
         match storage {
             VarStorage::LocalReg(r) => {
@@ -3305,6 +3365,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
 
+        if self.is_fast() {
+            self.cur_mut().note_fast_ref(name);
+        }
         let mut outer_match = None;
         for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
             if let Some((_, scope_depth, kind)) = fb.lookup_local_full(name) {
@@ -5585,6 +5648,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     };
+                    if self.is_fast() {
+                        // The initializer must not reference the new binding.
+                        let cur = self.cur_mut();
+                        cur.uninit_name = Some(name);
+                        cur.uninit_hit.set(false);
+                    }
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init
@@ -5675,6 +5744,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                     self.cur_mut().next_reg = save;
                                 }
                             }
+                        }
+                    }
+                    if self.is_fast() {
+                        let cur = self.cur_mut();
+                        cur.uninit_name = None;
+                        if cur.uninit_hit.get() {
+                            return Err(CompileFailure::Bail);
                         }
                     }
                 }
@@ -12487,6 +12563,31 @@ mod tests {
         );
 
         assert_parity("{ const g = () => x; let x = 1; g(); }", false);
+
+        assert_parity("function f() { let x = x + 1; return x; }\nf();", false);
+
+        assert_parity("function f() { x = 1; let x = 2; return x; }\nf();", false);
+
+        assert_parity(
+            "function f() { let a = z; let z = 1; return a; }\nf();",
+            false,
+        );
+
+        assert_parity("function f() { let a = 1; { let y = y; } }\nf();", false);
+
+        assert_parity("function f() { let a = 1; { a; let a = 2; } }\nf();", false);
+
+        assert_parity(
+            "function f() { const a = 1; { const b = a; return b; } }\nf();",
+            true,
+        );
+
+        assert_parity(
+            "function f() { let i = 0; { let j = i; i = j + 1; } return i; }\nf();",
+            true,
+        );
+
+        assert_parity("function f() { const g = () => g; return g; }\nf();", true);
 
         assert_parity(
             "function f() { function g() { return 1; } return g(); }\nf();",

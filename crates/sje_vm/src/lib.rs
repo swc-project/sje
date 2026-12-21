@@ -2562,6 +2562,49 @@ mod tests {
         assert_eq!(out, "0,1");
     }
 
+    /// Runs `src`, which has no `try` statement and so can use the fast compile path, and
+    /// returns the kind of the uncaught error, or `none`.
+    fn run_js_uncaught(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        match vm.run(&mut heap) {
+            Err(JsError::Runtime { kind, .. }) => kind.to_string(),
+            Err(_) => "other".to_string(),
+            Ok(_) => "none".to_string(),
+        }
+    }
+
+    #[test]
+    fn temporal_dead_zone_fast_path() {
+        let out = run_js_uncaught("function f() { let x = x + 1; return x; }\nf();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught(
+            "let c = 10; function f() { const t = c + 1; let c = 5; return t; }\nf();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught("function g() { x = 1; let x = 2; return x; }\ng();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught(
+            "globalThis.z = 41; function h() { let a = z; let z = 1; return a; }\nh();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught("function f() { let a = 1; if (a) { let y = y; } }\nf();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught("function f() { let a = b; let b = 2; return a; }\nf();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught(
+            "function ok() { let a = 1; let b = a + 1; { let c = b + 1; return c; } }\nok();",
+        );
+        assert_eq!(out, "none");
+    }
+
     #[test]
     fn hoisted_closure_bindings() {
         let out = run_js("let x=1;function f(){function g(){return x}const x=42;return g()}f()");
