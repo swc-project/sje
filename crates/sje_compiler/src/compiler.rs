@@ -3508,21 +3508,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn prescan_module_exports(&mut self, stmts: SubRange<Stmt<B>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
-            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt)
-                && let ExportDefaultDeclarationKindData::Function(f) = self
+            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt) {
+                // The local binding of a default function or named class declaration updates
+                // the default export when it changes.
+                let local = match self
                     .ast
                     .export_default_declaration_kind_data(exp.declaration(self.ast))
-            {
-                // A hoisted default function updates the default export when its local
-                // binding changes.
-                let local = f
-                    .id(self.ast)
-                    .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast)));
-                self.cold_mut()
-                    .exported_locals
-                    .entry(Cow::Borrowed(local))
-                    .or_default()
-                    .push(Cow::Borrowed("default"));
+                {
+                    ExportDefaultDeclarationKindData::Function(f) => Some(
+                        f.id(self.ast)
+                            .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast))),
+                    ),
+                    ExportDefaultDeclarationKindData::Class(c) => c
+                        .id(self.ast)
+                        .map(|id| self.ast.get_utf8(id.name(self.ast))),
+                    _ => None,
+                };
+                if let Some(local) = local {
+                    self.cold_mut()
+                        .exported_locals
+                        .entry(Cow::Borrowed(local))
+                        .or_default()
+                        .push(Cow::Borrowed("default"));
+                }
             }
             if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt) {
                 if let Some(decl) = exp.declaration(self.ast) {
@@ -3882,11 +3890,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadUndef { dst });
             }
         }
-        let def_id = self.intern_str("default");
-        self.cur_mut().emit(Instr::ExportBinding {
-            name: def_id,
-            val: dst,
-        });
+        // A named class declaration updates the default export when it binds its name, before
+        // its static initializers run.
+        let binds_class_name = matches!(
+            self.ast
+                .export_default_declaration_kind_data(exp.declaration(self.ast)),
+            ExportDefaultDeclarationKindData::Class(cls) if cls.id(self.ast).is_some()
+        );
+        if !binds_class_name {
+            let def_id = self.intern_str("default");
+            self.cur_mut().emit(Instr::ExportBinding {
+                name: def_id,
+                val: dst,
+            });
+        }
         self.cur_mut().next_reg = save;
         Ok(())
     }

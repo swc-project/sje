@@ -8450,6 +8450,24 @@ mod tests {
         assert_eq!(out, "2");
 
         let out = run_esm(
+            "import c from './c.mjs'; export default [typeof c, c];",
+            &[("c.mjs", "export default class C {}\nC = 5;")],
+        );
+        assert_eq!(out, "number,5");
+
+        let out = run_esm(
+            "import c from './c.mjs'; export default [typeof c, c.name].join();",
+            &[("c.mjs", "export default class C {}")],
+        );
+        assert_eq!(out, "function,C");
+
+        let out = run_esm(
+            "import c from './c.mjs'; export default [typeof c, c.x].join();",
+            &[("c.mjs", "export default class C { static x = 1; }")],
+        );
+        assert_eq!(out, "function,1");
+
+        let out = run_esm(
             "import f from './f.mjs'; export default f();",
             &[(
                 "f.mjs",
