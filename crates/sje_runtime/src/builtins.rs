@@ -374,6 +374,9 @@ fn install_array(heap: &mut Heap) {
         let id = install_method_on_obj(heap, proto, name, arity, func);
         let key = heap.intern(name);
         heap.array_methods.insert(key, id);
+        if name == "push" {
+            heap.array_push_fn = Some(id);
+        }
     }
 
     let call_fn = heap.register_native_fn("Array", 1, builtin_array_ctor);
@@ -486,6 +489,7 @@ fn install_map(heap: &mut Heap) {
         heap.map_methods.insert(key, id);
     }
     let ctor = heap.register_native_fn("Map", 0, builtin_map_ctor);
+    heap.collection_construct_fns[0] = Some(ctor);
     heap.set_global("Map", JsValue::from_native_fn_id(ctor));
 }
 
@@ -506,6 +510,7 @@ fn install_set(heap: &mut Heap) {
         heap.set_set_method(key, id);
     }
     let ctor = heap.register_native_fn("Set", 0, builtin_set_ctor);
+    heap.collection_construct_fns[1] = Some(ctor);
     heap.set_global("Set", JsValue::from_native_fn_id(ctor));
 }
 
@@ -2944,7 +2949,7 @@ fn object_keys(
                     .collect())
             }
         } else if let Some(aid) = target.as_arr_id() {
-            Ok(heap.array_enumerable_index_keys(aid))
+            heap.array_enumerable_own_keys(aid)
         } else {
             Ok(heap
                 .extra_props_enumerable_keys(target)?
@@ -3008,25 +3013,19 @@ fn object_values(
             }
         } else if let Some(aid) = target.as_arr_id() {
             if heap.get_array(aid).extra_props.is_some() {
-                let len = heap.get_array(aid).elements.len();
-                for i in 0..len {
-                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                        continue;
-                    };
-                    let s = heap.intern(&i.to_string());
-                    let v = if let Some(e) = heap.get_array(aid).extra_props
-                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                let keys = heap.array_own_str_keys(aid)?;
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    // A getter can remove or hide a later property.
+                    if !heap
+                        .get_own_prop_attrs_val(target, PropKey::Str(k))
+                        .is_some_and(|a| a.enumerable)
                     {
-                        if !attrs.enumerable {
-                            continue;
-                        }
-                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
-                    } else if elem.is_empty() {
-                        // A hole is not an own property.
                         continue;
-                    } else {
-                        elem
-                    };
+                    }
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                     heap.push_temp_root(v);
                     vals.push(v);
                 }
@@ -3112,27 +3111,21 @@ fn object_entries(
             }
         } else if let Some(aid) = target.as_arr_id() {
             if heap.get_array(aid).extra_props.is_some() {
-                let len = heap.get_array(aid).elements.len();
-                for i in 0..len {
-                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                        continue;
-                    };
-                    let s = heap.intern(&i.to_string());
-                    let v = if let Some(e) = heap.get_array(aid).extra_props
-                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                let keys = heap.array_own_str_keys(aid)?;
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    // A getter can remove or hide a later property.
+                    if !heap
+                        .get_own_prop_attrs_val(target, PropKey::Str(k))
+                        .is_some_and(|a| a.enumerable)
                     {
-                        if !attrs.enumerable {
-                            continue;
-                        }
-                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
-                    } else if elem.is_empty() {
-                        // A hole is not an own property.
                         continue;
-                    } else {
-                        elem
-                    };
+                    }
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                     let pair =
-                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(s), v]));
+                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
                     heap.push_temp_root(pair);
                     pairs.push(pair);
                 }
@@ -4028,17 +4021,12 @@ fn collection_adder(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     collection: JsValue,
-    proto: sje_value::ObjId,
+    proto: JsValue,
     name: &str,
     builtin: Option<sje_value::NativeFnId>,
 ) -> JsResult<Option<JsValue>> {
     let key = PropKey::Str(heap.intern(name));
-    let adder = heap.get_prop_key_with_receiver_invoker(
-        invoker,
-        JsValue::from_obj_id(proto),
-        key,
-        collection,
-    )?;
+    let adder = heap.get_prop_key_with_receiver_invoker(invoker, proto, key, collection)?;
     if !heap.is_callable_val(adder) {
         return Err(JsError::type_error(format!(
             "'{name}' of the new collection is not a function"
@@ -4051,22 +4039,108 @@ fn collection_adder(
     Ok(Some(adder))
 }
 
+/// Returns the `[[Prototype]]` of a collection that the constructor creates for
+/// `new_target`: its `prototype` property when that is an object, and `intrinsic`
+/// otherwise (`OrdinaryCreateFromConstructor`). The constructor reads the adder method
+/// through this prototype, so a subclass override of `set` or `add` runs for the entries
+/// of the iterable.
+pub(crate) fn collection_prototype(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    new_target: Option<JsValue>,
+    intrinsic: sje_value::ObjId,
+) -> JsResult<JsValue> {
+    if let Some(new_target) = new_target {
+        let proto_key = heap.well_known.prototype;
+        let proto = heap.get_property_invoker(invoker, new_target, proto_key)?;
+        if proto.is_object_like() {
+            return Ok(proto);
+        }
+    }
+    Ok(JsValue::from_obj_id(intrinsic))
+}
+
+/// The collection constructors that `Reflect.construct` and `super()` run with a
+/// `new.target`, which determines the prototype of the new collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionKind {
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+}
+
+impl Heap {
+    /// Returns which collection constructor the native function `construct` is.
+    pub fn collection_kind(&self, construct: sje_value::NativeFnId) -> Option<CollectionKind> {
+        self.collection_construct_fns
+            .iter()
+            .position(|f| *f == Some(construct))
+            .map(|i| {
+                [
+                    CollectionKind::Map,
+                    CollectionKind::Set,
+                    CollectionKind::WeakMap,
+                    CollectionKind::WeakSet,
+                ][i]
+            })
+    }
+
+    /// Constructs a `Map`, `Set`, `WeakMap` or `WeakSet` for `new_target`.
+    pub fn construct_collection(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        kind: CollectionKind,
+        args: &[JsValue],
+        new_target: Option<JsValue>,
+    ) -> JsResult<JsValue> {
+        match kind {
+            CollectionKind::Map => construct_map(self, invoker, args, new_target),
+            CollectionKind::Set => construct_set(self, invoker, args, new_target),
+            CollectionKind::WeakMap => {
+                crate::weak::construct_weak_map(self, invoker, args, new_target)
+            }
+            CollectionKind::WeakSet => {
+                crate::weak::construct_weak_set(self, invoker, args, new_target)
+            }
+        }
+    }
+}
+
 fn builtin_map_ctor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    construct_map(heap, invoker, args, None)
+}
+
+fn construct_map(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    new_target: Option<JsValue>,
+) -> JsResult<JsValue> {
+    let intrinsic = heap.protos.map_proto;
+    let proto = collection_prototype(heap, invoker, new_target, intrinsic)?;
     let mid = heap.alloc_map();
     let map = JsValue::from_map_id(mid);
+    let root_mark = heap.push_gc_root(map);
+    if proto != JsValue::from_obj_id(intrinsic) {
+        heap.push_gc_root(proto);
+        if let Err(err) = heap.set_prototype_of_val(invoker, map, proto) {
+            heap.truncate_gc_roots(root_mark);
+            return Err(err);
+        }
+    }
     let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        heap.truncate_gc_roots(root_mark);
         return Ok(map);
     };
-    let root_mark = heap.push_gc_root(map);
     let res = (|| {
         let k_set = heap.intern("set");
         let builtin = heap.map_methods.get(&k_set).copied();
-        let proto = heap.protos.map_proto;
         let adder = collection_adder(heap, invoker, map, proto, "set", builtin)?;
         heap.add_entries_from_iterable(invoker, src, &mut |heap, invoker, k, v| {
             if let Some(adder) = adder {
@@ -4081,7 +4155,7 @@ fn builtin_map_ctor(
                 map.entries.push(Some((k, v)));
                 map.index.insert(ck, slot);
                 map.len += 1;
-                heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+                heap.charge_map_entry();
             }
             Ok(())
         })
@@ -4133,7 +4207,7 @@ fn map_set(
         map.entries.push(Some((key, val)));
         map.index.insert(ck, slot);
         map.len += 1;
-        heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        heap.charge_map_entry();
     }
     Ok(this_val)
 }
@@ -4279,16 +4353,34 @@ fn builtin_set_ctor(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    construct_set(heap, invoker, args, None)
+}
+
+fn construct_set(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    new_target: Option<JsValue>,
+) -> JsResult<JsValue> {
+    let intrinsic = heap.protos.set_proto;
+    let proto = collection_prototype(heap, invoker, new_target, intrinsic)?;
     let sid = heap.alloc_set();
     let set = JsValue::from_set_id(sid);
+    let root_mark = heap.push_gc_root(set);
+    if proto != JsValue::from_obj_id(intrinsic) {
+        heap.push_gc_root(proto);
+        if let Err(err) = heap.set_prototype_of_val(invoker, set, proto) {
+            heap.truncate_gc_roots(root_mark);
+            return Err(err);
+        }
+    }
     let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        heap.truncate_gc_roots(root_mark);
         return Ok(set);
     };
-    let root_mark = heap.push_gc_root(set);
     let res = (|| {
         let k_add = heap.intern("add");
         let builtin = heap.set_methods.get(&k_add).copied();
-        let proto = heap.protos.set_proto;
         let Some(adder) = collection_adder(heap, invoker, set, proto, "add", builtin)? else {
             // The built-in `add` runs no user code and the new set is not reachable from
             // the iterator, so collecting the values first is not observable.
@@ -4327,7 +4419,7 @@ fn insert_set_value(heap: &mut Heap, sid: sje_value::SetId, item: JsValue) {
         set.entries.push(Some(item));
         set.index.insert(ck, slot);
         set.len += 1;
-        heap.charge_heap(size_of::<Option<JsValue>>());
+        heap.charge_set_entry();
     }
 }
 
@@ -4352,7 +4444,7 @@ fn set_add(
         set.entries.push(Some(val));
         set.index.insert(ck, slot);
         set.len += 1;
-        heap.charge_heap(size_of::<Option<JsValue>>());
+        heap.charge_set_entry();
     }
     Ok(this_val)
 }
