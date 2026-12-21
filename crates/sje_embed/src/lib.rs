@@ -861,6 +861,52 @@ mod tests {
     }
 
     #[test]
+    fn host_function_properties() -> Result<()> {
+        fn show(cx: &mut Context, source: &str) -> Result<String> {
+            let value = cx.eval(source)?;
+            cx.display(&value)
+        }
+
+        let mut cx = context();
+        cx.register("double", |n: i32| n * 2)?;
+        cx.register("add", |a: i32, b: i32| a + b)?;
+        cx.register_async("doubleAsync", |n: i32| async move { n * 2 })?;
+
+        for (name, length) in [("double", 1), ("add", 2), ("doubleAsync", 1)] {
+            let source = format!(
+                "JSON.stringify([Object.getOwnPropertyDescriptor({name}, 'name'), Object.getOwnPropertyDescriptor({name}, 'length')])"
+            );
+            let expected = format!(
+                r#"[{{"value":"{name}","writable":false,"enumerable":false,"configurable":true}},{{"value":{length},"writable":false,"enumerable":false,"configurable":true}}]"#
+            );
+            assert_eq!(show(&mut cx, &source)?, expected);
+        }
+
+        assert_eq!(show(&mut cx, "Object.keys(double).length")?, "0");
+        assert_eq!(show(&mut cx, "Object.keys({...double}).length")?, "0");
+        assert_eq!(
+            show(
+                &mut cx,
+                "var keys = []; for (var k in add) keys.push(k); keys.length"
+            )?,
+            "0"
+        );
+        assert_eq!(show(&mut cx, "double.length = 99; double.length")?, "1");
+        assert_eq!(
+            show(&mut cx, "double.name = 'other'; double.name")?,
+            "double"
+        );
+        let strict =
+            "'use strict'; try { double.length = 99; 'no throw' } catch (e) { e.constructor.name }";
+        assert_eq!(show(&mut cx, strict)?, "TypeError");
+
+        let source = "Object.defineProperty(double, 'name', { value: 'renamed' }); delete double.length; double.name + double.hasOwnProperty('length')";
+        assert_eq!(show(&mut cx, source)?, "renamedfalse");
+        assert_eq!(show(&mut cx, "add(20, 22)")?, "42");
+        Ok(())
+    }
+
+    #[test]
     fn errors() -> Result<()> {
         let mut cx = context();
         assert!(matches!(cx.eval("let = ;"), Err(Error::Syntax(_))));
