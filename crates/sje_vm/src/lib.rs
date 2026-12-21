@@ -9363,6 +9363,15 @@ mod tests {
         assert_eq!(out, "function,1");
 
         let out = run_esm(
+            "import A from './a.mjs'; export default A.x;",
+            &[(
+                "a.mjs",
+                "import C from './a.mjs'; export default class A { static x = (() => { try { return typeof C; } catch (e) { return e.name; } })(); }",
+            )],
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_esm(
             "import f from './f.mjs'; export default f();",
             &[(
                 "f.mjs",

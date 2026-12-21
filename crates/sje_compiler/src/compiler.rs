@@ -4018,8 +4018,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadUndef { dst });
             }
         }
-        // A named class declaration updates the default export when it binds its name, before
-        // its static initializers run.
+        // A named class declaration updates the default export itself, after its static
+        // initializers ran.
         let binds_class_name = matches!(
             self.ast
                 .export_default_declaration_kind_data(exp.declaration(self.ast)),
@@ -8880,9 +8880,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 });
             } else if let Some(storage) = decl_storage {
                 self.emit_store_storage(storage, dst);
-                if is_module_top {
-                    self.emit_live_export_sync(cname, dst);
-                }
             }
         }
 
@@ -8992,6 +8989,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => {}
             }
             self.cur_mut().next_reg = proto_reg + 1;
+        }
+
+        // The exports of the declaration see the class only after its static initializers
+        // ran: a read of an export during them, through a circular import, is still in its
+        // temporal dead zone.
+        if bind_decl
+            && is_module_top
+            && decl_storage.is_some()
+            && let Some(cname) = name
+        {
+            self.emit_live_export_sync(cname, dst);
         }
 
         if has_private_members {
