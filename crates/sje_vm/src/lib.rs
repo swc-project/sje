@@ -1790,6 +1790,60 @@ mod tests {
     }
 
     #[test]
+    fn collection_method_overrides() {
+        let out =
+            run_js("Map.prototype.get = function () { return 'g'; };\nnew Map([[1, 2]]).get(1);");
+        assert_eq!(out, "g");
+
+        let out = run_js("Set.prototype.has = function () { return 'h'; };\nnew Set([1]).has(1);");
+        assert_eq!(out, "h");
+
+        let out =
+            run_js("delete Map.prototype.has;\n[typeof new Map().has, 'has' in new Map()].join();");
+        assert_eq!(out, "undefined,false");
+
+        let out = run_js("delete Set.prototype.add;\n'add' in new Set();");
+        assert_eq!(out, "false");
+
+        let out = run_js("Set.prototype.foo = function () { return 1; };\nnew Set().foo();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Map.prototype, 'size');\n[typeof d.get, typeof d.set].join();",
+        );
+        assert_eq!(out, "function,undefined");
+
+        let out = run_js(
+            "Object.defineProperty(Set.prototype, 'size', { get() { return 7; } });\nnew Set([1]).size;",
+        );
+        assert_eq!(out, "7");
+
+        let out = run_js(
+            "const m = new Map([[1, 1]]); m.size = 5; [m.size, Object.keys(m).length].join();",
+        );
+        assert_eq!(out, "1,0");
+
+        let out = run_js("const s = new Set([1]); s.size = 5; s.size;");
+        assert_eq!(out, "1");
+
+        let out = run_js("const m = new Map(); m.tag = 5; m.tag;");
+        assert_eq!(out, "5");
+    }
+
+    #[test]
+    fn array_push_override() {
+        let out = run_js(
+            "let n = 0; const push = Array.prototype.push;\nArray.prototype.push = function (x) { n++; return push.call(this, x); };\nconst a = []; a.push(1); a.push(2); [n, a.length].join();",
+        );
+        assert_eq!(out, "2,2");
+
+        let out = run_js(
+            "const push = Array.prototype.push;\nconst a = []; a.push(1);\nArray.prototype.push = function () { return 'p'; };\na.push(2);",
+        );
+        assert_eq!(out, "p");
+    }
+
+    #[test]
     fn string_exotic_objects() {
         assert_eq!(
             run_js(
@@ -9605,6 +9659,73 @@ mod tests {
         assert_eq!(result, "true");
     }
 
+    fn proxy_prototype(trap: &str, body: &str) -> String {
+        run_js(&format!(
+            "var log = []; var px = new Proxy({{}}, {{ {trap} }}); var o = Object.create(px);\n{body}"
+        ))
+    }
+
+    #[test]
+    fn proxy_in_prototype_chain() {
+        let out = proxy_prototype(
+            "get(t, k, r) { log.push(String(k) + (r === o)); return 'pg'; }",
+            "[o.zz, o['yy'], Reflect.get(o, 'xx'), log.join()].join();",
+        );
+        assert_eq!(out, "pg,pg,pg,zztrue,yytrue,xxtrue");
+
+        let out = proxy_prototype(
+            "set(t, k, v, r) { log.push(k + (r === o)); return true; }",
+            "o.a = 1; o['b'] = 2; [Object.keys(o).length, log.join()].join();",
+        );
+        assert_eq!(out, "0,atrue,btrue");
+
+        let out = proxy_prototype(
+            "has(t, k) { log.push(k); return true; }",
+            "['q' in o, 2 in o, log.join()].join();",
+        );
+        assert_eq!(out, "true,true,q,2");
+
+        let out = proxy_prototype(
+            "set(t, k, v, r) { log.push(k); return true; }",
+            "const oo = Object.create(o); oo.a = 1; [Object.keys(oo).length, log.join()].join();",
+        );
+        assert_eq!(out, "0,a");
+
+        let out = proxy_prototype(
+            "set(t, k, v, r) { log.push(k); return true; }",
+            "function C() {}\nObject.setPrototypeOf(C.prototype, px); const c = new C(); c.m = 1; [Object.keys(c).length, log.join()].join();",
+        );
+        assert_eq!(out, "0,m");
+
+        let out = proxy_prototype(
+            "get(t, k, r) { log.push(k); return 'pg'; }",
+            "o.own = 1; log.length = 0; [o.own, log.length].join();",
+        );
+        assert_eq!(out, "1,0");
+    }
+
+    #[test]
+    fn proxy_prototype_without_traps() {
+        let out = run_js(
+            "const o = Object.create(new Proxy({ inherited: 5 }, {})); [o.inherited, 'inherited' in o].join();",
+        );
+        assert_eq!(out, "5,true");
+
+        let out = run_js(
+            "const o = Object.create(new Proxy({ set w(v) { this._w = v; } }, {})); o.w = 5; [o._w, Object.keys(o).join()].join();",
+        );
+        assert_eq!(out, "5,_w");
+
+        let out =
+            run_js("const o = Object.create(new Proxy({}, {})); o.y = 2; Object.keys(o).join();");
+        assert_eq!(out, "y");
+
+        let out = run_js(
+            "const o = Object.create({ x: 1 }); [o.x, 'x' in o, (o.y = 2, Object.keys(o).join())].join();",
+        );
+        assert_eq!(out, "1,true,y");
+    }
+
     #[test]
     fn proxy_own_keys() {
         fn keys(result: &str) -> String {
@@ -10527,6 +10648,50 @@ mod tests {
         let result = run_js(
             "let closed = false; function* items() { try { yield 1 } finally { closed = true } } try { new WeakSet(items()) } catch {} closed",
         );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
+    fn collection_constructor_adders() {
+        let result = run_js(
+            "class M extends Map { set(k, v) { return super.set(k, v * 2); } }\nnew M([[1, 5]]).get(1);",
+        );
+        assert_eq!(result, "10");
+
+        let result = run_js(
+            "let n = 0; class S extends Set { add(v) { n++; return super.add(v); } }\nnew S([1, 2, 2]); n;",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js(
+            "let n = 0; class WS extends WeakSet { add(v) { n++; return super.add(v); } }\nnew WS([{}, {}]); n;",
+        );
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "let n = 0; class WM extends WeakMap { set(k, v) { n++; return super.set(k, v); } }\nnew WM([[{}, 1], [{}, 2]]); n;",
+        );
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "let n = 0; function F() {}\nF.prototype = { set(k, v) { n++; return this; }, __proto__: Map.prototype };\nconst m = Reflect.construct(Map, [[[1, 2]]], F); [n, m.size].join();",
+        );
+        assert_eq!(result, "1,0");
+
+        let result =
+            run_js_err_name("class N extends Map {}\nN.prototype.set = 1;\nnew N([[1, 2]]);");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "let n = 0; Map.prototype.set = function (k, v) { n++; return this; };\nnew Map([[1, 2]]); n;",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js("new Map([[1, 2]]).get(1);");
+        assert_eq!(result, "2");
+
+        let result =
+            run_js("Object.getPrototypeOf(Reflect.construct(Set, [], Array)) === Array.prototype;");
         assert_eq!(result, "true");
     }
 

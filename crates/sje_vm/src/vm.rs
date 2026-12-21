@@ -7486,6 +7486,14 @@ impl JsInvoker for Vm {
             }
             custom_construct_nid = slots.and_then(|slots| slots.construct);
         }
+        if new_target != target
+            && let Some(nid) = custom_construct_nid
+            && let Some(kind) = heap.collection_kind(nid)
+        {
+            // The collection constructors read the adder method through the prototype
+            // that `new_target` supplies, so they set it before they consume the iterable.
+            return heap.construct_collection(self, kind, args, Some(new_target));
+        }
         let inst = if let Some(nid) = custom_construct_nid {
             let func = heap.native_fn(nid).func;
             func(heap, self, JsValue::UNDEFINED, args)?
