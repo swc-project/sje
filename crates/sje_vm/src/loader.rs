@@ -50,7 +50,7 @@ pub enum ModuleSource {
     /// JSON text whose parsed value becomes the default export.
     Json(String),
     /// Trusted ES module bytecode produced by the module compiler.
-    Compiled(CompiledModule),
+    Compiled(Box<CompiledModule>),
     /// Exports created in Rust, without compiling JavaScript.
     Host(HostModule),
 }

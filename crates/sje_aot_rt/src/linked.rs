@@ -118,6 +118,25 @@ pub unsafe fn run_linked_module_with_limits(
     module: &LinkedModule,
     limits: ExecutionLimits,
 ) -> JsResult<(JsValue, Heap)> {
+    let mut heap = Heap::with_limits(limits);
+    // SAFETY: The caller upholds the requirements of this function.
+    let value = unsafe { run_linked_module_in_heap(module, &mut heap)? };
+    Ok((value, heap))
+}
+
+/// Runs a linked module in a heap that the caller created.
+///
+/// This behaves like [`run_linked_module_with_limits`] with the limits of
+/// `heap`. The caller keeps the heap when the script throws, so it can format
+/// the thrown value, for example with [`Heap::format_uncaught`].
+///
+/// # Safety
+///
+/// The requirements of [`run_linked_module_with_limits`] apply.
+pub unsafe fn run_linked_module_in_heap(
+    module: &LinkedModule,
+    heap: &mut Heap,
+) -> JsResult<JsValue> {
     if module.abi_version != AOT_ABI_VERSION {
         return Err(JsError::error(
             "the native code was compiled for a different version of the SJE runtime",
@@ -139,9 +158,8 @@ pub unsafe fn run_linked_module_with_limits(
         ));
     }
     let entry = (!module.entry.is_null()).then_some(module.entry);
-    let mut heap = Heap::with_limits(limits);
     heap.track_rejections();
-    let mut vm = Vm::new(compiled, &mut heap);
+    let mut vm = Vm::new(compiled, heap);
     if !referrer.is_empty() {
         let referrer = core::str::from_utf8(referrer)
             .map_err(|_| JsError::error("the script path of the native code is not UTF-8"))?;
@@ -149,8 +167,7 @@ pub unsafe fn run_linked_module_with_limits(
     }
     // SAFETY: The caller guarantees that the code is native code that
     // `sje_aot` generated for this module and target.
-    let value = unsafe { execute_native(entry, native_fns, &mut vm, &mut heap)? };
-    Ok((value, heap))
+    unsafe { execute_native(entry, native_fns, &mut vm, heap) }
 }
 
 unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
