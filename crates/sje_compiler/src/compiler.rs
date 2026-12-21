@@ -9347,8 +9347,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let members_base = self.cur().next_reg;
 
-        // Apply the decorators of the elements: static methods, getters and setters first,
-        // then instance ones, then static fields, then instance fields. The decorators of
+        // Apply the decorators of the elements: static methods, getters, setters and accessors
+        // first, then instance ones, then static fields, then instance fields. The decorators of
         // each group run in source order.
         for pass in 0..4 {
             for &(elem_idx, ref member) in &members {
@@ -9393,7 +9393,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().next_reg = members_base;
                     }
                     ClassMember::Accessor(pd)
-                        if pass == if pd.r#static(self.ast) { 2 } else { 3 }
+                        if pass == usize::from(!pd.r#static(self.ast))
                             && element_dec_regs.contains_key(&elem_idx) =>
                     {
                         self.emit_decorate_accessor(

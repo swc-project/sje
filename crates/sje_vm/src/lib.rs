@@ -1221,7 +1221,17 @@ mod tests {
         let result = run_js(
             "function d(v, x) { console.log(x.name); } class A { @d accessor y = 1; @d get g() { return 1; } @d static m() {} @d f = 1; }",
         );
-        assert_eq!(result, "m\ng\ny\nf");
+        assert_eq!(result, "m\ny\ng\nf");
+
+        let result = run_js(
+            "function d(_, x) { console.log(x.name); } class A { @d accessor x; @d m() {} }",
+        );
+        assert_eq!(result, "x\nm");
+
+        let result = run_js(
+            "function d(_, x) { console.log(x.name); } class A { @d f = 1; @d accessor x; @d static accessor s; @d m() {} }",
+        );
+        assert_eq!(result, "s\nx\nm\nf");
 
         let result = run_js_err_name("function d() { return 1; } class A { @d accessor y = 1; }");
         assert_eq!(result, "TypeError");
