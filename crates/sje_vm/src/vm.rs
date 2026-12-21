@@ -4,6 +4,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
     hint::cold_path,
+    ops::Range,
 };
 
 use sje_compiler::{
@@ -458,6 +459,150 @@ pub struct PreparedModule {
     /// name last held the function, which a `CallKnown` call of the function relies on.
     pub(crate) known_guard: Vec<Cell<u64>>,
     pub(crate) template_cache: Vec<JsValue>,
+    /// The indices of [`Self::pure_ctors`] that no function uses, because released eval code
+    /// held the function.
+    free_pure_ctors: Vec<u16>,
+}
+
+/// Unused index ranges of one prepared table, in ascending order and never adjacent.
+#[derive(Default)]
+struct FreeRanges(Vec<Range<usize>>);
+
+impl FreeRanges {
+    /// Returns the start of `len` unused entries: the first free range that fits, or the end
+    /// of the table of `table_len` entries. The caller must append when the start is the end.
+    fn alloc(&mut self, len: usize, table_len: usize) -> usize {
+        if len == 0 {
+            return table_len;
+        }
+        let Some(idx) = self.0.iter().position(|range| range.len() >= len) else {
+            return table_len;
+        };
+        let start = self.0[idx].start;
+        self.0[idx].start += len;
+        if self.0[idx].is_empty() {
+            self.0.remove(idx);
+        }
+        start
+    }
+
+    /// Adds the unused entries `range`, and joins them with the neighboring free ranges.
+    fn add(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let first = self.0.partition_point(|free| free.end < range.start);
+        let mut joined = range;
+        let mut last = first;
+        while last < self.0.len() && self.0[last].start <= joined.end {
+            joined.start = joined.start.min(self.0[last].start);
+            joined.end = joined.end.max(self.0[last].end);
+            last += 1;
+        }
+        self.0.splice(first..last, [joined]);
+    }
+
+    /// Removes the free range that ends the table of `table_len` entries and returns the new
+    /// length of the table.
+    fn trim(&mut self, table_len: usize) -> usize {
+        match self.0.last() {
+            Some(last) if last.end == table_len => {
+                let start = last.start;
+                self.0.pop();
+                start
+            }
+            _ => table_len,
+        }
+    }
+}
+
+/// The unused ranges of the tables of [`PreparedModule`] that released eval code left.
+#[derive(Default)]
+struct EvalFree {
+    funcs: FreeRanges,
+    strs: FreeRanges,
+    consts: FreeRanges,
+    sites: FreeRanges,
+    source: FreeRanges,
+}
+
+/// The ranges that one module of run-time `eval` or `Function` code uses in the tables of
+/// [`PreparedModule`].
+struct EvalCode {
+    funcs: Range<usize>,
+    strs: Range<usize>,
+    consts: Range<usize>,
+    sites: Range<usize>,
+    source: Range<usize>,
+}
+
+/// The start of a module in each table of [`PreparedModule`].
+#[derive(Clone, Copy)]
+struct Placement {
+    funcs: usize,
+    strs: usize,
+    consts: usize,
+    sites: usize,
+    source: usize,
+}
+
+/// Writes `items` into `table` from index `start`. The entries below the end of the table are
+/// replaced, and the rest is appended.
+fn place<T>(table: &mut Vec<T>, start: usize, items: impl IntoIterator<Item = T>) {
+    for (idx, item) in (start..).zip(items) {
+        if idx < table.len() {
+            table[idx] = item;
+        } else {
+            table.push(item);
+        }
+    }
+}
+
+/// Returns whether the functions of `module` keep source text when the text of `module` is
+/// placed at the byte offset `start`. The ranges of a function are `u32` byte offsets, so the
+/// functions lose their source ranges when the text would grow past `u32::MAX` bytes.
+fn keeps_source(module: &CompiledModule, start: usize) -> bool {
+    module.functions.iter().any(|f| !f.source.is_empty())
+        && u32::try_from(start)
+            .ok()
+            .zip(u32::try_from(module.source.len()).ok())
+            .is_some_and(|(start, len)| start.checked_add(len).is_some())
+}
+
+/// The approximate bytes of tables that one function of run-time compiled code adds besides
+/// its instructions.
+const EVAL_FUNCTION_BYTES: usize = 512;
+
+/// How many bytes of run-time compiled code count as one byte of heap allocation for the
+/// collection trigger. The code stays until a collection, so an eval loop must not wait for
+/// as many bytes as a loop that allocates objects.
+const EVAL_CODE_GC_WEIGHT: usize = 8;
+
+/// Returns the empty function that replaces the function of released run-time compiled code.
+fn released_function_proto() -> FunctionProto {
+    FunctionProto {
+        name_str: 0,
+        arity: 0,
+        length: 0,
+        has_rest: false,
+        is_arrow: false,
+        is_generator: false,
+        is_async: false,
+        is_method: false,
+        is_class_constructor: false,
+        uses_arguments: false,
+        mapped_arguments: false,
+        strict: false,
+        num_regs: 0,
+        num_local_cells: 0,
+        captured_params: Vec::new(),
+        upvalues: Vec::new(),
+        ic_count: 0,
+        handlers: Vec::new(),
+        return_handlers: Vec::new(),
+        source: Default::default(),
+        code: Vec::new(),
+    }
 }
 
 fn intern_utf16_literal(heap: &mut Heap, encoded: &str) -> JsValue {
@@ -597,6 +742,7 @@ impl PreparedModule {
             global_cache,
             known_guard: vec![Cell::new(0); funcs_len],
             template_cache,
+            free_pure_ctors: Vec::new(),
         }
     }
 
@@ -627,23 +773,84 @@ impl PreparedModule {
             return;
         }
         self.pure_ctors_initialized = true;
-        self.analyze_pure_ctors_from(0, proto_key);
+        self.analyze_pure_ctors_in(0..self.module.functions.len(), proto_key);
     }
 
-    fn analyze_pure_ctors_from(&mut self, start_idx: usize, proto_key: StrId) {
-        for idx in start_idx..self.module.functions.len() {
-            if self.pure_ctors.len() >= NO_PURE_CTOR as usize {
+    fn analyze_pure_ctors_in(&mut self, funcs: Range<usize>, proto_key: StrId) {
+        for idx in funcs {
+            let proto = &self.module.functions[idx];
+            if self.free_pure_ctors.is_empty() && self.pure_ctors.len() >= NO_PURE_CTOR as usize {
                 break;
             }
-            let proto = &self.module.functions[idx];
             if let Some(fast) =
                 PureCtorFastPath::analyze(proto, &self.str_ids, &self.consts, proto_key)
             {
-                let ctor_idx = self.pure_ctors.len() as u16;
-                self.pure_ctors.push(fast);
+                let ctor_idx = match self.free_pure_ctors.pop() {
+                    Some(free) => {
+                        self.pure_ctors[free as usize] = fast;
+                        free
+                    }
+                    None => {
+                        self.pure_ctors.push(fast);
+                        (self.pure_ctors.len() - 1) as u16
+                    }
+                };
                 self.pure_ctor_indices[idx] = ctor_idx;
             }
         }
+    }
+
+    /// Clears the functions, strings, constants, template sites and source text of the eval
+    /// code `code`, which nothing references. The entries stay in the tables as empty
+    /// entries until the caller removes or reuses them.
+    fn clear_eval_code(&mut self, code: &EvalCode) {
+        for idx in code.funcs.clone() {
+            self.module.functions[idx] = released_function_proto();
+            self.packed_code[idx] = Vec::new();
+            self.ics[idx] = Vec::new();
+            self.vm_ics[idx] = Vec::new();
+            let ctor_idx = core::mem::replace(&mut self.pure_ctor_indices[idx], NO_PURE_CTOR);
+            if ctor_idx != NO_PURE_CTOR {
+                self.free_pure_ctors.push(ctor_idx);
+            }
+        }
+        for idx in code.strs.clone() {
+            self.module.strings[idx] = String::new();
+        }
+        self.consts[code.consts.clone()].fill(JsValue::UNDEFINED);
+        for site in &mut self.module.template_sites[code.sites.clone()] {
+            *site = (Vec::new(), Vec::new());
+        }
+        self.template_cache[code.sites.clone()].fill(JsValue::EMPTY);
+        // Spaces keep the text valid UTF-8 for the next code that reuses the range.
+        let blank = " ".repeat(code.source.len());
+        self.module
+            .source
+            .replace_range(code.source.clone(), &blank);
+    }
+
+    /// Removes the free ranges at the end of the tables.
+    fn trim_free_tables(&mut self, free: &mut EvalFree) {
+        let len = free.funcs.trim(self.module.functions.len());
+        self.module.functions.truncate(len);
+        self.packed_code.truncate(len);
+        self.ics.truncate(len);
+        self.vm_ics.truncate(len);
+        self.func_meta.truncate(len);
+        self.pure_ctor_indices.truncate(len);
+        self.known_guard.truncate(len);
+        let len = free.strs.trim(self.str_ids.len());
+        self.str_ids.truncate(len);
+        self.module.strings.truncate(len);
+        self.global_cache.truncate(len);
+        let len = free.consts.trim(self.consts.len());
+        self.consts.truncate(len);
+        self.module.constants.truncate(len);
+        let len = free.sites.trim(self.module.template_sites.len());
+        self.module.template_sites.truncate(len);
+        self.template_cache.truncate(len);
+        let len = free.source.trim(self.module.source.len());
+        self.module.source.truncate(len);
     }
 }
 
@@ -1095,6 +1302,11 @@ pub struct Vm {
     native_stack_base: usize,
     /// The number of host stack bytes that nested interpreter loops may use.
     native_stack_limit: usize,
+    /// The code that `eval`, indirect eval and `Function` appended to [`Self::prepared`] and
+    /// that is not released yet, in ascending order of its first function.
+    eval_code: Vec<EvalCode>,
+    /// The unused table ranges of released eval code, which the next eval code reuses.
+    eval_free: EvalFree,
 }
 
 impl Vm {
@@ -1140,6 +1352,8 @@ impl Vm {
             native_depth: 0,
             native_stack_base: 0,
             native_stack_limit: DEFAULT_NATIVE_STACK_LIMIT,
+            eval_code: Vec::new(),
+            eval_free: EvalFree::default(),
         }
     }
 
@@ -2241,34 +2455,49 @@ impl Vm {
     /// Appends another compiled module (from `eval()`, `Function()`, or ES modules)
     /// into `self.prepared`, rebasing all string/constant/function indices, and
     /// returns the appended module's entry `proto_id`.
-    pub fn append_module(&mut self, mut module: CompiledModule, heap: &mut Heap) -> u32 {
-        let str_off = self.prepared.str_ids.len() as u32;
-        let const_off = self.prepared.consts.len() as u32;
-        let fn_off = self.prepared.module.functions.len() as u32;
-        let site_off = self.prepared.module.template_sites.len() as u32;
+    pub fn append_module(&mut self, module: CompiledModule, heap: &mut Heap) -> u32 {
+        let prepared = &self.prepared;
+        let at = Placement {
+            funcs: prepared.module.functions.len(),
+            strs: prepared.str_ids.len(),
+            consts: prepared.consts.len(),
+            sites: prepared.module.template_sites.len(),
+            source: prepared.module.source.len(),
+        };
+        self.append_module_at(module, heap, at)
+    }
 
-        // Keep the source text only when a function needs it. When the source text would
-        // grow past `u32::MAX` bytes, the functions lose their source ranges.
-        let has_source = module.functions.iter().any(|f| !f.source.is_empty());
-        let source_off = u32::try_from(self.prepared.module.source.len())
-            .ok()
-            .filter(|&off| {
-                u32::try_from(module.source.len()).is_ok_and(|n| off.checked_add(n).is_some())
-            });
-        match source_off {
-            Some(off) if has_source => {
-                for func in &mut module.functions {
-                    if !func.source.is_empty() {
-                        func.source.start += off;
-                        func.source.end += off;
-                    }
+    /// Writes `module` into the tables of `self.prepared` from the entries `at`, which are
+    /// either unused entries or the end of the tables, and returns its entry `proto_id`.
+    fn append_module_at(
+        &mut self,
+        mut module: CompiledModule,
+        heap: &mut Heap,
+        at: Placement,
+    ) -> u32 {
+        let str_off = at.strs as u32;
+        let const_off = at.consts as u32;
+        let fn_off = at.funcs as u32;
+        let site_off = at.sites as u32;
+
+        // Keep the source text only when a function needs it.
+        if keeps_source(&module, at.source) {
+            let off = at.source as u32;
+            for func in &mut module.functions {
+                if !func.source.is_empty() {
+                    func.source.start += off;
+                    func.source.end += off;
                 }
-                self.prepared.module.source.push_str(&module.source);
             }
-            _ => {
-                for func in &mut module.functions {
-                    func.source = Default::default();
-                }
+            let source = &mut self.prepared.module.source;
+            if at.source < source.len() {
+                source.replace_range(at.source..at.source + module.source.len(), &module.source);
+            } else {
+                source.push_str(&module.source);
+            }
+        } else {
+            for func in &mut module.functions {
+                func.source = Default::default();
             }
         }
 
@@ -2292,22 +2521,17 @@ impl Vm {
             })
             .collect();
 
+        let mut ics = Vec::with_capacity(module.functions.len());
+        let mut vm_ics = Vec::with_capacity(module.functions.len());
+        let mut func_meta = Vec::with_capacity(module.functions.len());
         for func in &mut module.functions {
             func.name_str += str_off;
             for instr in &mut func.code {
                 rebase_instr(instr, str_off, const_off, fn_off, site_off);
             }
-            self.prepared
-                .ics
-                .push(vec![ShapeIc::new(); func.ic_count as usize]);
-            self.prepared
-                .vm_ics
-                .push(vec![VmIc::Uninit; func.ic_count as usize]);
-            self.prepared
-                .func_meta
-                .push(PreparedFuncMeta::from_proto(func));
-            self.prepared.pure_ctor_indices.push(NO_PURE_CTOR);
-            self.prepared.known_guard.push(Cell::new(0));
+            ics.push(vec![ShapeIc::new(); func.ic_count as usize]);
+            vm_ics.push(vec![VmIc::Uninit; func.ic_count as usize]);
+            func_meta.push(PreparedFuncMeta::from_proto(func));
         }
         for (cooked, raw) in &mut module.template_sites {
             for idx in cooked {
@@ -2318,46 +2542,170 @@ impl Vm {
             }
         }
 
-        self.prepared.str_ids.extend(new_str_ids);
-        self.prepared
+        let prepared = &mut self.prepared;
+        let funcs_count = module.functions.len();
+        let strs_count = new_str_ids.len();
+        let sites_count = module.template_sites.len();
+        place(&mut prepared.ics, at.funcs, ics);
+        place(&mut prepared.vm_ics, at.funcs, vm_ics);
+        place(&mut prepared.func_meta, at.funcs, func_meta);
+        place(
+            &mut prepared.pure_ctor_indices,
+            at.funcs,
+            std::iter::repeat_n(NO_PURE_CTOR, funcs_count),
+        );
+        place(
+            &mut prepared.known_guard,
+            at.funcs,
+            (0..funcs_count).map(|_| Cell::new(0)),
+        );
+        place(&mut prepared.str_ids, at.strs, new_str_ids);
+        prepared
             .global_cache
-            .resize(self.prepared.str_ids.len(), GlobalCacheEntry::EMPTY);
-        self.prepared.consts.extend(new_consts);
+            .resize(prepared.str_ids.len(), GlobalCacheEntry::EMPTY);
+        prepared.global_cache[at.strs..at.strs + strs_count].fill(GlobalCacheEntry::EMPTY);
+        place(&mut prepared.consts, at.consts, new_consts);
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
-        let consts_len = self.prepared.consts.len();
-        let funcs_len = self.prepared.func_meta.len();
-        for (local_idx, func) in module.functions.iter().enumerate() {
-            let cur_proto_id = fn_off + local_idx as u32;
-            let meta = self.prepared.func_meta[cur_proto_id as usize];
-            self.prepared.packed_code.push(lower_function(
-                func,
-                cur_proto_id,
-                meta.is_simple,
-                meta.init_regs,
-                funcs_len,
-                &self.prepared.str_ids,
-                consts_len,
-                length_key,
-                push_key,
-            ));
+        let consts_len = prepared.consts.len();
+        let funcs_len = prepared.func_meta.len();
+        let packed: Vec<Vec<PackedInstr>> = module
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(local_idx, func)| {
+                let cur_proto_id = fn_off + local_idx as u32;
+                let meta = prepared.func_meta[cur_proto_id as usize];
+                lower_function(
+                    func,
+                    cur_proto_id,
+                    meta.is_simple,
+                    meta.init_regs,
+                    funcs_len,
+                    &prepared.str_ids,
+                    consts_len,
+                    length_key,
+                    push_key,
+                )
+            })
+            .collect();
+        place(&mut prepared.packed_code, at.funcs, packed);
+        place(&mut prepared.module.strings, at.strs, module.strings);
+        place(&mut prepared.module.constants, at.consts, module.constants);
+        place(&mut prepared.module.functions, at.funcs, module.functions);
+        if prepared.pure_ctors_initialized {
+            prepared
+                .analyze_pure_ctors_in(at.funcs..at.funcs + funcs_count, heap.well_known.proto_key);
         }
-        self.prepared.module.strings.extend(module.strings);
-        self.prepared.module.constants.extend(module.constants);
-        self.prepared.module.functions.extend(module.functions);
-        if self.prepared.pure_ctors_initialized {
-            self.prepared
-                .analyze_pure_ctors_from(fn_off as usize, heap.well_known.proto_key);
-        }
-        self.prepared.template_cache.resize(
-            self.prepared.module.template_sites.len() + module.template_sites.len(),
-            JsValue::EMPTY,
+        place(
+            &mut prepared.template_cache,
+            at.sites,
+            std::iter::repeat_n(JsValue::EMPTY, sites_count),
         );
-        self.prepared
-            .module
-            .template_sites
-            .extend(module.template_sites);
+        place(
+            &mut prepared.module.template_sites,
+            at.sites,
+            module.template_sites,
+        );
         fn_off
+    }
+
+    /// Appends the module of `eval`, indirect eval or `Function` code, into unused table
+    /// ranges of released eval code when they fit, and returns its entry `proto_id`.
+    /// [`Self::maybe_gc`] releases the code again when nothing references it.
+    fn append_eval_module(&mut self, module: CompiledModule, heap: &mut Heap) -> u32 {
+        // The tables of the module are not heap objects, so a loop that only evaluates code
+        // would never reach the collection threshold. Charge their size to the collector.
+        let code_len: usize = module.functions.iter().map(|f| f.code.len()).sum();
+        heap.charge_gc_growth(
+            EVAL_CODE_GC_WEIGHT
+                * (code_len * (size_of::<Instr>() + size_of::<PackedInstr>())
+                    + module.functions.len() * EVAL_FUNCTION_BYTES
+                    + module.strings.iter().map(String::len).sum::<usize>()
+                    + module.source.len()),
+        );
+        let prepared = &self.prepared;
+        let free = &mut self.eval_free;
+        let source_len = if keeps_source(&module, prepared.module.source.len()) {
+            module.source.len()
+        } else {
+            0
+        };
+        let at = Placement {
+            funcs: free
+                .funcs
+                .alloc(module.functions.len(), prepared.module.functions.len()),
+            strs: free
+                .strs
+                .alloc(module.strings.len(), prepared.str_ids.len()),
+            consts: free
+                .consts
+                .alloc(module.constants.len(), prepared.consts.len()),
+            sites: free.sites.alloc(
+                module.template_sites.len(),
+                prepared.module.template_sites.len(),
+            ),
+            source: free.source.alloc(source_len, prepared.module.source.len()),
+        };
+        let code = EvalCode {
+            funcs: at.funcs..at.funcs + module.functions.len(),
+            strs: at.strs..at.strs + module.strings.len(),
+            consts: at.consts..at.consts + module.constants.len(),
+            sites: at.sites..at.sites + module.template_sites.len(),
+            source: at.source..at.source + source_len,
+        };
+        let idx = self
+            .eval_code
+            .partition_point(|other| other.funcs.start < code.funcs.start);
+        self.eval_code.insert(idx, code);
+        self.append_module_at(module, heap, at)
+    }
+
+    /// Releases the eval code that no closure, generator or running frame references, and
+    /// removes the unused ranges at the end of the tables. Call it right after a collection,
+    /// which has freed the unreachable closures.
+    ///
+    /// The instructions of other code hold indices into the tables, so unused ranges in the
+    /// middle stay as empty entries until the next eval code reuses them.
+    fn release_unused_eval_code(&mut self, heap: &Heap) {
+        if self.eval_code.is_empty() {
+            return;
+        }
+        let mut used = vec![false; self.eval_code.len()];
+        let eval_code = &self.eval_code;
+        let mut mark = |proto_id: u32| {
+            let proto_id = proto_id as usize;
+            let idx = eval_code.partition_point(|code| code.funcs.end <= proto_id);
+            if eval_code
+                .get(idx)
+                .is_some_and(|code| code.funcs.start <= proto_id)
+            {
+                used[idx] = true;
+            }
+        };
+        for frame in &self.frames {
+            mark(frame.proto_id);
+        }
+        heap.for_each_live_proto_id(mark);
+
+        let mut used = used.into_iter();
+        let free = &mut self.eval_free;
+        let prepared = &mut self.prepared;
+        self.eval_code.retain(|code| {
+            if used.next().unwrap_or(true) {
+                return true;
+            }
+            prepared.clear_eval_code(code);
+            free.funcs.add(code.funcs.clone());
+            free.strs.add(code.strs.clone());
+            free.consts.add(code.consts.clone());
+            free.sites.add(code.sites.clone());
+            free.source.add(code.source.clone());
+            false
+        });
+        let mut free = core::mem::take(&mut self.eval_free);
+        self.prepared.trim_free_tables(&mut free);
+        self.eval_free = free;
     }
 
     /// Sets the referrer for dynamic imports in the prepared script and its callbacks.
@@ -7170,6 +7518,7 @@ impl Vm {
             roots.push(JsValue::from_obj_id(oid));
         }
         heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
+        self.release_unused_eval_code(heap);
         // Scrub unused register slots above `regs_top` after sweeping so
         // functions with `needs_reg_init == false` never inherit freed heap
         // handles into a subsequent GC cycle.
@@ -7548,7 +7897,7 @@ impl Vm {
             None => compile_direct_eval_source(heap.get_str(sid), "<eval>", ctx),
         }
         .map_err(|e| JsError::syntax_error(e.message))?;
-        let entry_proto = self.append_module(module, heap);
+        let entry_proto = self.append_eval_module(module, heap);
         self.call_proto(heap, entry_proto, None, this_val, &[], None)
     }
 }
@@ -7578,7 +7927,7 @@ impl JsInvoker for Vm {
         heap.check_execution()?;
         let module =
             compile_source(source, "<eval>").map_err(|e| JsError::syntax_error(e.message))?;
-        let entry_proto = self.append_module(module, heap);
+        let entry_proto = self.append_eval_module(module, heap);
         let global_this = JsValue::from_obj_id(heap.global_obj);
         self.call_proto(heap, entry_proto, None, global_this, &[], None)
     }
@@ -7596,7 +7945,7 @@ impl JsInvoker for Vm {
         heap.check_execution()?;
         let module = compile_direct_eval_source(source, "<eval>", &DirectEvalContext::default())
             .map_err(|e| JsError::syntax_error(e.message))?;
-        let entry_proto = self.append_module(module, heap);
+        let entry_proto = self.append_eval_module(module, heap);
         let global_this = JsValue::from_obj_id(heap.global_obj);
         self.call_proto(heap, entry_proto, None, global_this, &[], None)
     }

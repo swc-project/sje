@@ -10020,6 +10020,78 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         );
     }
 
+    /// Runs `src` with a small collection threshold and returns the output and the number of
+    /// function prototypes that the VM keeps afterwards.
+    fn run_js_gc_functions(src: &str) -> (String, usize) {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.set_gc_threshold(1000);
+        vm.run(&mut heap).unwrap();
+        let functions = vm.prepared().module().functions.len();
+        (heap.captured_output().join("\n"), functions)
+    }
+
+    #[test]
+    fn eval_code_release() {
+        let (out, functions) = run_js_gc_functions(
+            "var s = 0; for (let i = 0; i < 4000; i++) s += eval('1+1'); console.log(s);",
+        );
+        assert_eq!(out, "8000");
+        assert!(functions < 500);
+
+        let (out, functions) = run_js_gc_functions(
+            "var e = eval, s = 0; for (let i = 0; i < 4000; i++) s += e('1+1'); console.log(s);",
+        );
+        assert_eq!(out, "8000");
+        assert!(functions < 500);
+
+        let (out, functions) = run_js_gc_functions(
+            "var s = 0; for (let i = 0; i < 4000; i++) s += new Function('a', 'return a+1')(i); console.log(s);",
+        );
+        assert_eq!(out, "8002000");
+        assert!(functions < 500);
+
+        let (out, functions) = run_js_gc_functions(
+            "var s = 0; for (let i = 0; i < 2000; i++) s += eval('(function(){})();(function(){})();1+1'); console.log(s);",
+        );
+        assert_eq!(out, "4000");
+        assert!(functions < 500);
+    }
+
+    #[test]
+    fn eval_code_reachable_functions() {
+        let (out, _) = run_js_gc_functions(
+            "var fs = []; for (let i = 0; i < 200; i++) fs.push(new Function('a', 'return a+' + i)); for (let i = 0; i < 4000; i++) ({a: [i]}); var ok = true; for (let k = 0; k < 200; k++) if (fs[k](1) !== 1 + k) ok = false; console.log(ok);",
+        );
+        assert_eq!(out, "true");
+
+        let (out, _) = run_js_gc_functions(
+            "var fs = []; for (let i = 0; i < 200; i++) fs.push(new Function('a', 'return a+' + i)); for (let i = 0; i < 4000; i++) ({a: [i]}); console.log(String(fs[7]));",
+        );
+        assert_eq!(out, "function anonymous(a\n) {\nreturn a+7\n}");
+
+        let (out, _) = run_js_gc_functions(
+            "var t = []; for (let i = 0; i < 3; i++) t.push(eval('(function(){ return ((s) => s)`x${1}y` })')()); for (let i = 0; i < 4000; i++) ({a: [i]}); console.log(t.map(x => x[0] + x[1]).join());",
+        );
+        assert_eq!(out, "xy,xy,xy");
+
+        let (out, _) = run_js_gc_functions(
+            "var f = eval('function g() { return h() } function h() { return 7 } g'); for (let i = 0; i < 4000; i++) eval('1'); console.log(f());",
+        );
+        assert_eq!(out, "7");
+    }
+
+    #[test]
+    fn eval_code_reuse_between_reachable_functions() {
+        let (out, functions) = run_js_gc_functions(
+            "var keep = []; var s = 0; for (let i = 0; i < 3000; i++) { s += eval('(function(){ return 1 })()'); if (i % 100 === 0) keep.push(eval('(function(x){ return x + ' + i + ' })')); } var q = 0; for (let i = 0; i < keep.length; i++) q += keep[i](1) - 1 - i * 100; console.log(s + ',' + q + ',' + String(keep[3]));",
+        );
+        assert_eq!(out, "3000,0,function(x){ return x + 300 }");
+        assert!(functions < 1000);
+    }
+
     #[test]
     fn direct_eval_early_errors() {
         fn error_name(src: &str) -> String {
