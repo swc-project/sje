@@ -10393,6 +10393,13 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             ),
             "7"
         );
+
+        assert_eq!(
+            run_js(
+                "function f() { var x = 1; return eval(\"function g() { eval('var x = 2'); return x; } g()\") + ',' + x; } f()"
+            ),
+            "2,1"
+        );
     }
 
     #[test]

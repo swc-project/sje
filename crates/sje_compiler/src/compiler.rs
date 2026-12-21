@@ -13007,9 +13007,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 // The bindings of the main function of eval code are the bindings around its
                 // call: their scope depths are their levels.
                 let (level, own) = if fn_idx == 0 && binding.scope_depth <= self.eval_level_base {
+                    // The imported bindings belong to the function of the outer call, not
+                    // to a function that this code defines.
                     (
                         binding.scope_depth,
-                        self.eval_own_names.iter().any(|n| n == name),
+                        fn_idx == last && self.eval_own_names.iter().any(|n| n == name),
                     )
                 } else {
                     (
