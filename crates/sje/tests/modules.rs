@@ -68,6 +68,13 @@ fn typescript() {
     );
     assert_eq!(out, "field f\nclass A\n");
 
+    let out = run_entry(
+        &dir,
+        "main.ts",
+        "function dec(v: any, ctx: any) { console.log(ctx.kind, ctx.name); return v; } class A { @dec accessor y = 2; } console.log(new A().y);",
+    );
+    assert_eq!(out, "accessor y\n2\n");
+
     let source = "const x: number = 1";
     assert!(sje_compiler::compile_module_source(source, "main.js").is_err());
     assert!(sje_compiler::compile_module_source("const x: = 1", "main.ts").is_err());

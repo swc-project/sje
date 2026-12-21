@@ -75,6 +75,8 @@ pub const DECORATOR_KIND_GETTER: u16 = 2;
 pub const DECORATOR_KIND_SETTER: u16 = 3;
 /// `NewDecoratorContext` kind: a field decorator.
 pub const DECORATOR_KIND_FIELD: u16 = 4;
+/// `NewDecoratorContext` kind: an `accessor` field decorator.
+pub const DECORATOR_KIND_ACCESSOR: u16 = 5;
 /// `NewDecoratorContext` flag: the decorated element is static. It combines with the kind
 /// by bitwise or.
 pub const DECORATOR_FLAG_STATIC: u16 = 0x100;

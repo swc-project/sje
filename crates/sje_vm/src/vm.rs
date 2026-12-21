@@ -8,10 +8,11 @@ use std::{
 };
 
 use sje_compiler::{
-    CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER,
-    DECORATOR_KIND_METHOD, DECORATOR_KIND_SETTER, DirectEvalContext, FN_NAME_PREFIX_GET,
-    FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr, METHOD_KIND_GET, METHOD_KIND_SET,
-    compile_direct_eval_source, compile_module_source, compile_source,
+    CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_ACCESSOR,
+    DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER, DECORATOR_KIND_METHOD, DECORATOR_KIND_SETTER,
+    DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations,
+    Instr, METHOD_KIND_GET, METHOD_KIND_SET, compile_direct_eval_source, compile_module_source,
+    compile_source,
 };
 use sje_runtime::{
     AsyncGenRequest, DynamicImport, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
@@ -7100,6 +7101,7 @@ impl Vm {
                     DECORATOR_KIND_GETTER => DecoratorKind::Getter,
                     DECORATOR_KIND_SETTER => DecoratorKind::Setter,
                     DECORATOR_KIND_FIELD => DecoratorKind::Field,
+                    DECORATOR_KIND_ACCESSOR => DecoratorKind::Accessor,
                     _ => DecoratorKind::Class,
                 };
                 let name_val = self.regs[base + name as usize];
