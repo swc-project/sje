@@ -2746,7 +2746,7 @@ enum Helper {
     DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 75;
+const HELPER_COUNT: usize = 76;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
