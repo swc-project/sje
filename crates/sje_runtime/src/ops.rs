@@ -690,6 +690,18 @@ impl Heap {
         Some(self.get_str(name).to_owned())
     }
 
+    /// Formats an uncaught exception for a host to print.
+    ///
+    /// A thrown value prints as `Uncaught ` followed by its console form, such as
+    /// `Uncaught Error: boom` or `Uncaught 5`. A native runtime error prints as
+    /// `Kind: message`.
+    pub fn format_uncaught(&self, err: &JsError) -> String {
+        match err {
+            JsError::Thrown(val) => format!("Uncaught {}", self.format_console_value(*val, 0)),
+            JsError::Runtime { .. } => err.to_string(),
+        }
+    }
+
     /// Converts a `JsValue` into an interned property key `StrId`.
     #[inline]
     pub fn to_property_key(&mut self, val: JsValue) -> StrId {
