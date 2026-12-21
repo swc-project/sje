@@ -4807,6 +4807,29 @@ mod tests {
     }
 
     #[test]
+    fn regexp_input_cache_with_nested_matches() {
+        let out = run_js(
+            "const u = 'h\\u00e9 w\\u00f6 '.repeat(30000); const re = /\\S+/g; let c = 0, m; while ((m = re.exec(u))) { if (/\\u00f6|\\u00e9/.test(m[0])) c++; }\nc + ',' + re.lastIndex",
+        );
+        assert_eq!(out, "60000,0");
+
+        let out = run_js(
+            "const u = 'h\\u00e9 w\\u00f6 '.repeat(30000); let c = 0; const r = u.replace(/\\S+/g, (w) => { if (/\\u00e9/.test(w)) c++; return '0'; });\nc + ',' + r.length",
+        );
+        assert_eq!(out, "30000,120000");
+
+        let out = run_js(
+            "const u1 = 'h\\u00e9 '.repeat(20000), u2 = u1 + 'x'; const re1 = /\\w+/g, re2 = /\\w+/g; for (let i = 0; i < 10000; i++) { re1.exec(u1); re2.exec(u2); }\nre1.lastIndex + ',' + re2.lastIndex",
+        );
+        assert_eq!(out, "29998,29998");
+
+        let out = run_js(
+            "const u = '\\u{1F600}\\u00e9 '.repeat(20000); const re = /\\S+/gu; let c = 0, m; while ((m = re.exec(u))) { if (/\\u{1F600}/u.test(m[0] + '\\u00f6')) c++; }\nc",
+        );
+        assert_eq!(out, "20000");
+    }
+
+    #[test]
     fn regexp_matching_and_string_methods() {
         let out = run_js(r"(0,eval)('/' + '\udc00' + '/').source === '\udc00'");
         assert_eq!(out, "true");

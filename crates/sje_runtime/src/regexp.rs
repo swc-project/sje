@@ -286,46 +286,77 @@ pub struct RegExpState {
     pub legacy_features: bool,
 }
 
+/// UTF-16 code units, and for `u`/`v` mode the `(u16_offset, code_point)` table, of one
+/// non-ASCII string.
 #[derive(Debug)]
-struct CachedUtf16 {
+struct CachedInput {
     str_id: StrId,
     units: Vec<u16>,
     has_surrogates: bool,
+    unicode: Option<Vec<(u32, u32)>>,
 }
 
-#[derive(Debug)]
-struct CachedUnicode {
-    str_id: StrId,
-    table: Vec<(u32, u32)>,
-}
+/// The largest raw string, in bytes, that goes to the single scratch slot of
+/// [`RegExpInputCache`] instead of the recency list.
+const SMALL_INPUT_BYTES: usize = 1024;
+/// The number of long non-ASCII strings that [`RegExpInputCache`] keeps.
+const LONG_INPUT_SLOTS: usize = 4;
 
-/// Cached UTF-16 code units and `u`/`v`-mode `(u16_offset, code_point)` table for one non-ASCII string.
+/// Cached [`CachedInput`] entries, so that a loop over a long non-ASCII string does not
+/// prepare it again after a RegExp ran on another string.
+///
+/// Short strings share one scratch slot: they are cheap to prepare again, and they must
+/// not push the long string of an enclosing loop out of the cache.
 #[derive(Debug, Default)]
 pub(crate) struct RegExpInputCache {
-    utf16: Option<CachedUtf16>,
-    unicode: Option<CachedUnicode>,
+    scratch: Option<CachedInput>,
+    /// Entries for long strings, least recently used first.
+    long: Vec<CachedInput>,
 }
 
 impl RegExpInputCache {
     /// Clears cached entries whose backing `StrId` slot was swept by GC.
     #[inline]
     pub(crate) fn invalidate_dead(&mut self, strings: &[Option<crate::heap::JsString>]) {
-        if let Some(entry) = &self.utf16
-            && strings
+        let alive = |entry: &CachedInput| {
+            strings
                 .get(entry.str_id.index())
                 .and_then(Option::as_ref)
-                .is_none()
-        {
-            self.utf16 = None;
+                .is_some()
+        };
+        if self.scratch.as_ref().is_some_and(|entry| !alive(entry)) {
+            self.scratch = None;
         }
-        if let Some(entry) = &self.unicode
-            && strings
-                .get(entry.str_id.index())
-                .and_then(Option::as_ref)
-                .is_none()
-        {
-            self.unicode = None;
+        self.long.retain(alive);
+    }
+
+    fn get(&self, str_id: StrId) -> Option<&CachedInput> {
+        self.scratch
+            .as_ref()
+            .filter(|entry| entry.str_id == str_id)
+            .or_else(|| self.long.iter().find(|entry| entry.str_id == str_id))
+    }
+
+    /// Returns the entry for `str_id` and marks it as the most recently used.
+    fn touch(&mut self, str_id: StrId) -> Option<&mut CachedInput> {
+        if self.scratch.as_ref().is_some_and(|e| e.str_id == str_id) {
+            return self.scratch.as_mut();
         }
+        let i = self.long.iter().position(|e| e.str_id == str_id)?;
+        let entry = self.long.remove(i);
+        self.long.push(entry);
+        self.long.last_mut()
+    }
+
+    fn insert(&mut self, entry: CachedInput, long: bool) -> &mut CachedInput {
+        if !long {
+            return self.scratch.insert(entry);
+        }
+        if self.long.len() == LONG_INPUT_SLOTS {
+            self.long.remove(0);
+        }
+        self.long.push(entry);
+        self.long.last_mut().expect("entry just pushed")
     }
 }
 
@@ -386,44 +417,32 @@ fn build_unicode_table(units: &[u16]) -> Vec<(u32, u32)> {
 
 /// Ensures the required non-ASCII lookup table for `input_sid` is cached on `heap`.
 fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool) {
-    if heap.get_string(input_sid).is_ascii() {
+    let js_str = heap.get_string(input_sid);
+    if js_str.is_ascii() {
         return;
     }
-    let has_surrogates = if let Some(entry) = &heap.regexp_input_cache.utf16
-        && entry.str_id == input_sid
-    {
-        entry.has_surrogates
-    } else {
+    let long = js_str.as_str().len() > SMALL_INPUT_BYTES;
+    if heap.regexp_input_cache.touch(input_sid).is_none() {
         let (units, has_surrogates) = match heap.unpaired_units(input_sid) {
             Some(units) => (units.to_vec(), true),
             None => build_utf16_units(heap.get_str(input_sid)),
         };
-        heap.regexp_input_cache.utf16 = Some(CachedUtf16 {
-            str_id: input_sid,
-            units,
-            has_surrogates,
-        });
-        has_surrogates
-    };
-    if need_unicode && has_surrogates {
-        if heap
-            .regexp_input_cache
-            .unicode
-            .as_ref()
-            .is_some_and(|entry| entry.str_id == input_sid)
-        {
-            return;
-        }
-        let utf16 = heap
-            .regexp_input_cache
-            .utf16
-            .as_ref()
-            .expect("utf16 cache populated");
-        let table = build_unicode_table(&utf16.units);
-        heap.regexp_input_cache.unicode = Some(CachedUnicode {
-            str_id: input_sid,
-            table,
-        });
+        heap.regexp_input_cache.insert(
+            CachedInput {
+                str_id: input_sid,
+                units,
+                has_surrogates,
+                unicode: None,
+            },
+            long,
+        );
+    }
+    let entry = heap
+        .regexp_input_cache
+        .touch(input_sid)
+        .expect("input cache populated");
+    if need_unicode && entry.has_surrogates && entry.unicode.is_none() {
+        entry.unicode = Some(build_unicode_table(&entry.units));
     }
 }
 
@@ -443,29 +462,21 @@ fn borrow_heap_input(heap: &Heap, input_sid: StrId, need_unicode: bool) -> Utf16
             u16_len: raw.len(),
         };
     }
-    let utf16 = heap
+    let entry = heap
         .regexp_input_cache
-        .utf16
-        .as_ref()
-        .filter(|entry| entry.str_id == input_sid)
-        .expect("utf16 cache populated");
-    let unicode = if need_unicode && utf16.has_surrogates {
-        let entry = heap
-            .regexp_input_cache
-            .unicode
-            .as_ref()
-            .filter(|entry| entry.str_id == input_sid)
-            .expect("unicode cache populated");
-        Some(entry.table.as_slice())
+        .get(input_sid)
+        .expect("input cache populated");
+    let unicode = if need_unicode && entry.has_surrogates {
+        Some(entry.unicode.as_deref().expect("unicode cache populated"))
     } else {
         None
     };
     Utf16Input {
         raw,
         is_ascii: false,
-        units: Some(utf16.units.as_slice()),
+        units: Some(entry.units.as_slice()),
         unicode,
-        u16_len: utf16.units.len(),
+        u16_len: entry.units.len(),
     }
 }
 
