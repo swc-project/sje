@@ -74,6 +74,25 @@ fn bytecode() {
 }
 
 #[test]
+fn truncated_bytecode() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("truncated_bytecode");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("input.js"), "console.log(42)").unwrap();
+    run_file(&dir, &["compile", "input.js"]);
+    let mut bytes = std::fs::read(dir.join("input.sjec")).unwrap();
+    bytes.pop();
+    std::fs::write(dir.join("input.sjec"), bytes).unwrap();
+
+    let output = Command::new(SJE)
+        .current_dir(&dir)
+        .args(["run", "input.sjec"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
 fn dynamic_imports() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("dynamic_imports");
     let app = root.join("app");
