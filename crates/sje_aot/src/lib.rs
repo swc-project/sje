@@ -40,7 +40,7 @@ use crate::{
 /// host. Use [`emit_target_object_bytes`] for code that must run on other
 /// machines.
 pub fn emit_object_bytes(module: &CompiledModule, name: &str) -> Result<Vec<u8>, String> {
-    emit_object_with_isa(module, name, build_host_isa(true)?)
+    emit_object_with_isa(module, name, None, build_host_isa(true)?)
 }
 
 /// Emits a native object file like [`emit_object_bytes`], with machine code for
@@ -54,19 +54,41 @@ pub fn emit_target_object_bytes(
     name: &str,
     target: &Triple,
 ) -> Result<Vec<u8>, String> {
-    emit_object_with_isa(module, name, build_target_isa(target, true)?)
+    emit_object_with_isa(module, name, None, build_target_isa(target, true)?)
+}
+
+/// Emits a native object file for a script at `script_path`, like
+/// [`emit_object_bytes`] for the host or like [`emit_target_object_bytes`]
+/// for `target`.
+///
+/// The object file stores `script_path`. A program that runs the module with
+/// [`run_linked_module`](sje_aot_rt::run_linked_module) resolves the relative
+/// dynamic imports of the script from this path, as the VM does for a script
+/// that it runs from source. Use an absolute path.
+pub fn emit_script_object_bytes(
+    module: &CompiledModule,
+    name: &str,
+    script_path: &str,
+    target: Option<&Triple>,
+) -> Result<Vec<u8>, String> {
+    let isa = match target {
+        Some(target) => build_target_isa(target, true)?,
+        None => build_host_isa(true)?,
+    };
+    emit_object_with_isa(module, name, Some(script_path), isa)
 }
 
 fn emit_object_with_isa(
     module: &CompiledModule,
     name: &str,
+    script_path: Option<&str>,
     isa: Arc<dyn TargetIsa>,
 ) -> Result<Vec<u8>, String> {
     let obj_builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut obj_module = ObjectModule::new(obj_builder);
     let compiled = compile_to_cranelift_module(module, &mut obj_module)?;
-    define_linked_module(&mut obj_module, module, &compiled)?;
+    define_linked_module(&mut obj_module, module, script_path, &compiled)?;
     let product = obj_module.finish();
     product.emit().map_err(|e| e.to_string())
 }
@@ -79,6 +101,7 @@ fn emit_object_with_isa(
 fn define_linked_module(
     obj: &mut ObjectModule,
     module: &CompiledModule,
+    script_path: Option<&str>,
     compiled: &CompiledCranelift,
 ) -> Result<(), String> {
     let ptr = obj.isa().pointer_bytes() as usize;
@@ -147,12 +170,23 @@ fn define_linked_module(
     }
     obj.define_data(table_id, &data).map_err(map_err)?;
 
+    let referrer_id = script_path
+        .map(|path| {
+            let id = obj.declare_anonymous_data(false, false).map_err(map_err)?;
+            let mut data = DataDescription::new();
+            data.define(path.as_bytes().to_vec().into_boxed_slice());
+            obj.define_data(id, &data).map_err(map_err)?;
+            Ok::<_, String>(id)
+        })
+        .transpose()?;
+
     // `LinkedModule { abi_version: u64, bytecode_ptr, bytecode_len,
-    // native_fns_ptr, native_fns_len, entry }`.
-    let mut desc = vec![0u8; 8 + 5 * ptr];
+    // native_fns_ptr, native_fns_len, entry, referrer_ptr, referrer_len }`.
+    let mut desc = vec![0u8; 8 + 7 * ptr];
     put_u64(&mut desc, 0, AOT_ABI_VERSION);
     put_usize(&mut desc, 8 + ptr, bytecode_len);
     put_usize(&mut desc, 8 + 3 * ptr, plans.len());
+    put_usize(&mut desc, 8 + 6 * ptr, script_path.map_or(0, str::len));
     let desc_id = obj
         .declare_data(LINKED_MODULE_SYMBOL, Linkage::Export, false, false)
         .map_err(map_err)?;
@@ -166,6 +200,10 @@ fn define_linked_module(
     if let Some(entry) = compiled.fn_ids.first().copied().flatten() {
         let func = obj.declare_func_in_data(entry, &mut data);
         data.write_function_addr((8 + 4 * ptr) as u32, func);
+    }
+    if let Some(id) = referrer_id {
+        let referrer_gv = obj.declare_data_in_data(id, &mut data);
+        data.write_data_addr((8 + 5 * ptr) as u32, referrer_gv, 0);
     }
     obj.define_data(desc_id, &data).map_err(map_err)?;
     Ok(())
@@ -193,7 +231,7 @@ mod object_tests {
         assert!(sym.is_global() && !sym.is_undefined());
         let section = file.section_by_index(sym.section_index().unwrap()).unwrap();
         let start = sym.address() - section.address();
-        let len = 8 + 5 * u64::from(file.architecture().address_size().unwrap().bytes());
+        let len = 8 + 7 * u64::from(file.architecture().address_size().unwrap().bytes());
         let data = section.data().unwrap();
         let version = u64::from_le_bytes(data[start as usize..][..8].try_into().unwrap());
         let relocs = section
@@ -260,6 +298,11 @@ mod object_tests {
         assert_eq!(version, AOT_ABI_VERSION);
         assert_eq!(relocs, 3);
         assert!(!has_symbol(&loop_free, "sje_rt_gc_safepoint"));
+
+        let module =
+            compile_source("function add(a, b) { return a + b; }\nadd(1, 2);", "obj.js").unwrap();
+        let script = emit_script_object_bytes(&module, "obj", "/app/main.js", None).unwrap();
+        assert_eq!(linked_module(&script).1, 4);
 
         let for_loop = emit("let last = null; for (let i = 0; i < 10; i++) { last = { a: i }; }");
         assert!(has_symbol(&for_loop, "sje_rt_gc_safepoint"));
@@ -363,7 +406,7 @@ mod object_tests {
         let compiled = compile_to_cranelift_module(&module, &mut obj).unwrap();
         let wrappers: Vec<bool> = compiled.fn_ids.iter().map(Option::is_some).collect();
         let has_native = compiled.has_native.clone();
-        define_linked_module(&mut obj, &module, &compiled).unwrap();
+        define_linked_module(&mut obj, &module, None, &compiled).unwrap();
         let bytes = obj.finish().emit().unwrap();
         let file = object::File::parse(bytes.as_slice()).unwrap();
         let defined_fns = file
@@ -459,6 +502,8 @@ mod tests {
             native_fns_ptr: engine.native_fns.as_ptr(),
             native_fns_len: engine.native_fns.len(),
             entry: engine.entry_ptr.unwrap_or(std::ptr::null()),
+            referrer_ptr: std::ptr::null(),
+            referrer_len: 0,
         };
         // SAFETY: The bytecode, function table and entry all come from the
         // same module. The JIT keeps the host code alive through both calls.
@@ -783,7 +828,7 @@ mod tests {
         let engine = AotEngine::compile(&module).unwrap();
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -794,7 +839,7 @@ mod tests {
         assert_eq!(engine.compiled_count, engine.total_count);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = threshold;
+        heap.set_gc_threshold(threshold);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -841,6 +886,49 @@ mod tests {
         assert_eq!(out, "42");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn object_spread_keeps_live_values() {
+        let churn = "function churn() { let x; for (let i = 0; i < 100; i++) x = { v: [i] }; return x.v[0]; }\n";
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = {{ get g() {{ churn(); return 1; }} }}; const o = {{ ...src }}; return keep.y.length + ':' + typeof o; }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:object");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = new Proxy({{ a: 1 }}, {{ get(t, k) {{ churn(); return 1; }} }}); const o = {{ ...src }}; return keep.y.length + ':' + o.a; }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:1");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = {{ get g() {{ churn(); throw 1; }} }}; try {{ ({{ ...src }}); }} catch (e) {{ return keep.y.length + ':' + e; }} }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:1");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn completion_value_survives_microtask_gc() {
+        let churn = "Promise.resolve().then(() => { for (let i = 0; i < 64; i++) globalThis.sink = { i }; });";
+
+        let (out, heap) = run_all_native_with_gc_threshold(&format!("{churn} [1, 2, 3];"), 8);
+        assert_eq!(out, "1,2,3");
+        assert!(heap.gc_collections > 0);
+
+        let (out, heap) =
+            run_all_native_with_gc_threshold(&format!("{churn} ({{ marker: 1 }});"), 8);
+        assert_eq!(out, "[object Object]");
+        assert!(heap.gc_collections > 0);
     }
 
     #[test]
@@ -1299,7 +1387,7 @@ mod tests {
         assert_all_native(&module, &engine);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = usize::MAX;
+        heap.set_gc_threshold(usize::MAX);
         let capacity = heap.fast_objects.capacity();
         // Leave one slot for the object literal. Boxing the string then grows the slab.
         while heap.fast_objects.len() + 1 < capacity {
@@ -3500,6 +3588,17 @@ mod tests {
         })
     }
 
+    /// Like `run_both_i32_array`, for sources whose entry code is not native.
+    fn run_both_i32_array_function(src: &str) -> (String, String) {
+        run_both_with(src, |module, _| {
+            assert!(codegen::is_i32_array_eligible(
+                module,
+                1,
+                &module.functions[1]
+            ));
+        })
+    }
+
     fn i32_array_ir(src: &str) -> String {
         let module = compile_source(src, "i32_array_ir.js").unwrap();
         codegen::lower_i32_array_ir(&module, 1)
@@ -3659,6 +3758,24 @@ mod tests {
             "function negStep(n, step) { const a = []; for (let i = 0; i < 5; i++) a.push(i + 1); let s = 0; for (let i = 0; i < n; i += step) { s += a[i]; if (i < 0) break; } return s; }\n[negStep(5, 2), negStep(0, -1), String(negStep(5, -1))].join(',');",
         );
         assert_eq!(vm, "9,0,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\nvar hits = 0; Array.prototype.push = function(x) { hits++; return 7; };\n[fill(5), hits].join(',');",
+        );
+        assert_eq!(vm, "0,5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\ndelete Array.prototype.push;\nlet err = ''; try { fill(5); } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(vm, "TypeError");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\nconst before = fill(5); Array.prototype.extra = 1; const after = fill(6); Array.prototype.push = function(x) { return 7; };\n[before, after, fill(7)].join(',');",
+        );
+        assert_eq!(vm, "5,6,0");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_i32_array(
@@ -3832,7 +3949,7 @@ mod tests {
         let (vm, aot) = run_both(
             "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nlet sets = 0;\nPoint.prototype = new Proxy({}, { set(t, k, v) { sets++; return true; } });\nconst p2 = new Point(3, 4);\n[p1.x, p2.x, p2.y, sets].join(',');",
         );
-        assert_eq!(vm, "1,3,4,0");
+        assert_eq!(vm, "1,,,2");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
@@ -4102,8 +4219,20 @@ mod tests {
         let (vm, aot) = run_both_native(
             "function doPush(target, x) { return target.push(x); }\nArray.prototype.push = function(x) { this.last = x; return 200 + x; };\nconst protoObj = Object.create(Array.prototype); const arr = [1];\n[doPush(protoObj, 5), protoObj.last, doPush(arr, 8), arr.length].join(',');",
         );
+        assert_eq!(vm, "205,5,208,1");
         assert_eq!(vm, aot);
-        assert!(vm.starts_with("205,5,"));
+
+        let (vm, aot) = run_both(
+            "function doPush(target, x) { return target.push(x); }\ndelete Array.prototype.push;\nconst a = [];\nlet err = ''; try { doPush(a, 1); } catch (e) { err = e.name; }\n[err, a.length].join(',');",
+        );
+        assert_eq!(vm, "TypeError,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function doPush(target, x) { return target.push(x); }\nconst a = [1]; Object.setPrototypeOf(a, { push(x) { return 77; } });\n[doPush(a, 2), a.length].join(',');",
+        );
+        assert_eq!(vm, "77,1");
+        assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
             "function doPush(target, x) { return target.push(x); }\nconst arr = [1]; arr.push = function(x) { return 300 + x; };\nconst obj = { push(x) { return 400 + x; } };\n[doPush(arr, 2), arr.length, doPush(obj, 3)].join(',');",

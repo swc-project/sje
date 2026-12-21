@@ -29,7 +29,7 @@ impl Heap {
             .set_exotic(ExoticObject::PrimitiveWrapper(prim));
         self.sync_object_view(oid);
         if let Some(sid) = prim.as_str_id() {
-            let len = from_usize_len(self.get_string(sid).utf16_len());
+            let len = from_usize_len(self.string_utf16_len(sid));
             let key = PropKey::Str(self.well_known.length);
             let _ = self.object_define_own_property(
                 oid,
@@ -140,7 +140,7 @@ impl Heap {
         match obj.exotic() {
             Some(ExoticObject::PrimitiveWrapper(prim)) => {
                 let sid = prim.as_str_id()?;
-                Some((sid, self.get_string(sid).utf16_len()))
+                Some((sid, self.string_utf16_len(sid)))
             }
             _ => None,
         }

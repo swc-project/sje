@@ -5,10 +5,11 @@ pub mod ir;
 pub mod liveness;
 pub mod optimizer;
 pub mod serialize;
+mod validate;
 
 pub use compiler::{
-    CompileError, compile_direct_eval_source, compile_eval_utf16, compile_module_source,
-    compile_source,
+    CompileError, SourceLocation, compile_direct_eval_source, compile_eval_utf16,
+    compile_module_source, compile_source,
 };
 pub use ir::{
     CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_CLASS, DECORATOR_KIND_FIELD,

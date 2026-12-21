@@ -775,7 +775,9 @@ impl Heap {
         // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
         // remain valid while allocating the destination string.
         unsafe {
-            self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(a_ptr, a_len, b_ptr, b_len, is_ascii)
+            self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(
+                sa_id, a_ptr, a_len, b_ptr, b_len, is_ascii,
+            )
         }
     }
 
@@ -1407,6 +1409,10 @@ impl Heap {
         let mut is_own = true;
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
+            if !is_own && obj.has_exotic() && self.is_proxy_obj(oid) {
+                // An inherited property of a Proxy prototype is read by its `[[Get]]`.
+                return self.proxy_get(invoker, oid, pkey, receiver);
+            }
             if obj.has_exotic()
                 && let Some(cell) = self.mapped_argument_cell(oid, pkey)
             {
@@ -1813,7 +1819,7 @@ impl Heap {
 
         if let Some(sid) = target.as_str_id() {
             if key == self.well_known.length {
-                let len = self.get_string(sid).utf16_len();
+                let len = self.string_utf16_len(sid);
                 return Ok(from_usize_len(len));
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
@@ -1950,11 +1956,8 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
                 return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
-            if key == self.well_known.size {
-                return Ok(from_usize_len(self.get_map(mid).len));
-            }
-            if let Some(&method) = self.map_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.map_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1974,11 +1977,8 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
                 return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
-            if key == self.well_known.size {
-                return Ok(from_usize_len(self.get_set(sid).len));
-            }
-            if let Some(&method) = self.set_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.set_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -2214,6 +2214,10 @@ impl Heap {
         } else {
             let mut proto = self.get_object(obj_id).prototype;
             while let Some(pid) = proto.as_obj_id() {
+                if self.is_proxy_obj(pid) {
+                    // A Proxy prototype handles the write with its `[[Set]]`.
+                    return self.ordinary_set(invoker, proto, pkey, value, receiver);
+                }
                 proto = self.get_object(pid).prototype;
             }
             if !proto.is_null() {
@@ -2395,6 +2399,17 @@ impl Heap {
         }
 
         if let Some(mid) = target.as_map_id() {
+            let extra = self.get_map(mid).extra_props;
+            if let Some(done) = self.set_inherited_collection_prop(
+                invoker,
+                extra,
+                self.protos.map_proto,
+                target,
+                pkey,
+                value,
+            )? {
+                return Ok(done);
+            }
             let extra = match self.get_map(mid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2407,6 +2422,17 @@ impl Heap {
         }
 
         if let Some(sid) = target.as_set_id() {
+            let extra = self.get_set(sid).extra_props;
+            if let Some(done) = self.set_inherited_collection_prop(
+                invoker,
+                extra,
+                self.protos.set_proto,
+                target,
+                pkey,
+                value,
+            )? {
+                return Ok(done);
+            }
             let extra = match self.get_set(sid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2460,7 +2486,7 @@ impl Heap {
             if let PropKey::Str(key) = pkey
                 && (key == self.well_known.length
                     || crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
-                        .is_some_and(|idx| idx < self.get_string(sid).utf16_len()))
+                        .is_some_and(|idx| idx < self.string_utf16_len(sid)))
             {
                 // The `length` and index properties of a string are not writable.
                 return Ok(false);
@@ -2478,6 +2504,47 @@ impl Heap {
             return Ok(false);
         };
         self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, target)
+    }
+
+    /// Applies an inherited setter or non-writable data property for a write of `pkey`
+    /// to the `Map` or `Set` `receiver`, whose ordinary own properties are in `extra`.
+    /// A collection without a prototype override inherits from `proto`, but `extra`
+    /// inherits from `Object.prototype`. For example, `map.size = 1` must respect the
+    /// setter-less `Map.prototype.size` accessor. Returns the result of the write when it
+    /// is done here, and `None` when the caller must write an own property.
+    fn set_inherited_collection_prop(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        extra: Option<ObjId>,
+        proto: ObjId,
+        receiver: JsValue,
+        pkey: PropKey,
+        value: JsValue,
+    ) -> JsResult<Option<bool>> {
+        if self.collection_proto_override(extra).is_some()
+            || extra.is_some_and(|extra| self.get_own_prop_attrs(extra, pkey).is_some())
+        {
+            return Ok(None);
+        }
+        let mut cur = Some(proto);
+        let mut may_intercept = false;
+        while let Some(pid) = cur {
+            let obj = self.get_object(pid);
+            if obj.may_intercept_proto_set_of(pkey) {
+                may_intercept = true;
+                break;
+            }
+            if !obj.prototype.is_object() && !obj.prototype.is_null() {
+                may_intercept = true;
+                break;
+            }
+            cur = obj.prototype.as_obj_id();
+        }
+        if !may_intercept {
+            return Ok(None);
+        }
+        self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, receiver)
+            .map(Some)
     }
 
     /// Reads `pkey` from `proto`, the prototype override of a function or collection.
@@ -2893,9 +2960,6 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
                 return self.has_inherited_prop(invoker, proto, key);
             }
-            if key_id == self.well_known.size || self.map_methods.contains_key(&key_id) {
-                return Ok(true);
-            }
             return Ok(self.has_object_prop(self.protos.map_proto, key_id));
         }
         if let Some(sid) = target.as_set_id() {
@@ -2906,9 +2970,6 @@ impl Heap {
             }
             if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
                 return self.has_inherited_prop(invoker, proto, key);
-            }
-            if key_id == self.well_known.size || self.set_methods.contains_key(&key_id) {
-                return Ok(true);
             }
             return Ok(self.has_object_prop(self.protos.set_proto, key_id));
         }
@@ -2981,6 +3042,9 @@ impl Heap {
                 }
                 return self.has_property_invoker(invoker, proto, self.prop_key_to_js(key));
             };
+            if self.is_proxy_obj(next) {
+                return self.proxy_has(invoker, next, key);
+            }
             oid = next;
         }
     }
@@ -3177,7 +3241,7 @@ impl Heap {
             // The `length` and index properties of a string are not configurable.
             return key_id != self.well_known.length
                 && !crate::proxy_reflect::parse_canonical_array_index(self.get_str(key_id))
-                    .is_some_and(|idx| idx < self.get_string(sid).utf16_len());
+                    .is_some_and(|idx| idx < self.string_utf16_len(sid));
         }
         true
     }
@@ -3213,38 +3277,6 @@ impl Heap {
         }
         // `%Function.prototype%[@@hasInstance]` runs `OrdinaryHasInstance`.
         self.ordinary_has_instance(invoker, lhs, rhs)
-    }
-
-    /// Disposes a `using` resource by invoking its `[Symbol.dispose]` (or `[Symbol.asyncDispose]`) method.
-    pub fn dispose_resource(
-        &mut self,
-        invoker: &mut dyn JsInvoker,
-        resource: JsValue,
-        is_async: bool,
-    ) -> JsResult<()> {
-        if resource.is_nullish() {
-            return Ok(());
-        }
-        if !resource.is_object_like() {
-            return Err(JsError::type_error("Cannot dispose a non-object resource"));
-        }
-        let sym = if is_async {
-            self.well_known_symbols.async_dispose
-        } else {
-            self.well_known_symbols.dispose
-        };
-        let mut method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sym))?;
-        if is_async && method.is_nullish() {
-            let sync_sym = self.well_known_symbols.dispose;
-            method = self.get_prop_key_invoker(invoker, resource, PropKey::Sym(sync_sym))?;
-        }
-        if !self.is_callable_val(method) {
-            return Err(JsError::type_error(
-                "Object is not disposable (missing Symbol.dispose method)",
-            ));
-        }
-        invoker.invoke(self, method, resource, &[])?;
-        Ok(())
     }
 
     /// Evaluates `lhs instanceof rhs`.
@@ -3362,7 +3394,7 @@ impl Heap {
         }
         let unit = match self.unpaired_units(sid) {
             Some(units) => units.get(idx).copied(),
-            None => s.as_str().encode_utf16().nth(idx),
+            None => self.string_code_unit_at(sid, idx),
         };
         match unit {
             Some(u) => JsValue::from_str_id(self.alloc_utf16(&[u])),
