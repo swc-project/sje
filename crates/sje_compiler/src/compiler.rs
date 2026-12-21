@@ -17,7 +17,7 @@ use crate::{
         FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
         METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL,
         MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport,
-        ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
+        ModuleLocalExport, ModuleRecord, ReturnHandler, SourceRange, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -440,6 +440,9 @@ fn compile_with_source_type(
             let fast_result: Option<CompiledModule> = parsed.ast.with(|ast| {
                 let total_fn_count = fast_prefilter_script(ast)?;
                 let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
+                if !typescript {
+                    ctx.set_source(source);
+                }
                 ctx.set_eval_context(eval_ctx, unpaired);
                 ctx.compile_program(ast.root_program())
                     .ok()
@@ -469,6 +472,9 @@ fn compile_with_source_type(
         parsed.ast.with(|ast| {
             let mut ctx =
                 ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
+            if !typescript {
+                ctx.set_source(source);
+            }
             ctx.set_eval_context(eval_ctx, unpaired);
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
@@ -1630,6 +1636,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             ic_count: self.ic_count,
             handlers: self.handlers,
             return_handlers: self.return_handlers,
+            source: Default::default(),
             code: self.code,
         }
     }
@@ -1655,6 +1662,7 @@ fn placeholder_proto() -> FunctionProto {
         ic_count: 0,
         handlers: Vec::new(),
         return_handlers: Vec::new(),
+        source: Default::default(),
         code: Vec::new(),
     }
 }
@@ -2022,6 +2030,9 @@ struct ModuleCompiler<'a, 's, B> {
     active_withs: u32,
     /// Lazily allocated state for modules, private fields, template sites, TDZ, and `with`.
     cold: Option<Box<ColdModuleState<'a>>>,
+    /// Source text that the spans of the AST index into, or `""` when the module keeps no
+    /// source text (see [`CompiledModule::source`]).
+    source: &'a str,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -2055,6 +2066,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             local_var_env: false,
             active_withs: 0,
             cold: None,
+            source: "",
         }
     }
 
@@ -2104,6 +2116,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             local_var_env: false,
             active_withs: 0,
             cold: None,
+            source: "",
         }
     }
 
@@ -2453,12 +2466,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             None => (ModuleRecord::default(), Vec::new(), Vec::new()),
         };
         CompiledModule {
+            source: self.source.to_owned(),
             module_record,
             strings: self.strings.into_iter().map(Cow::into_owned).collect(),
             constants: self.constants,
             functions: self.functions,
             template_sites,
             module_deps,
+        }
+    }
+
+    /// Records the source text for `Function.prototype.toString`.
+    fn set_source(&mut self, source: &'a str) {
+        self.source = source;
+    }
+
+    /// Records that the source text of the function `proto_id` is the range `span`.
+    fn set_function_source(&mut self, proto_id: u32, span: Span) {
+        if !self.source.is_empty() {
+            self.functions[proto_id as usize].source = SourceRange {
+                start: span.start,
+                end: span.end,
+            };
         }
     }
 
@@ -6879,6 +6908,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             is_generator,
             is_async,
         )?;
+        self.set_function_source(proto_id, self.ast.span(func.node_id()));
         Ok(proto_id)
     }
 
@@ -6922,6 +6952,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.compile_callable_body_expr(proto_id, name_str, params, expr, true, is_async)?;
             }
         }
+        self.set_function_source(proto_id, self.ast.span(arrow.node_id()));
         Ok(proto_id)
     }
 
@@ -8350,6 +8381,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.functions.push(fb.finish());
             id
         };
+        // The constructor function has the source text of the whole class.
+        self.set_function_source(ctor_proto_id, self.ast.span(cls.node_id()));
 
         // The class evaluation creates each instance private method or accessor function
         // once, and every instance shares it (ECMA-262 ClassDefinitionEvaluation). The
@@ -8476,6 +8509,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let mname = self.method_fn_name(*md);
             let mproto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
             self.functions[mproto as usize].is_method = true;
+            self.set_function_source(mproto, self.method_source_span(*md));
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -8528,6 +8562,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let method_proto =
                 self.compile_function_into(md.value(self.ast), None, false, mname)?;
             self.functions[method_proto as usize].is_method = true;
+            self.set_function_source(method_proto, self.method_source_span(md));
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -8553,6 +8588,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             let method_proto =
                 self.compile_function_into(md.value(self.ast), None, false, mname)?;
             self.functions[method_proto as usize].is_method = true;
+            self.set_function_source(method_proto, self.method_source_span(md));
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -11660,7 +11696,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     };
                     self.compile_named_expr_into(val_expr, val_reg, fn_name)?;
                     if p.method(self.ast) || kind != PropertyKind::Init {
-                        self.mark_closure_method(val_reg);
+                        self.mark_closure_method(val_reg, self.ast.span(p.node_id()));
                     }
                     // A method, getter, or setter uses the object as its [[HomeObject]], so that
                     // `super` in its body refers to the prototype of the object. Only a function
@@ -11723,15 +11759,42 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Marks the function of the closure that the current function last created in `reg`
-    /// as a method, getter, or setter of an object literal.
-    fn mark_closure_method(&mut self, reg: u16) {
+    /// as a method, getter, or setter of an object literal. The source text of the function
+    /// is the property `span`.
+    fn mark_closure_method(&mut self, reg: u16, span: Span) {
         let proto_id = self.cur().code.iter().rev().find_map(|instr| match *instr {
             Instr::MakeClosure { dst, proto_id } if dst == reg => Some(proto_id),
             _ => None,
         });
         if let Some(proto_id) = proto_id {
             self.functions[proto_id as usize].is_method = true;
+            self.set_function_source(proto_id, span);
         }
+    }
+
+    /// Returns the source range of the method, getter, or setter `md`. Its source text omits
+    /// the `static` keyword (ECMA-262 MethodDefinition).
+    fn method_source_span(&self, md: MethodDefinition<B>) -> Span {
+        let span = self.ast.span(md.node_id());
+        if !md.r#static(self.ast) {
+            return span;
+        }
+        let Some(text) = self.source.get(span.start as usize..span.end as usize) else {
+            return span;
+        };
+        let mut rest = text.strip_prefix("static").unwrap_or(text);
+        loop {
+            let trimmed = rest.trim_start();
+            rest = if let Some(comment) = trimmed.strip_prefix("//") {
+                comment.trim_start_matches(|c| !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            } else if let Some(comment) = trimmed.strip_prefix("/*") {
+                comment.split_once("*/").map_or("", |(_, tail)| tail)
+            } else {
+                rest = trimmed;
+                break;
+            };
+        }
+        Span::new(span.end - rest.len() as u32, span.end)
     }
 
     /// Returns `true` if the closure that the current function last created in `reg` uses a
@@ -12029,6 +12092,75 @@ mod tests {
             ConstKey::from_const(&ConstValue::Float(-0.0)),
             ConstKey::from_const(&ConstValue::Float(-0.0))
         );
+    }
+
+    #[test]
+    fn function_source_text() {
+        fn sources(src: &str) -> Vec<&str> {
+            let module = compile_source(src, "source.js").unwrap();
+            assert_eq!(module.source, src);
+            let mut texts: Vec<_> = module
+                .functions
+                .iter()
+                .filter(|f| !f.source.is_empty())
+                .map(|f| (f.source.start as usize, f.source.end as usize))
+                .collect();
+            texts.sort();
+            texts.into_iter().map(|(s, e)| &src[s..e]).collect()
+        }
+
+        assert_eq!(
+            sources("function f(a) { return a; }"),
+            ["function f(a) { return a; }"]
+        );
+
+        assert_eq!(sources("(async (a) => a);"), ["async (a) => a"]);
+
+        assert_eq!(sources("({ async *m() {} });"), ["async *m() {}"]);
+
+        assert_eq!(
+            sources("({ get [k]() { return 1; } });"),
+            ["get [k]() { return 1; }"]
+        );
+
+        assert_eq!(
+            sources("class A { m() {} }"),
+            ["class A { m() {} }", "m() {}"]
+        );
+
+        assert_eq!(
+            sources("class A { static s() {} }"),
+            ["class A { static s() {} }", "s() {}"]
+        );
+
+        assert_eq!(
+            sources("class A { static /* c */ async s() {} }"),
+            ["class A { static /* c */ async s() {} }", "async s() {}"]
+        );
+
+        assert_eq!(
+            sources("class A { static static() {} }"),
+            ["class A { static static() {} }", "static() {}"]
+        );
+
+        assert_eq!(sources("class A extends B {}"), ["class A extends B {}"]);
+
+        assert_eq!(
+            sources("function f() { return () => 1; }"),
+            ["function f() { return () => 1; }", "() => 1"]
+        );
+
+        assert_eq!(
+            sources("function f() { return 'é'; }"),
+            ["function f() { return 'é'; }"]
+        );
+    }
+
+    #[test]
+    fn typescript_keeps_no_source_text() {
+        let module = compile_module_source("function f(a: number) { return a; }", "m.ts").unwrap();
+        assert!(module.source.is_empty());
+        assert!(module.functions.iter().all(|f| f.source.is_empty()));
     }
 
     #[test]
@@ -12355,6 +12487,7 @@ mod tests {
                 let raw_ast = unsafe { parsed.ast.ast() };
                 parsed.ast.with(|ast| {
                     let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false, false);
+                    ctx.set_source(source);
                     ctx.compile_program(ast.root_program())
                         .map_err(CompileFailure::into_error)?;
                     Ok(ctx.finish())

@@ -50,6 +50,12 @@ pub trait JsInvoker {
         None
     }
 
+    /// Returns the source text of the function that the closure `fid` runs, or `None` when the
+    /// engine does not keep it.
+    fn closure_source_text(&self, _heap: &Heap, _fid: FuncId) -> Option<String> {
+        None
+    }
+
     fn eval_source(&mut self, _heap: &mut Heap, _source: &str) -> JsResult<JsValue> {
         Err(crate::JsError::error(
             "dynamic evaluation is not available without an active VM",
