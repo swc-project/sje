@@ -136,6 +136,14 @@ pub enum Instr {
         dst: u16,
         name: u32,
     } = 181,
+    /// Evaluates the declaration of the global lexical binding `name` (`let`, `const`, or
+    /// `class` in a script): stores `src` in the binding and so ends its temporal dead zone.
+    /// An assignment to the binding uses `SetGlobal`, which throws a `ReferenceError` while
+    /// the binding is uninitialized.
+    InitGlobal {
+        name: u32,
+        src: u16,
+    } = 182,
     GetUpval {
         dst: u16,
         idx: u16,
@@ -596,6 +604,18 @@ pub enum Instr {
         objs: u16,
         count: u16,
     } = 94,
+    /// `dst` = the record of the resource of a `using` (or `await using`) declaration whose
+    /// value is `src`: checks the value, reads its dispose method once
+    /// (ECMA-262 `AddDisposableResource`), and throws a `TypeError` when the value is not
+    /// disposable. `dst` is `undefined` for a `null` or `undefined` value.
+    AddDisposable {
+        dst: u16,
+        src: u16,
+        is_async: bool,
+    } = 122,
+    /// Disposes the resource of the record in `reg`. It calls the dispose method that
+    /// `AddDisposable` read. When `is_async` is true, it also awaits the result like `Await`,
+    /// which writes the result to `reg`.
     Dispose {
         reg: u16,
         is_async: bool,

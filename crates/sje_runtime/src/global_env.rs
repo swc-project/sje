@@ -172,8 +172,8 @@ impl Heap {
     }
 
     /// Assigns `value` to the global binding `key` (ECMA-262 PutValue and SetMutableBinding of
-    /// the global environment) from code that is strict mode code when `strict` is set. Also
-    /// initializes a global lexical binding whose declaration runs.
+    /// the global environment) from code that is strict mode code when `strict` is set. Throws
+    /// a `ReferenceError` for a global lexical binding that its declaration has not initialized.
     ///
     /// Creates a property of the global object when no global binding has the name, except in
     /// strict mode code, which throws a `ReferenceError`. A failed `[[Set]]` on the global
@@ -189,7 +189,10 @@ impl Heap {
             return Ok(());
         }
         if let Some(binding) = self.global_lexicals.get_mut(&key) {
-            if binding.value != JsValue::EMPTY && !binding.mutable {
+            if binding.value == JsValue::EMPTY {
+                return Err(self.uninitialized_global_error(key));
+            }
+            if !binding.mutable {
                 return Err(JsError::type_error("Assignment to constant variable."));
             }
             binding.value = value;
@@ -207,6 +210,24 @@ impl Heap {
             return Err(self.failed_assignment_error(PropKey::Str(key)));
         }
         Ok(())
+    }
+
+    /// Initializes the global lexical binding `key` when its declaration runs (ECMA-262
+    /// InitializeBinding of the global environment), even when the binding is a constant. For
+    /// any other global binding, assigns `value` like [`Self::set_global_binding`].
+    pub fn init_global_binding(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        key: StrId,
+        value: JsValue,
+        strict: bool,
+    ) -> JsResult<()> {
+        if let Some(binding) = self.global_lexicals.get_mut(&key) {
+            binding.value = value;
+            self.bump_globals_version();
+            return Ok(());
+        }
+        self.set_global_binding(invoker, key, value, strict)
     }
 
     /// Deletes the global binding `key` (ECMA-262 DeleteBinding of the global environment)
