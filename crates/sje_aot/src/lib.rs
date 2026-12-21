@@ -2172,6 +2172,62 @@ mod tests {
     }
 
     #[test]
+    fn replaced_global_function_binding() {
+        let (vm, aot) = run_both(
+            "function f() { return 1; } globalThis.f = function () { return 2; }; console.log(f());",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function g() { return 'g1'; } var g = function () { return 'g2'; }; console.log(g());",
+        );
+        assert_eq!(vm, "g2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function log(x) { return 'real:' + x; } function work() { return log('a'); } globalThis.log = function (x) { return 'mock:' + x; }; console.log(work());",
+        );
+        assert_eq!(vm, "mock:a");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function f() { return 1; } var s = 0; for (var i = 0; i < 3; i++) s += f(); globalThis.f = function () { return 2; }; for (i = 0; i < 3; i++) s += f(); console.log(s);",
+        );
+        assert_eq!(vm, "9");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function f(a) { return a * 100; } globalThis.f = function (a) { return a; }; console.log(f(5, 6));",
+        );
+        assert_eq!(vm, "5");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } globalThis.fib = function (n) { return 7; }; console.log(fib(5));",
+        );
+        assert_eq!(vm, "7");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } var old = fib; globalThis.fib = function (n) { return 1; }; console.log(old(5));",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function f() { return 1; } function g() { return f(); } console.log(g() + g());",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) =
+            run_both("function f() { return 1; } f = function () { return 2; }; console.log(f());");
+        assert_eq!(vm, "2");
+        assert_eq!(aot, vm);
+    }
+
+    #[test]
     fn pure_i32_wrapper_deopt_parity() {
         let (vm, aot) = run_both_pure_i32(
             "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nfib(5.5);",

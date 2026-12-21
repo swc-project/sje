@@ -255,6 +255,7 @@ pub unsafe fn execute_native(
         native_stack_bytes: 0,
         global_cache_ptr,
         globals_version_ptr,
+        known_guard_ptr: vm.prepared().known_guard_ptr(),
         proto_set_version_ptr,
         for_in_initial_state_ptr,
         pure_ctor_mru: PureCtorMruCache::EMPTY,

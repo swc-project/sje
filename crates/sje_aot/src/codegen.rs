@@ -2747,9 +2747,11 @@ enum Helper {
     DirectEval,
     CoerceThis,
     DeclareGlobals,
+    CallKnownByName,
+    KnownBound,
 }
 
-const HELPER_COUNT: usize = 76;
+const HELPER_COUNT: usize = 78;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2997,6 +2999,12 @@ impl HelperTable {
                 &[ptr_ty, i32t, ptr_ty, i32t],
                 Some(i64t),
             ),
+            Helper::CallKnownByName => (
+                "sje_rt_call_known_by_name",
+                &[ptr_ty, i32t, ptr_ty, i32t],
+                Some(i64t),
+            ),
+            Helper::KnownBound => ("sje_rt_known_bound", &[ptr_ty, i32t], Some(i32t)),
             Helper::CallSpread => (
                 "sje_rt_call_spread",
                 &[ptr_ty, i64t, i64t, i64t],
@@ -5868,6 +5876,23 @@ fn lower_pure_i32_wrapper(
     entry_params[..params_slice.len()].copy_from_slice(params_slice);
     let ctx_val = entry_params[0];
 
+    // A self-call by name inside the twin runs the twin again, which is right only while
+    // the global binding still holds this function. The VM re-checks it at each call.
+    if pure_i32_has_self_call(proto) {
+        let known_bound_id = helpers.get_or_declare(cl_module, Helper::KnownBound)?;
+        let known_bound = cl_module.declare_func_in_func(known_bound_id, b.func);
+        let args_blk = b.create_block();
+        emit_known_bound_guard(
+            &mut b,
+            known_bound,
+            ctx_val,
+            ptr_ty,
+            proto_id,
+            args_blk,
+            fallback_blk,
+        );
+        b.switch_to_block(args_blk);
+    }
     let mut all_int = emit_is_i32(&mut b, entry_params[2]);
     for i in 1..proto.arity as usize {
         let ok = emit_is_i32(&mut b, entry_params[2 + i]);
@@ -10716,6 +10741,36 @@ fn lower_function(
                     emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, ready)?;
                     b.switch_to_block(ready);
                 }
+                // The global binding of the function name can change at run time, so the
+                // direct paths below run only while it still holds the function.
+                let bound_blk = b.create_block();
+                let unbound_blk = b.create_block();
+                let done_blk = b.create_block();
+                b.set_cold_block(unbound_blk);
+                let known_bound = refs.helper(b.func, Helper::KnownBound)?;
+                emit_known_bound_guard(
+                    &mut b,
+                    known_bound,
+                    ctx_val,
+                    ptr_ty,
+                    target_proto,
+                    bound_blk,
+                    unbound_blk,
+                );
+                b.switch_to_block(unbound_blk);
+                {
+                    let h = refs.helper(b.func, Helper::CallKnownByName)?;
+                    let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                    let pid = b.ins().iconst(types::I32, target_proto as i64);
+                    let cnt = b.ins().iconst(types::I32, argc as i64);
+                    roots.spill(&mut b);
+                    let call = b.ins().call(h, &[ctx_val, pid, ptr, cnt]);
+                    let res = b.inst_results(call)[0];
+                    emit_exc_check(&mut b, res, &mut exc_block);
+                    b.def_var(vars[dst as usize], res);
+                    b.ins().jump(done_blk, &[]);
+                }
+                b.switch_to_block(bound_blk);
                 let target_proto_fn = &compiled.functions[target_proto as usize];
                 let target_arity = target_proto_fn.arity;
                 if target_proto_fn.upvalues.is_empty()
@@ -10784,6 +10839,8 @@ fn lower_function(
                     emit_exc_check(&mut b, res, &mut exc_block);
                     b.def_var(vars[dst as usize], res);
                 }
+                b.ins().jump(done_blk, &[]);
+                b.switch_to_block(done_blk);
             }
             Instr::Call {
                 dst,
@@ -13324,6 +13381,51 @@ fn local_arg_known_val(
         }
     }
     KnownVal::Any
+}
+
+/// Branches to `bound_blk` while the global binding of the name of the top-level function
+/// `proto_id` holds that function, and otherwise to `unbound_blk`. The binding is checked
+/// only when the global version differs from the version that the last check recorded.
+fn emit_known_bound_guard(
+    b: &mut FunctionBuilder<'_>,
+    known_bound: FuncRef,
+    ctx_val: Value,
+    ptr_ty: types::Type,
+    proto_id: u32,
+    bound_blk: Block,
+    unbound_blk: Block,
+) {
+    let check_blk = b.create_block();
+    b.set_cold_block(check_blk);
+    let ver_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx_val,
+        core::mem::offset_of!(AotContext, globals_version_ptr) as i32,
+    );
+    let ver = b
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), ver_ptr, 0);
+    let guard_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx_val,
+        core::mem::offset_of!(AotContext, known_guard_ptr) as i32,
+    );
+    let guard = b.ins().load(
+        types::I64,
+        MachMemFlags::trusted(),
+        guard_ptr,
+        (proto_id as i32) * 8,
+    );
+    let same = b.ins().icmp(IntCC::Equal, ver, guard);
+    b.ins().brif(same, bound_blk, &[], check_blk, &[]);
+
+    b.switch_to_block(check_blk);
+    let pid = b.ins().iconst(types::I32, i64::from(proto_id));
+    let call = b.ins().call(known_bound, &[ctx_val, pid]);
+    let bound = b.inst_results(call)[0];
+    b.ins().brif(bound, bound_blk, &[], unbound_blk, &[]);
 }
 
 /// Emits an inline direct call to an unboxed twin at a single-site
