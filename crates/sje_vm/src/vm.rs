@@ -3786,15 +3786,12 @@ impl Vm {
                         OP_ADD => {
                             let a = regs[instr.b() as usize];
                             let b = regs[instr.c() as usize];
+                            // Keep integer accumulators on the first branch. For two doubles,
+                            // skip the per-operand integer conversions in the mixed-number path.
                             if a.is_i32() && b.is_i32() {
-                                regs[instr.a() as usize] =
-                                    match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
-                                        Some(s) => JsValue::from_i32(s),
-                                        None => JsValue::from_f64(
-                                            (a.as_i32_unchecked() as f64)
-                                                + (b.as_i32_unchecked() as f64),
-                                        ),
-                                    };
+                                regs[instr.a() as usize] = a.add_numbers(b);
+                            } else if let (Some(x), Some(y)) = (a.as_f64_only(), b.as_f64_only()) {
+                                regs[instr.a() as usize] = JsValue::from_f64(x + y);
                             } else if a.is_number() && b.is_number() {
                                 regs[instr.a() as usize] = a.add_numbers(b);
                             } else if let Some(res) = vm_add_str_fast(heap, a, b) {
@@ -3825,15 +3822,8 @@ impl Vm {
                         OP_SUB => {
                             let a = regs[instr.b() as usize];
                             let b = regs[instr.c() as usize];
-                            if a.is_i32() && b.is_i32() {
-                                regs[instr.a() as usize] =
-                                    match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
-                                        Some(d) => JsValue::from_i32(d),
-                                        None => JsValue::from_f64(
-                                            (a.as_i32_unchecked() as f64)
-                                                - (b.as_i32_unchecked() as f64),
-                                        ),
-                                    };
+                            if let (Some(x), Some(y)) = (a.as_f64_only(), b.as_f64_only()) {
+                                regs[instr.a() as usize] = JsValue::from_f64(x - y);
                             } else if a.is_number() && b.is_number() {
                                 regs[instr.a() as usize] = a.sub_numbers(b);
                             } else {
@@ -3858,7 +3848,9 @@ impl Vm {
                         OP_MUL => {
                             let a = regs[instr.b() as usize];
                             let b = regs[instr.c() as usize];
-                            if a.is_number() && b.is_number() {
+                            if let (Some(x), Some(y)) = (a.as_f64_only(), b.as_f64_only()) {
+                                regs[instr.a() as usize] = JsValue::from_f64(x * y);
+                            } else if a.is_number() && b.is_number() {
                                 regs[instr.a() as usize] = a.mul_numbers(b);
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
