@@ -12454,6 +12454,33 @@ mod tests {
     }
 
     #[test]
+    fn string_from_code_point_surrogates() {
+        let out = run_js(
+            "var s = String.fromCodePoint(0xD83D, 0xDE00); s.length + ' ' + (s === String.fromCodePoint(0x1F600))",
+        );
+        assert_eq!(out, "2 true");
+
+        let out = run_js("var s = String.fromCodePoint(0xD800); s.length + ' ' + s.charCodeAt(0)");
+        assert_eq!(out, "1 55296");
+
+        let out = run_js(
+            "var s = String.fromCodePoint(0x41, 0xDC00, 0x42); s.length + ' ' + s.charCodeAt(1)",
+        );
+        assert_eq!(out, "3 56320");
+
+        let out = run_js("String.fromCodePoint(0xDBFF, 0xDFFF) === '\\u{10FFFF}'");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var e = 'a\\u{1F600}b'; var u = []; for (var i = 0; i < e.length; i++) u.push(e.charCodeAt(i)); String.fromCodePoint.apply(null, u) === e",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("String.fromCodePoint(0x110000)");
+        assert_eq!(out, "RangeError");
+    }
+
+    #[test]
     fn string_split_empty_separator_code_units() {
         let out = run_js("'aé😀'.split('').length");
         assert_eq!(out, "4");

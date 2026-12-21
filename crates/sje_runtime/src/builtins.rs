@@ -1936,17 +1936,20 @@ fn string_from_code_point(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let mut out = String::with_capacity(args.len());
+    let mut units = Vec::with_capacity(args.len());
     for &arg in args {
         let cp = heap.to_number_checked(invoker, arg)?;
         if !cp.is_finite() || cp.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&cp) {
             return Err(JsError::range_error("Invalid code point"));
         }
-        if let Some(ch) = char::from_u32(cp as u32) {
-            out.push(ch);
+        // A surrogate code point is its own code unit, so adjacent halves pair up.
+        let cp = cp as u32;
+        match char::from_u32(cp) {
+            Some(ch) => units.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
+            None => units.push(cp as u16),
         }
     }
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    Ok(JsValue::from_str_id(heap.alloc_utf16(&units)))
 }
 
 fn string_split(
