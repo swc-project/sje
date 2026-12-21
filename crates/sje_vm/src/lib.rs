@@ -829,8 +829,23 @@ mod tests {
         );
         assert_eq!(
             result,
-            "method m false\nmethod s true\ngetter g false\nsetter g false\nfield f false\nfield sf true"
+            "method s true\nmethod m false\ngetter g false\nsetter g false\nfield sf true\nfield f false"
         );
+
+        let result = run_js(
+            "function d(v, c) { console.log(c.name); } class A { @d x; @d m() {} @d static s() {} }",
+        );
+        assert_eq!(result, "s\nm\nx");
+
+        let result = run_js(
+            "function d(v, c) { console.log(c.name); } class A { @d x; @d static y; @d m() {} @d static s() {} @d n() {} }",
+        );
+        assert_eq!(result, "s\nm\nn\ny\nx");
+
+        let result = run_js(
+            "function d(v) { return () => 1; } class A { @d b() {} static c() {} @d a() {} @d static e() {} }\nReflect.ownKeys(A.prototype).join() + ' ' + Reflect.ownKeys(A).filter(k => k !== 'length' && k !== 'name' && k !== 'prototype').join();",
+        );
+        assert_eq!(result, "constructor,b,a c,e");
 
         let result = run_js(
             "function d(v, x) { console.log(x.name === k, typeof x.name); } const k = Symbol('k'); class A { @d [k]() {} }",

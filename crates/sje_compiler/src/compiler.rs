@@ -69,6 +69,7 @@ impl std::error::Error for CompileError {}
 
 /// A class element that the class definition defines or decorates after it creates the
 /// class constructor and its prototype.
+#[derive(Clone, Copy)]
 enum ClassMember<B> {
     /// A method, getter, or setter, and whether it is static.
     Method(MethodDefinition<B>, bool),
@@ -8876,9 +8877,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
         }
 
-        // Define the methods and getters/setters, and apply the decorators of fields, in
-        // source order. An instance element goes to the prototype and a static element to
-        // the constructor. A method decorator receives the method and can replace it.
+        // Create the decorated methods and getters/setters, apply the decorators of the
+        // decorated elements, and then define the methods and getters/setters, all in the
+        // order of the specification. An instance element goes to the prototype and a
+        // static element to the constructor. A method decorator receives the method and can
+        // replace it.
         let mut members: Vec<(usize, ClassMember<B>)> = Vec::new();
         members.extend(
             instance_methods
@@ -8899,53 +8902,89 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
         members.sort_by_key(|(elem_idx, _)| *elem_idx);
-        for (elem_idx, member) in members {
-            let (md, is_static) = match member {
-                ClassMember::Method(md, is_static) => (md, is_static),
-                ClassMember::DecoratedField(pd) => {
-                    self.emit_decorate_field(
-                        pd,
-                        &element_dec_regs[&elem_idx],
-                        &field_dec_cells[&elem_idx],
-                        computed_field_keys.get(&elem_idx),
-                    )?;
-                    self.cur_mut().next_reg = proto_reg + 1;
-                    continue;
+
+        // Create the closures of the decorated methods, so that their decorators can
+        // replace them. The registers stay allocated until the methods are defined.
+        let mut decorated_fn_regs: FxHashMap<usize, u16> = FxHashMap::default();
+        for &(elem_idx, ref member) in &members {
+            if let ClassMember::Method(md, is_static) = *member
+                && element_dec_regs.contains_key(&elem_idx)
+            {
+                let fn_reg = self.cur_mut().alloc_reg();
+                let keep = self.cur().next_reg;
+                let computed_key = computed_method_keys.get(&elem_idx).copied();
+                self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                self.cur_mut().next_reg = keep;
+                decorated_fn_regs.insert(elem_idx, fn_reg);
+            }
+        }
+        let members_base = self.cur().next_reg;
+
+        // Apply the decorators of the elements: static methods, getters and setters first,
+        // then instance ones, then static fields, then instance fields. The decorators of
+        // each group run in source order.
+        for pass in 0..4 {
+            for &(elem_idx, ref member) in &members {
+                match *member {
+                    ClassMember::Method(md, is_static) if pass == usize::from(!is_static) => {
+                        let Some(dec_regs) = element_dec_regs.get(&elem_idx) else {
+                            continue;
+                        };
+                        let fn_reg = decorated_fn_regs[&elem_idx];
+                        let kind = match md.kind(self.ast) {
+                            MethodDefinitionKind::Get => DECORATOR_KIND_GETTER,
+                            MethodDefinitionKind::Set => DECORATOR_KIND_SETTER,
+                            _ => DECORATOR_KIND_METHOD,
+                        } | if is_static { DECORATOR_FLAG_STATIC } else { 0 };
+                        let computed_key = computed_method_keys.get(&elem_idx).copied();
+                        let name_reg = self.emit_element_key(md.key(self.ast), computed_key)?;
+                        let inits_reg = if is_static {
+                            static_inits_reg
+                                .expect("a decorated static method has an initializer list")
+                        } else {
+                            let var = instance_inits_var
+                                .as_deref()
+                                .expect("a decorated instance method has an initializer list");
+                            let inits_reg = self.cur_mut().alloc_reg();
+                            self.emit_load_lexical_var(inits_reg, var);
+                            inits_reg
+                        };
+                        self.emit_apply_decorators(
+                            dec_regs, kind, fn_reg, name_reg, inits_reg, None,
+                        );
+                        self.cur_mut().next_reg = members_base;
+                    }
+                    ClassMember::DecoratedField(pd)
+                        if pass == if pd.r#static(self.ast) { 2 } else { 3 } =>
+                    {
+                        self.emit_decorate_field(
+                            pd,
+                            &element_dec_regs[&elem_idx],
+                            &field_dec_cells[&elem_idx],
+                            computed_field_keys.get(&elem_idx),
+                        )?;
+                        self.cur_mut().next_reg = members_base;
+                    }
+                    _ => {}
                 }
+            }
+        }
+
+        // Define the methods and getters/setters in source order.
+        for &(elem_idx, ref member) in &members {
+            let ClassMember::Method(md, is_static) = *member else {
+                continue;
             };
             let home = if is_static { dst } else { proto_reg };
-            let mname = self.method_fn_name(md);
-            let method_proto =
-                self.compile_function_into(md.value(self.ast), None, false, mname)?;
-            self.functions[method_proto as usize].is_method = true;
-            let fn_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::MakeClosure {
-                dst: fn_reg,
-                proto_id: method_proto,
-            });
             let computed_key = computed_method_keys.get(&elem_idx).copied();
-            self.emit_set_method_name(fn_reg, md, computed_key);
-            self.cur_mut()
-                .emit(Instr::SetHomeObject { func: fn_reg, home });
-            if let Some(dec_regs) = element_dec_regs.get(&elem_idx) {
-                let kind = match md.kind(self.ast) {
-                    MethodDefinitionKind::Get => DECORATOR_KIND_GETTER,
-                    MethodDefinitionKind::Set => DECORATOR_KIND_SETTER,
-                    _ => DECORATOR_KIND_METHOD,
-                } | if is_static { DECORATOR_FLAG_STATIC } else { 0 };
-                let name_reg = self.emit_element_key(md.key(self.ast), computed_key)?;
-                let inits_reg = if is_static {
-                    static_inits_reg.expect("a decorated static method has an initializer list")
-                } else {
-                    let var = instance_inits_var
-                        .as_deref()
-                        .expect("a decorated instance method has an initializer list");
-                    let inits_reg = self.cur_mut().alloc_reg();
-                    self.emit_load_lexical_var(inits_reg, var);
-                    inits_reg
-                };
-                self.emit_apply_decorators(dec_regs, kind, fn_reg, name_reg, inits_reg, None);
-            }
+            let fn_reg = match decorated_fn_regs.get(&elem_idx) {
+                Some(&fn_reg) => fn_reg,
+                None => {
+                    let fn_reg = self.cur_mut().alloc_reg();
+                    self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                    fn_reg
+                }
+            };
             if is_static
                 && !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
@@ -8954,8 +8993,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             } else {
                 self.emit_install_class_method(home, fn_reg, md, computed_key)?;
             }
-            self.cur_mut().next_reg = proto_reg + 1;
+            self.cur_mut().next_reg = members_base;
         }
+        self.cur_mut().next_reg = proto_reg + 1;
 
         // The class decorators receive the finished class, last decorator first, and each
         // can replace it. The replacement is the class that the bindings, the static
@@ -9448,6 +9488,31 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             chain,
         });
         self.cur_mut().next_reg = save;
+    }
+
+    /// Creates the closure of the method, getter, or setter `md` in `fn_reg`, and sets its
+    /// name and home object (`dst` for a static method, `proto_reg` otherwise).
+    fn emit_method_closure(
+        &mut self,
+        fn_reg: u16,
+        md: MethodDefinition<B>,
+        is_static: bool,
+        computed_key: Option<u16>,
+        dst: u16,
+        proto_reg: u16,
+    ) -> CompileResult {
+        let home = if is_static { dst } else { proto_reg };
+        let mname = self.method_fn_name(md);
+        let method_proto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
+        self.functions[method_proto as usize].is_method = true;
+        self.cur_mut().emit(Instr::MakeClosure {
+            dst: fn_reg,
+            proto_id: method_proto,
+        });
+        self.emit_set_method_name(fn_reg, md, computed_key);
+        self.cur_mut()
+            .emit(Instr::SetHomeObject { func: fn_reg, home });
+        Ok(())
     }
 
     fn emit_install_class_method(
