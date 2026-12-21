@@ -10629,6 +10629,20 @@ mod tests {
         let out = run_js("[3, undefined, 10, 1].sort().join();");
         assert_eq!(out, "1,10,3,");
 
+        let out = run_js(
+            "let n = 0; const a = [3, 1, 2].map(x => ({ toString() { n++; if (n === 4) throw Error('fourth'); return String(x); } })); let r; try { a.sort(); r = n; } catch (e) { r = e.message; } r;",
+        );
+        assert_eq!(out, "fourth");
+
+        let out =
+            run_js("let n = 0; const a = [{ toString() { n++; return 'b'; } }]; a.sort(); n;");
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "const o = n => ({ toString() { return n; } }); ['b', o('a'), 'c', o('0')].sort().join();",
+        );
+        assert_eq!(out, "0,a,b,c");
+
         let out = run_js("const a = [1, 2]; `${a.splice().length}:${a.length}`;");
         assert_eq!(out, "0:2");
 
