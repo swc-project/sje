@@ -2631,6 +2631,61 @@ mod tests {
     }
 
     #[test]
+    fn const_pattern_bindings() {
+        let out = run_js_err("(() => { const { a } = { a: 1 }; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const [a] = [1]; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const [...a] = [1]; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a: { b } } = { a: { b: 1 } }; b = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a = 5 } = {}; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a } = { a: 1 }; (() => { a = 2; })(); })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a } = { a: 1 }; a++; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("const { a } = { a: 1 }; a = 2");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const x of [1]) { x = 2; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const x of [1]) { x++; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const x in { a: 1 }) { x = 2; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const { length } in { ab: 1 }) { length = 1; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("for (const x of [1]) { x = 2; }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("(() => { const { a, b } = { a: 1, b: 2 }; return a + b; })()");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "(() => { const r = []; for (const x of [1, 2]) { r.push(() => x); } return r.map((f) => f()).join(); })()",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "(() => { let { a } = { a: 1 }; a = 2; for (let x of [1]) { x = 2; } for (var y of [1]) { y = 3; } return a + y; })()",
+        );
+        assert_eq!(out, "5");
+    }
+
+    #[test]
     fn destructuring_binding_patterns() {
         let out = run_js("function f([...{ length }]) { return length; }\nf([1, 2, 3]);");
         assert_eq!(out, "3");

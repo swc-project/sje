@@ -5689,6 +5689,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 is_global_top,
                 true,
                 kind == VariableKind::Var,
+                is_const,
             )?;
             // Keep the registers when the pattern declared new locals, for example in a
             // `for (let { a } = o; ...)` head, where the bindings are not hoisted.
@@ -5706,7 +5707,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_global_top: bool,
         declare: bool,
     ) -> CompileResult {
-        self.bind_pattern_with_kind(pat, val_reg, is_global_top, declare, false)
+        self.bind_pattern_with_kind(pat, val_reg, is_global_top, declare, false, false)
     }
 
     fn bind_pattern_with_kind(
@@ -5716,6 +5717,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_global_top: bool,
         declare: bool,
         is_var: bool,
+        is_const: bool,
     ) -> CompileResult {
         match self.ast.binding_pattern_data(pat) {
             BindingPatternData::BindingIdentifier(ident) => {
@@ -5727,6 +5729,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             name: name_id,
                             src: val_reg,
                         });
+                        if is_const {
+                            self.const_globals.insert(name);
+                        }
                     } else {
                         let sync_export = self.is_module
                             && self.cur().is_top_level
@@ -5743,7 +5748,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             Some(s) => s,
                             None => {
                                 let captured = self.is_captured(ident.node_id().into_raw());
-                                self.cur_mut().declare_local(Cow::Borrowed(name), captured)
+                                self.cur_mut().declare_local_with_const(
+                                    Cow::Borrowed(name),
+                                    captured,
+                                    is_const,
+                                )
                             }
                         };
                         self.emit_store_storage(storage, val_reg);
@@ -5786,6 +5795,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     is_global_top,
                     declare,
                     is_var,
+                    is_const,
                 )?;
                 // Registers that the target allocated for new local bindings must stay
                 // reserved.
@@ -5849,6 +5859,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                 }
@@ -5902,6 +5913,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                 } else {
@@ -6032,6 +6044,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         is_global_top,
                         declare,
                         is_var,
+                        is_const,
                     )?;
                     // Registers that the nested pattern allocated for new local bindings
                     // must stay reserved.
@@ -6070,6 +6083,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                 }
@@ -6604,6 +6618,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         false,
                         true,
                         vd.kind(self.ast) == VariableKind::Var,
+                        matches!(
+                            vd.kind(self.ast),
+                            VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing
+                        ),
                     )?;
                 }
                 Ok(())
