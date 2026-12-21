@@ -1999,16 +1999,24 @@ impl Vm {
                 return;
             }
         };
-        let mut awaiting = Vec::new();
+        let mut awaiting: Vec<String> = Vec::new();
         for key in keys {
-            match self.module_states.get(&key) {
-                Some(ModuleEvalState::Failed(err)) => {
-                    let reason = error_to_js_value(heap, err.clone());
-                    heap.reject_promise(pid, reason);
-                    return;
+            // An evaluated module of a cycle is not complete until the cycle root is
+            // (ECMA-262 IsModuleSCCEvaluated), so the import also waits for the cycle roots.
+            for module in std::iter::once(key.as_str()).chain(self.cycle_root_chain(&key)) {
+                match self.module_states.get(module) {
+                    Some(ModuleEvalState::Failed(err)) => {
+                        let reason = error_to_js_value(heap, err.clone());
+                        heap.reject_promise(pid, reason);
+                        return;
+                    }
+                    Some(ModuleEvalState::EvaluatingAsync { .. })
+                        if !awaiting.iter().any(|k| k == module) =>
+                    {
+                        awaiting.push(module.to_owned());
+                    }
+                    _ => {}
                 }
-                Some(ModuleEvalState::EvaluatingAsync { .. }) => awaiting.push(key),
-                _ => {}
             }
         }
         if awaiting.is_empty() {

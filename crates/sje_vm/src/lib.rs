@@ -9886,6 +9886,22 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn dynamic_import_of_async_cycle_member() {
+        let out = run_esm(
+            "import('./a.mjs'); import('./b.mjs').then(ns => console.log(ns.x));",
+            &[
+                (
+                    "a.mjs",
+                    "import './b.mjs'; await import('./c.mjs'); export const x = 1;",
+                ),
+                ("b.mjs", "export { x } from './a.mjs';"),
+                ("c.mjs", "console.log('c');"),
+            ],
+        );
+        assert_eq!(out, "c\n1");
+    }
+
+    #[test]
     fn dynamic_import_timing() {
         let a = ("a.mjs", "console.log('a body');");
 
