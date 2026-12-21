@@ -1393,6 +1393,48 @@ mod tests {
     }
 
     #[test]
+    fn member_assignment_evaluation_order() {
+        let log = "var log = [], obj = {}; function o() { log.push('o'); return obj; } function k() { log.push('k'); return 'p'; } function v() { log.push('v'); return 1; }";
+
+        let out = run_js(&format!("{log}\no()[k()] = v(); log.join();"));
+        assert_eq!(out, "o,k,v");
+
+        let out = run_js(&format!("{log}\no().p = v(); log.join();"));
+        assert_eq!(out, "o,v");
+
+        let out = run_js(&format!("{log}\no()[k()] += v(); log.join();"));
+        assert_eq!(out, "o,k,v");
+
+        let out = run_js(&format!(
+            "{log}\ntry {{ var u; u[k()] = v(); }} catch (e) {{}}\nlog.join();"
+        ));
+        assert_eq!(out, "k,v");
+
+        let out = run_js("var a = [], i = 0; a[i++] = i; a[0];");
+        assert_eq!(out, "1");
+
+        let out = run_js("var a = { n: 1 }, b = { n: 2 }; a.x = (a = b, 1); [a.x, b.x].join();");
+        assert_eq!(out, ",");
+
+        let out =
+            run_js("function f() { var a = [0, 0], j = 0; a[j] = j = 1; return a.join(); }\nf();");
+        assert_eq!(out, "1,0");
+
+        let out = run_js(
+            "function f() { var q = {}, key = 'a'; q[key] = (key = 'b', 5); return JSON.stringify(q); }\nf();",
+        );
+        assert_eq!(out, r#"{"a":5}"#);
+
+        let out = run_js(
+            "class C { #x = 1; m() { this.#x = (this, 2); return this.#x; } }\nnew C().m();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js("var p = {}; var r = p.a = p.b = 3; [r, p.a, p.b].join();");
+        assert_eq!(out, "3,3,3");
+    }
+
+    #[test]
     fn postfix_update_expressions() {
         assert_eq!(
             run_js("var x = '1'; var y = x++; typeof y + y + x;"),
@@ -2147,6 +2189,47 @@ mod tests {
     }
 
     #[test]
+    fn unlabeled_break_skips_labeled_statements() {
+        let out = run_js(
+            "function f() { var n = 0; while (n < 3) { n++; L: { break; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: if (i == 0) { break; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: try { break; } finally { n += 1000; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "1001");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { switch (i) { case 0: L: { break; } n += 100; } n++; } return n; }\nf();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: { break L; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "303");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: { continue; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: for (;;) { break; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "303");
+
+        let out = run_js_err_name("eval('L: { break; }');");
+        assert_eq!(out, "SyntaxError");
+    }
+
+    #[test]
     fn control_flow_scoping_and_operators() {
         let out = run_js(
             "let log = ''; function f() { try { log += 't'; return 1; } finally { log += 'f'; } }\n[f(), log].join(',');",
@@ -2629,6 +2712,109 @@ mod tests {
             "(function () { 'use strict'; eval('{ function f() {} }'); return typeof f; })();",
         );
         assert_eq!(out, "undefined");
+    }
+
+    #[test]
+    fn array_destructuring_closes_iterator_on_throw() {
+        let close_count = |pattern: &str| {
+            run_js(&format!(
+                "var closed = 0; function boom() {{ throw new Error('x'); }}\nvar it = {{ [Symbol.iterator]() {{ return {{ next() {{ return {{ value: undefined, done: false }}; }}, return() {{ closed++; return {{}}; }} }}; }} }};\ntry {{ {pattern} }} catch (e) {{}}\nclosed;"
+            ))
+        };
+
+        let out = close_count("var [a = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("let [a = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var [[b]] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("(function ([x = boom()]) {})(it);");
+        assert_eq!(out, "1");
+
+        let out = close_count("var o = {}; [o.p = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var o = {}; [boom().p] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var [a] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var [a, b = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "var closed = 0; var it = { [Symbol.iterator]() { return { next() { throw 1; }, return() { closed++; return {}; } }; } };\ntry { var [a] = it; } catch (e) {}\nclosed;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { done: true }; }, return() { closed++; return {}; } }; } };\ntry { var [p = (() => { throw 1; })()] = it; } catch (e) {}\nclosed;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "var it = { [Symbol.iterator]() { return { next() { return { value: undefined, done: false }; }, return() { throw 'RT'; } }; } };\nvar caught; try { var [a = (() => { throw 'body'; })()] = it; } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "body");
+
+        let out = run_js(
+            "var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { throw 'RT'; } }; } };\nvar caught; try { var [a] = it; } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "RT");
+
+        let out = run_js(
+            "var log = []; function* gen() { try { yield undefined; yield 2; } finally { log.push('finally'); } }\ntry { var [c = (() => { throw new Error('g'); })()] = gen(); } catch (e) { log.push('caught'); }\nlog.join();",
+        );
+        assert_eq!(out, "finally,caught");
+    }
+
+    #[test]
+    fn for_of_body_throw_keeps_original_exception() {
+        let caught = |it: &str, body: &str| {
+            run_js(&format!(
+                "var n = 0; var it = {it};\nvar caught; try {{ for (var x of it) {{ {body} }} }} catch (e) {{ caught = e; }}\ncaught + ':' + n;"
+            ))
+        };
+        let iter = |ret: &str| {
+            format!(
+                "{{ [Symbol.iterator]() {{ return this; }}, next() {{ return {{ value: 1, done: false }}; }}, {ret} }}"
+            )
+        };
+
+        let out = caught(&iter("return() { n++; throw 'RT'; }"), "throw 'body';");
+        assert_eq!(out, "body:1");
+
+        let out = caught(&iter("get return() { throw 'GETRET'; }"), "throw 'body';");
+        assert_eq!(out, "body:0");
+
+        let out = caught(&iter("return: 5"), "throw 'body';");
+        assert_eq!(out, "body:0");
+
+        let out = caught(&iter("return() { n++; return 1; }"), "throw 'body';");
+        assert_eq!(out, "body:1");
+
+        let out = caught(&iter("return() { n++; return {}; }"), "throw 'body';");
+        assert_eq!(out, "body:1");
+
+        let out = caught(&iter("return() { n++; throw 'RT'; }"), "null.x;");
+        assert!(out.starts_with("TypeError"));
+
+        let out = caught(&iter("return() { n++; throw 'RT'; }"), "break;");
+        assert_eq!(out, "RT:1");
+
+        let out = run_js(
+            "function* g() { try { yield 1; yield 2; } finally { throw 'RT'; } }\nvar caught; try { for (var x of g()) { throw 'body'; } } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "body");
+
+        let out = run_js(
+            "var n = 0; var it = { [Symbol.iterator]() { return this; }, next() { throw 'NX'; }, return() { n++; return {}; } };\nvar caught; try { for (var x of it) {} } catch (e) { caught = e; }\ncaught + ':' + n;",
+        );
+        assert_eq!(out, "NX:0");
     }
 
     #[test]
@@ -12039,7 +12225,7 @@ mod tests {
         let out = run_js(
             "function f() { let o = {}; let v = 10; (v = 20, o).k = v; o[v = 30] = v; return [o.k, o[30]].join(','); }\nf();",
         );
-        assert_eq!(out, "10,20");
+        assert_eq!(out, "20,30");
 
         let out = run_js(
             "function f() { let a = [0, 0, 0]; let i = 1; a[i] = i; a[2] = -i; return a.join(','); }\nf();",
