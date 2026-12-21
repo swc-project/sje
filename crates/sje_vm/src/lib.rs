@@ -7286,8 +7286,24 @@ mod tests {
         );
 
         assert_eq!(
-            run_js_err("new Uint8Array(3).setFromBase64('QUJDRA=')"),
-            "SyntaxError"
+            run_js(
+                "const r = new Uint8Array(3).setFromBase64('QUJDRA='); [r.read, r.written].join()"
+            ),
+            "4,3"
+        );
+
+        assert_eq!(
+            run_js(
+                "const r = new Uint8Array(3).setFromBase64('QUJD!'); [r.read, r.written].join()"
+            ),
+            "4,3"
+        );
+
+        assert_eq!(
+            run_js(
+                "const r = new Uint8Array(3).setFromBase64('QUJD    '); [r.read, r.written].join()"
+            ),
+            "4,3"
         );
 
         assert_eq!(

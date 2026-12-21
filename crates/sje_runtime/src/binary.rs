@@ -3955,6 +3955,9 @@ fn decode_base64(
             out.extend_from_slice(&dec[..n]);
             clen = 0;
             read = i;
+            if out.len() == max {
+                return Ok((out, read));
+            }
         }
     }
 }
