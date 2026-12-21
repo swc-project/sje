@@ -32,6 +32,16 @@ use crate::{
 /// baseline cost of 1.
 pub(crate) const GC_BYTES_PER_UNIT: usize = 512;
 
+/// Live heap size, in GC units, below which the collection trigger is not
+/// scaled.
+///
+/// After a collection the trigger becomes `gc_threshold` plus the live units
+/// above this size, so with the default threshold a collection starts after
+/// as many allocation units as the surviving heap holds. The work to mark the
+/// live heap is then proportional to the allocation that triggered the
+/// collection, instead of repeating for every `gc_threshold` allocation units.
+const GC_PACING_FREE_UNITS: usize = 100_000;
+
 /// Callback interface allowing built-in methods (such as `Array.prototype.map`
 /// or `Array.prototype.sort`) to invoke JavaScript closures or native functions
 /// without creating a circular dependency on the VM or AOT engine.
@@ -1958,7 +1968,13 @@ pub struct Heap {
 
     /// Allocation counters for GC scheduling.
     pub alloc_since_gc: usize,
+    /// Allocation units that start a collection. Each collection raises it with
+    /// the live heap size; see [`Heap::set_gc_threshold`] for the base value.
     pub gc_threshold: usize,
+    /// Base allocation units between collections, before scaling by live size.
+    gc_threshold_base: usize,
+    /// Container growth bytes not yet charged as a whole GC unit.
+    gc_growth_bytes: usize,
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
@@ -2268,6 +2284,8 @@ impl Heap {
             ),
             alloc_since_gc: 0,
             gc_threshold: 100_000,
+            gc_threshold_base: 100_000,
+            gc_growth_bytes: 0,
             gc_collections: 0,
             temp_roots: Vec::new(),
             host_owner: None,
@@ -3177,6 +3195,44 @@ impl Heap {
         parts
     }
 
+    /// Sets the base number of allocation units between collections.
+    ///
+    /// Collections of a large live heap start later than this; see
+    /// [`Heap::gc_threshold`].
+    pub fn set_gc_threshold(&mut self, units: usize) {
+        self.gc_threshold = units;
+        self.gc_threshold_base = units;
+    }
+
+    /// Charges `bytes` of container growth as GC pressure without counting an
+    /// allocation, so many small appends add up to whole GC units.
+    #[inline(always)]
+    pub fn charge_gc_growth(&mut self, bytes: usize) {
+        self.gc_growth_bytes = self.gc_growth_bytes.saturating_add(bytes);
+        if self.gc_growth_bytes >= GC_BYTES_PER_UNIT {
+            self.alloc_since_gc = self
+                .alloc_since_gc
+                .saturating_add(self.gc_growth_bytes / GC_BYTES_PER_UNIT);
+            self.gc_growth_bytes %= GC_BYTES_PER_UNIT;
+        }
+    }
+
+    /// Charges a new `Map` entry against the execution limits and the GC trigger.
+    #[inline]
+    pub(crate) fn charge_map_entry(&mut self) {
+        self.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        self.charge_gc_growth(
+            size_of::<Option<(JsValue, JsValue)>>() + size_of::<(CollectionKey, usize)>(),
+        );
+    }
+
+    /// Charges a new `Set` entry against the execution limits and the GC trigger.
+    #[inline]
+    pub(crate) fn charge_set_entry(&mut self) {
+        self.charge_heap(size_of::<Option<JsValue>>());
+        self.charge_gc_growth(size_of::<Option<JsValue>>() + size_of::<(CollectionKey, usize)>());
+    }
+
     /// Charges extra GC pressure proportional to a variable-size byte allocation.
     #[inline(always)]
     pub(crate) fn charge_buffer_growth(&mut self, byte_len: usize) -> JsResult<()> {
@@ -3856,7 +3912,9 @@ impl Heap {
     /// Checks and charges additional dense elements before growing an array.
     #[inline]
     pub fn charge_array_growth(&mut self, count: usize) -> JsResult<()> {
-        self.charge_heap(count.saturating_mul(size_of::<JsValue>()));
+        let bytes = count.saturating_mul(size_of::<JsValue>());
+        self.charge_heap(bytes);
+        self.charge_gc_growth(bytes);
         self.check_execution()
     }
 
@@ -3913,6 +3971,7 @@ impl Heap {
         } else {
             debug_assert!(self.execution.is_none());
         }
+        self.charge_gc_growth(size_of::<JsValue>());
         Some(len)
     }
 
@@ -6894,23 +6953,117 @@ impl Heap {
         }
 
         self.alloc_since_gc = 0;
+        self.gc_growth_bytes = 0;
+        self.gc_threshold = self.gc_threshold_base.saturating_add(
+            self.live_gc_units(&marked)
+                .saturating_sub(GC_PACING_FREE_UNITS),
+        );
         self.gc_collections += 1;
         self.bump_proto_set_version();
         freed
+    }
+
+    /// Estimates the size of the surviving heap in the units that allocation
+    /// charges: one per live cell plus one per [`GC_BYTES_PER_UNIT`] bytes of
+    /// variable-size data.
+    fn live_gc_units(&self, marked: &GcMarkSets) -> usize {
+        let cells = marked.objs.len()
+            + marked.arrs.len()
+            + marked.funcs.len()
+            + marked.upvals.len()
+            + marked.maps.len()
+            + marked.sets.len()
+            + marked.errs.len()
+            + marked.strs.len()
+            + marked.bigints.len();
+        let mut bytes = 0usize;
+        for i in marked.arrs.iter() {
+            if let Some(arr) = &self.arrays[i as usize] {
+                bytes += arr.elements.len() * size_of::<JsValue>();
+            }
+        }
+        for i in marked.maps.iter() {
+            if let Some(map) = &self.maps[i as usize] {
+                bytes += map.entries.len()
+                    * (size_of::<Option<(JsValue, JsValue)>>()
+                        + size_of::<(CollectionKey, usize)>());
+            }
+        }
+        for i in marked.sets.iter() {
+            if let Some(set) = &self.sets[i as usize] {
+                bytes += set.entries.len()
+                    * (size_of::<Option<JsValue>>() + size_of::<(CollectionKey, usize)>());
+            }
+        }
+        for i in marked.strs.iter() {
+            if let Some(Some(s)) = self.strings.get(i as usize) {
+                bytes += s.len();
+            }
+        }
+        cells.saturating_add(bytes / GC_BYTES_PER_UNIT)
+    }
+}
+
+/// A set of slot indices stored as a bit vector, sized by the largest index.
+#[derive(Default)]
+struct IdSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl IdSet {
+    /// Adds `id`; returns `false` if it was already present.
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let word = (id >> 6) as usize;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let bit = 1u64 << (id & 63);
+        let present = self.words[word] & bit != 0;
+        self.words[word] |= bit;
+        self.len += usize::from(!present);
+        !present
+    }
+
+    #[inline]
+    fn contains(&self, id: &u32) -> bool {
+        self.words
+            .get((*id >> 6) as usize)
+            .is_some_and(|word| word & (1u64 << (*id & 63)) != 0)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.words.iter().enumerate().flat_map(|(i, &word)| {
+            let mut rest = word;
+            core::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros();
+                rest &= rest - 1;
+                Some((i as u32) << 6 | bit)
+            })
+        })
     }
 }
 
 #[derive(Default)]
 struct GcMarkSets {
-    objs: FxHashSet<u32>,
-    arrs: FxHashSet<u32>,
-    funcs: FxHashSet<u32>,
-    upvals: FxHashSet<u32>,
-    maps: FxHashSet<u32>,
-    sets: FxHashSet<u32>,
-    errs: FxHashSet<u32>,
-    strs: FxHashSet<u32>,
-    bigints: FxHashSet<u32>,
+    objs: IdSet,
+    arrs: IdSet,
+    funcs: IdSet,
+    upvals: IdSet,
+    maps: IdSet,
+    sets: IdSet,
+    errs: IdSet,
+    strs: IdSet,
+    bigints: IdSet,
 }
 
 impl GcMarkSets {

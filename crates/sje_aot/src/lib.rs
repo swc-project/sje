@@ -828,7 +828,7 @@ mod tests {
         let engine = AotEngine::compile(&module).unwrap();
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -839,7 +839,7 @@ mod tests {
         assert_eq!(engine.compiled_count, engine.total_count);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = threshold;
+        heap.set_gc_threshold(threshold);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -886,6 +886,49 @@ mod tests {
         assert_eq!(out, "42");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn object_spread_keeps_live_values() {
+        let churn = "function churn() { let x; for (let i = 0; i < 100; i++) x = { v: [i] }; return x.v[0]; }\n";
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = {{ get g() {{ churn(); return 1; }} }}; const o = {{ ...src }}; return keep.y.length + ':' + typeof o; }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:object");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = new Proxy({{ a: 1 }}, {{ get(t, k) {{ churn(); return 1; }} }}); const o = {{ ...src }}; return keep.y.length + ':' + o.a; }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:1");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = {{ get g() {{ churn(); throw 1; }} }}; try {{ ({{ ...src }}); }} catch (e) {{ return keep.y.length + ':' + e; }} }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:1");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn completion_value_survives_microtask_gc() {
+        let churn = "Promise.resolve().then(() => { for (let i = 0; i < 64; i++) globalThis.sink = { i }; });";
+
+        let (out, heap) = run_all_native_with_gc_threshold(&format!("{churn} [1, 2, 3];"), 8);
+        assert_eq!(out, "1,2,3");
+        assert!(heap.gc_collections > 0);
+
+        let (out, heap) =
+            run_all_native_with_gc_threshold(&format!("{churn} ({{ marker: 1 }});"), 8);
+        assert_eq!(out, "[object Object]");
+        assert!(heap.gc_collections > 0);
     }
 
     #[test]
@@ -1344,7 +1387,7 @@ mod tests {
         assert_all_native(&module, &engine);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = usize::MAX;
+        heap.set_gc_threshold(usize::MAX);
         let capacity = heap.fast_objects.capacity();
         // Leave one slot for the object literal. Boxing the string then grows the slab.
         while heap.fast_objects.len() + 1 < capacity {

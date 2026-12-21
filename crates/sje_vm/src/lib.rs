@@ -67,7 +67,7 @@ mod tests {
     fn run_js_with_temp_root_gc(src: &str) -> String {
         let module = compile_source(src, "test.js").unwrap();
         let mut heap = Heap::new();
-        heap.gc_threshold = 8;
+        heap.set_gc_threshold(8);
         let mut vm = Vm::new(module, &mut heap);
         let val = vm.run(&mut heap).unwrap();
         assert!(heap.gc_collections > 0);
@@ -105,7 +105,7 @@ mod tests {
     fn run_js_gc(src: &str, gc_threshold: usize) -> (String, usize) {
         let module = compile_source(src, "test_gc.js").unwrap();
         let mut heap = Heap::new();
-        heap.gc_threshold = gc_threshold;
+        heap.set_gc_threshold(gc_threshold);
         heap.enable_output_capture();
         let mut vm = Vm::new(module, &mut heap);
         let val = vm.run(&mut heap).unwrap();
@@ -115,6 +115,17 @@ mod tests {
             heap.value_to_string(val)
         };
         (out, heap.gc_collections)
+    }
+
+    /// Runs `src` with a collection after `units` more allocation units than
+    /// the heap and VM setup charged, and returns the output and collection count.
+    fn run_js_gc_after_setup(src: &str, units: usize) -> (String, usize) {
+        let module = compile_source(src, "test_gc.js").unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.set_gc_threshold(heap.alloc_since_gc + units);
+        let val = vm.run(&mut heap).unwrap();
+        (heap.value_to_string(val), heap.gc_collections)
     }
 
     fn limited_vm(src: &str, limits: ExecutionLimits) -> (Vm, Heap) {
@@ -324,6 +335,57 @@ mod tests {
     }
 
     #[test]
+    fn completion_value_survives_microtask_gc() {
+        let churn = "Promise.resolve().then(() => { for (let i = 0; i < 64; i++) globalThis.sink = { i }; });";
+
+        let out = run_js_with_temp_root_gc(&format!("{churn} [1, 2, 3];"));
+        assert_eq!(out, "1,2,3");
+
+        let out = run_js_with_temp_root_gc(&format!("{churn} ({{ marker: 1 }});"));
+        assert_eq!(out, "[object Object]");
+
+        let out = run_js_with_temp_root_gc(&format!("{churn} (() => 7);"));
+        assert!(out.starts_with("function"));
+    }
+
+    #[test]
+    fn container_growth_triggers_collection() {
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, 1); return m.size; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            100,
+        );
+        assert_eq!(out, "4000");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const s = new Set(); for (let i = 0; i < 1000; i++) s.add(i); return s.size; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            100,
+        );
+        assert_eq!(out, "4000");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const a = []; for (let i = 0; i < 4000; i++) a.push(i); return a.length; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            20,
+        );
+        assert_eq!(out, "16000");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const a = []; for (let i = 0; i < 4000; i++) a[i] = i; return a.length; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            20,
+        );
+        assert_eq!(out, "16000");
+        assert!(gcs > 0);
+
+        let (out, _) = run_js_gc_after_setup(
+            "const keep = new Map(); for (let i = 0; i < 1000; i++) keep.set(i, i * 2); function f() { const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, 1); return m.size; } for (let r = 0; r < 4; r++) f(); let bad = 0; for (let i = 0; i < 1000; i++) if (keep.get(i) !== i * 2) bad++; bad",
+            100,
+        );
+        assert_eq!(out, "0");
+    }
+
+    #[test]
     fn heap_budget() {
         let limits = ExecutionLimits {
             heap_bytes: Some(4096),
@@ -332,7 +394,7 @@ mod tests {
         let stop = |src| terminated(src, limits.clone());
         let src = "for (let i = 0; i < 1000; i++) { ({ i }) }";
         let (mut vm, mut heap) = limited_vm(src, limits.clone());
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         assert!(vm.run(&mut heap).is_err());
         assert!(heap.gc_collections > 0);
         assert_eq!(
@@ -8274,7 +8336,7 @@ mod tests {
         let compiled = sje_compiler::compile_module_source(entry_src, "entry.mjs").unwrap();
         let mut heap = Heap::new();
         if let Some(threshold) = gc_threshold {
-            heap.gc_threshold = threshold;
+            heap.set_gc_threshold(threshold);
         }
         heap.enable_output_capture();
         let mut vm = Vm::new(compiled, &mut heap);
@@ -8298,7 +8360,7 @@ mod tests {
     fn loaded_entry(src: &str, loader: impl ModuleLoader + 'static) -> (Vm, Heap) {
         let entry = sje_compiler::compile_module_source(src, "app/main.js").unwrap();
         let mut heap = Heap::new();
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         let vm = Vm::with_module_loader(entry, &mut heap, loader);
         (vm, heap)
     }
@@ -10438,7 +10500,7 @@ mod tests {
         heap.enable_output_capture();
         let mut vm = Vm::new(module, &mut heap);
         heap.alloc_since_gc = 0;
-        heap.gc_threshold = 24;
+        heap.set_gc_threshold(24);
         let val = vm.run(&mut heap).unwrap();
         assert!(heap.gc_collections >= 2);
         if !heap.captured_output().is_empty() {
@@ -13657,7 +13719,7 @@ mod tests {
             )
             .unwrap();
             let mut heap = Heap::new();
-            heap.gc_threshold = 2;
+            heap.set_gc_threshold(2);
             let mut vm = Vm::new(module, &mut heap);
             let first = vm.run(&mut heap).unwrap();
             heap.collect_garbage(&[]);
