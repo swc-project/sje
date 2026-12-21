@@ -5891,6 +5891,131 @@ mod tests {
     }
 
     #[test]
+    fn date_parsing_legacy_layouts() {
+        let result = run_js("Date.parse('Jun 15 2021') === new Date(2021, 5, 15).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('June 15, 2021') === new Date(2021, 5, 15).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('6/15/2021') === new Date(2021, 5, 15).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('2021/06/15') === new Date(2021, 5, 15).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('2021-6-15') === new Date(2021, 5, 15).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "new Date('Jun 15 2021 10:00:00').getTime() === new Date(2021, 5, 15, 10).getTime()",
+        );
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "Date.parse('December 17, 1995 03:24:00') === new Date(1995, 11, 17, 3, 24).getTime()",
+        );
+        assert_eq!(result, "true");
+
+        let result =
+            run_js("Date.parse('Jun 15 2021 10:00 PM') === new Date(2021, 5, 15, 22).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('15 Jun 2021 12:00 UTC')");
+        assert_eq!(result, "1623758400000");
+
+        let result = run_js("Date.parse('Tue, 15 Jun 2021 12:00:00 +0200')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('Tue Jun 15 2021 12:00:00 GMT-0500 (CDT)')");
+        assert_eq!(result, "1623776400000");
+
+        let result = run_js("Date.parse('Fri, 01 Jan -0001 00:00:00 GMT')");
+        assert_eq!(result, "-62198755200000");
+
+        let result = run_js("Date.parse('2021-06-15T10:00:00Z')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('not a date')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 2021')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 25:00')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 EST')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 (comment')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
+    fn date_parsing_non_ascii_offset() {
+        let result = run_js("Date.parse('2020-01-01T10:00+aéb')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("new Date('2020-01-01T10:00+aéb').getTime()");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00:00.000+aéb')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+日1')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00:00+1日')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+0530')");
+        assert_eq!(result, "1577853000000");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+05:30')");
+        assert_eq!(result, "1577853000000");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+abcd')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
+    fn date_parsing_legacy_non_ascii_offset() {
+        let result = run_js("Date.parse('Jun 15 2021 12:00 GMT+日1')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 +日1')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 GMT+0200')");
+        assert_eq!(result, "1623751200000");
+    }
+
+    #[test]
+    fn date_parsing_legacy_colon_offset() {
+        let result = run_js("Date.parse('Jun 15 2021 12:00 +02:00')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 GMT+02:00')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 UTC-05:00')");
+        assert_eq!(result, "1623776400000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 -02:00')");
+        assert_eq!(result, "1623765600000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 +02:00 +03:00')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 EST:00')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
     fn date_formatting() {
         let result = run_js("Date.parse(new Date(0).toString())");
         assert_eq!(result, "0");
