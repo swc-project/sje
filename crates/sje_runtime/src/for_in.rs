@@ -1,13 +1,15 @@
 //! Key enumeration of `for-in` statements (ECMA-262 14.7.5.9
 //! `EnumerateObjectProperties`).
 
+use std::borrow::Cow;
+
 use rustc_hash::FxHashSet;
 use sje_value::{ArrId, JsValue, ObjId, StrId};
 
 use crate::{
     error::JsResult,
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, PropKey},
+    heap::{Heap, JsInvoker, ObjectRareData, PropKey},
     proxy_reflect::parse_canonical_array_index,
 };
 
@@ -357,9 +359,9 @@ impl Heap {
                 return false;
             }
         }
-        let keys = match obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            Some(order) => order.as_slice(),
-            None => self.shapes.get(obj.shape_id).keys.as_slice(),
+        let keys = match obj.rare().and_then(ObjectRareData::dict_keys_in_order) {
+            Some(order) => order,
+            None => Cow::Borrowed(self.shapes.get(obj.shape_id).keys.as_slice()),
         };
         if keys.is_empty() {
             return true;
@@ -468,15 +470,15 @@ impl Heap {
     /// order.
     fn ordinary_enumerable_keys(&self, oid: ObjId) -> Vec<JsValue> {
         let obj = self.get_object(oid);
-        let keys = match obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            Some(order) => order.as_slice(),
-            None => self.shapes.get(obj.shape_id).keys.as_slice(),
+        let keys = match obj.rare().and_then(ObjectRareData::dict_keys_in_order) {
+            Some(order) => order,
+            None => Cow::Borrowed(self.shapes.get(obj.shape_id).keys.as_slice()),
         };
         let mut out = Vec::with_capacity(keys.len());
         match obj.attrs() {
             None => out.extend(keys.iter().map(|&k| JsValue::from_str_id(k))),
             Some(attrs) => {
-                for &k in keys {
+                for &k in keys.iter() {
                     if attrs.get(&PropKey::Str(k)).is_none_or(|a| a.enumerable) {
                         out.push(JsValue::from_str_id(k));
                     }

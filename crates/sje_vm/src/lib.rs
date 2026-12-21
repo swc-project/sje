@@ -10261,6 +10261,49 @@ mod tests {
     }
 
     #[test]
+    fn delete_keeps_property_order() {
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 40; i++) o['k' + i] = i; for (let i = 0; i < 40; i += 2) delete o['k' + i]; Object.keys(o).join();",
+        );
+        let odd: Vec<String> = (0..40)
+            .filter(|i| i % 2 == 1)
+            .map(|i| format!("k{i}"))
+            .collect();
+        assert_eq!(out, odd.join(","));
+
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 40; i++) o['k' + i] = i; for (let i = 0; i < 40; i += 2) delete o['k' + i]; o.k0 = 1; o.k4 = 1; Object.keys(o).slice(-3).join();",
+        );
+        assert_eq!(out, "k39,k0,k4");
+
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 40; i++) o['k' + i] = i; for (let i = 0; i < 40; i += 2) delete o['k' + i]; o.k0 = 1; let s = ''; for (const k in o) s = k; s;",
+        );
+        assert_eq!(out, "k0");
+
+        let out =
+            run_js("const o = { a: 1, b: 2, c: 3 }; delete o.c; o.c = 4; Object.keys(o).join();");
+        assert_eq!(out, "a,b,c");
+
+        let out =
+            run_js("const o = { a: 1, b: 2, c: 3 }; delete o.a; o.a = 4; Object.keys(o).join();");
+        assert_eq!(out, "b,c,a");
+    }
+
+    #[test]
+    fn delete_many_properties() {
+        let out = run_js(
+            "const o = {}; const n = 200000; for (let i = 0; i < n; i++) o['k' + i] = i; for (let i = 0; i < n; i++) delete o['k' + i]; Object.keys(o).length;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "const o = {}; const n = 200000; for (let i = 0; i < n; i++) o['k' + i] = i; for (let i = n - 1; i >= 0; i--) delete o['k' + i]; Object.keys(o).length;",
+        );
+        assert_eq!(out, "0");
+    }
+
+    #[test]
     fn delete_operator() {
         let out = run_js("const o = {x: 1}; [delete o?.x, 'x' in o].join()");
         assert_eq!(out, "true,false");

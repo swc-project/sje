@@ -917,6 +917,59 @@ pub struct ObjectRareData {
     pub overflow_slots: Option<Vec<JsValue>>,
 }
 
+impl ObjectRareData {
+    /// Returns the keys of `dict` in insertion order, or `None` when the object keeps no
+    /// order list.
+    ///
+    /// Deleting a key leaves its entry in `dict_order` until a later compaction, and
+    /// adding the key again appends a second entry. A key's position is its last entry,
+    /// and an entry of a key that `dict` no longer has is stale.
+    pub(crate) fn dict_keys_in_order(&self) -> Option<std::borrow::Cow<'_, [StrId]>> {
+        let order = self.dict_order.as_deref()?;
+        let live = self.dict.as_ref().map_or(0, FxHashMap::len);
+        if order.len() == live {
+            return Some(std::borrow::Cow::Borrowed(order));
+        }
+        let dict = self.dict.as_ref()?;
+        let mut seen = FxHashSet::default();
+        let mut keys: Vec<StrId> = order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|k| dict.contains_key(k) && seen.insert(*k))
+            .collect();
+        keys.reverse();
+        Some(std::borrow::Cow::Owned(keys))
+    }
+
+    /// Records that `key` was removed from `dict`, in amortized constant time.
+    ///
+    /// The entry of the key stays in `dict_order` as a stale entry, which
+    /// [`ObjectRareData::dict_keys_in_order`] skips. The list is rebuilt once the stale
+    /// entries outnumber an eighth of the live keys, so scanning it again stays linear
+    /// in the number of deletes.
+    fn forget_dict_key(&mut self, key: StrId) {
+        let (Some(order), Some(dict)) = (&mut self.dict_order, &self.dict) else {
+            return;
+        };
+        if order.last() == Some(&key) {
+            order.pop();
+        }
+        if order.len() - dict.len().min(order.len()) <= dict.len() / 8 + 8 {
+            return;
+        }
+        let mut seen = FxHashSet::default();
+        let mut keys: Vec<StrId> = order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|k| dict.contains_key(k) && seen.insert(*k))
+            .collect();
+        keys.reverse();
+        *order = keys;
+    }
+}
+
 /// Bit flags packing object integrity and rare-data presence into one byte
 /// so [`JsObject::is_fast_shape`] compiles to a single `flags == 0` check.
 const OBJ_FLAG_NON_EXTENSIBLE: u8 = 1 << 0;
@@ -5597,9 +5650,8 @@ impl Heap {
         if let Some(rare) = self.get_object_mut(obj_id).rare.as_deref_mut() {
             if let Some(dict) = &mut rare.dict
                 && dict.remove(&key).is_some()
-                && let Some(order) = &mut rare.dict_order
             {
-                order.retain(|&k| k != key);
+                rare.forget_dict_key(key);
             }
             if let Some(attrs) = &mut rare.attrs {
                 attrs.remove(&PropKey::Str(key));
@@ -5636,8 +5688,8 @@ impl Heap {
         if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
             return self.module_export_names(obj_id).to_vec();
         }
-        if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            let mut keys = order.clone();
+        if let Some(order) = obj.rare().and_then(ObjectRareData::dict_keys_in_order) {
+            let mut keys = order.into_owned();
             self.sort_index_keys_first(&mut keys);
             return keys;
         }
