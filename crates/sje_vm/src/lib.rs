@@ -3608,6 +3608,25 @@ mod tests {
         let out = run_js_err("function f(a = b, b) {}\nf()");
         assert_eq!(out, "ReferenceError");
 
+        let out = run_js("function f(q = 5) { var q; return () => q; }\nf()();");
+        assert_eq!(out, "5");
+
+        let out = run_js("function f(q = 5) { var q = 9; return () => q; }\nf()();");
+        assert_eq!(out, "9");
+
+        let out = run_js("function f(p, q = 5) { var q = 2; return () => q; }\nf(0, 5)();");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(p = 1, q) { function q() {} return () => q; }\ntypeof f()();");
+        assert_eq!(out, "function");
+
+        let out = run_js("function f({ q } = { q: 5 }) { var q; return () => q; }\nf()();");
+        assert_eq!(out, "5");
+
+        let out =
+            run_js("function f(q = 5) { var q; const a = () => q++; a(); return a(); }\nf();");
+        assert_eq!(out, "6");
+
         let out = run_js_err("var x = 0; function f(x = x) {}\nf()");
         assert_eq!(out, "ReferenceError");
 
