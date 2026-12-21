@@ -9820,6 +9820,20 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     fn async_module_cycles() {
         let out = run_esm("import './a.mjs'; import './c.mjs';", &[("a.mjs", "import './b.mjs'; await null; export const x = 1;"), ("b.mjs", "import './a.mjs'; export { x } from './a.mjs';"), ("c.mjs", "import { x } from './b.mjs'; console.log(x);")]);
         assert_eq!(out, "1");
+
+        // A module that a cycle member imports does not wait for the cycle while it evaluates.
+        let out = run_esm("import './a.mjs';", &[("a.mjs", "import './b.mjs'; import './d.mjs';"), ("b.mjs", "import './a.mjs'; import './c.mjs'; await null; console.log('b');"), ("c.mjs", "import './b.mjs';"), ("d.mjs", "import './c.mjs'; console.log('d');")]);
+        assert_eq!(out, "d\nb");
+
+        // A failure of the cycle root stops the importers of its members.
+        let src = "try { await import('./a.mjs'); } catch (e) { console.log('fail', e.message); }";
+        let out = run_esm(src, &[("a.mjs", "import './b.mjs'; import './d.mjs'; console.log('a');"), ("b.mjs", "import './e.mjs'; throw new Error('x');"), ("d.mjs", "import './f.mjs'; console.log('d');"), ("f.mjs", "import './a.mjs'; await null; console.log('f');"), ("e.mjs", "await null;")]);
+        assert_eq!(out, "f\nfail x");
+
+        // A later import of a member of a failed cycle fails too.
+        let src = "try { await import('./a.mjs'); } catch { console.log('first'); } try { await import('./c.mjs'); console.log('ok'); } catch { console.log('second'); }";
+        let out = run_esm(src, &[("a.mjs", "import './b.mjs'; throw new Error('x');"), ("b.mjs", "import './f.mjs';"), ("f.mjs", "import './a.mjs'; await null;"), ("c.mjs", "import './f.mjs';")]);
+        assert_eq!(out, "first\nsecond");
     }
 
     #[rustfmt::skip]

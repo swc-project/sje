@@ -1653,6 +1653,28 @@ impl Vm {
         })
     }
 
+    /// Returns whether the module `key`, or a cycle root of it, is still evaluating, so that
+    /// the module is on the evaluation stack of ECMA-262 InnerModuleEvaluation.
+    fn is_cycle_open(&self, key: &str) -> bool {
+        std::iter::once(key)
+            .chain(self.cycle_root_chain(key))
+            .any(|module| {
+                matches!(
+                    self.module_states.get(module),
+                    Some(ModuleEvalState::Evaluating { .. })
+                )
+            })
+    }
+
+    /// Returns the error of the cycle root of the module `key`, when the cycle root failed.
+    fn cycle_root_error(&self, key: &str) -> Option<JsError> {
+        let root = self.cycle_root_chain(key).last().copied().unwrap_or(key);
+        match self.module_states.get(root) {
+            Some(ModuleEvalState::Failed(err)) => Some(err.clone()),
+            _ => None,
+        }
+    }
+
     /// Returns the cycle roots of the module `key`, then the cycle roots of that root, and
     /// so on. Overlapping cycles can record a module whose own cycle is not complete as the
     /// root of another cycle.
@@ -1731,13 +1753,13 @@ impl Vm {
     fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
         heap.check_execution()?;
         let (eval_fn, deps, has_tla) = match self.module_states.get(key) {
-            Some(
-                ModuleEvalState::Evaluated
-                | ModuleEvalState::Evaluating { .. }
-                | ModuleEvalState::EvaluatingAsync { .. }
-                | ModuleEvalState::Linked { .. },
-            )
-            | None => return Ok(()),
+            Some(ModuleEvalState::Evaluated | ModuleEvalState::EvaluatingAsync { .. }) => {
+                // A module of a cycle fails when the cycle root failed.
+                return self.cycle_root_error(key).map_or(Ok(()), Err);
+            }
+            Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::Linked { .. }) | None => {
+                return Ok(());
+            }
             Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
             Some(ModuleEvalState::Instantiated {
                 eval_fn,
@@ -1770,10 +1792,17 @@ impl Vm {
             }
             // A module waits for the dependencies that are still evaluating asynchronously,
             // and for the cycle roots of the dependencies that are evaluated or in a cycle
-            // (ECMA-262 InnerModuleEvaluation step 11.d).
+            // (ECMA-262 InnerModuleEvaluation step 11.d). A dependency in a cycle that still
+            // evaluates stands for itself, because its cycle root is not known yet.
             let mut pending: Vec<String> = Vec::new();
             for dep in &deps {
-                for module in std::iter::once(dep.as_str()).chain(self.cycle_root_chain(dep)) {
+                let open = self.is_cycle_open(dep);
+                let chain = if open {
+                    Vec::new()
+                } else {
+                    self.cycle_root_chain(dep)
+                };
+                for module in std::iter::once(dep.as_str()).chain(chain) {
                     if self.async_modules.contains_key(module)
                         && !pending.iter().any(|k| k == module)
                     {
@@ -1810,6 +1839,7 @@ impl Vm {
         let is_async = match res {
             Ok(is_async) => is_async,
             Err(err) => {
+                self.fail_open_cycle_members(&err);
                 self.async_modules.remove(key);
                 self.module_states
                     .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
@@ -1825,6 +1855,28 @@ impl Vm {
                 .insert(key.to_owned(), ModuleEvalState::Evaluated);
         }
         Ok(())
+    }
+
+    /// Fails the modules that are in a cycle that still evaluates, when a module on the
+    /// evaluation stack fails. ECMA-262 Evaluate gives every module that is still on the stack
+    /// the error, including the evaluated members of the cycle.
+    fn fail_open_cycle_members(&mut self, err: &JsError) {
+        let members: Vec<String> = self
+            .module_states
+            .iter()
+            .filter(|(key, state)| {
+                matches!(
+                    state,
+                    ModuleEvalState::Evaluated | ModuleEvalState::EvaluatingAsync { .. }
+                ) && self.is_cycle_open(key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for member in members {
+            self.async_modules.remove(&member);
+            self.module_states
+                .insert(member, ModuleEvalState::Failed(err.clone()));
+        }
     }
 
     /// Runs the body of the module `key` that has no top-level `await`, to the end.
@@ -1922,6 +1974,10 @@ impl Vm {
     fn gather_available_ancestors(&mut self, parents: Vec<String>, ready: &mut Vec<String>) {
         for parent in parents {
             if ready.contains(&parent) {
+                continue;
+            }
+            // A module in a cycle whose root failed never runs.
+            if self.cycle_root_error(&parent).is_some() {
                 continue;
             }
             let Some(entry) = self.async_modules.get_mut(&parent) else {
