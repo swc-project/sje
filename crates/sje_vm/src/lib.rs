@@ -787,6 +787,32 @@ mod tests {
     }
 
     #[test]
+    fn decorator_receivers() {
+        let result = run_js("const o = { d(v) { console.log(this === o); } }; @o.d class A {}");
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const o = { p: { d(v) { console.log(this === o.p); } } }; class A { @o.p.d m() {} }",
+        );
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const o = { d(v) { console.log(this === o); } }; class A { @o.d static f = 1; }",
+        );
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const o = { d() { return function () { console.log(this === o); }; } }; @o.d() class A {}",
+        );
+        assert_eq!(result, "false");
+
+        let result = run_js(
+            "const o = { d(v) { 'use strict'; console.log(this === undefined); } }; const f = o.d; @f class A {}",
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn class_element_decorators() {
         let result = run_js(
             "function d(v, x) { console.log(x.kind, x.name, x.static); } class A { @d m() {} @d static s() {} @d get g() { return 1; } @d set g(v) {} @d f = 1; @d static sf = 2; }",

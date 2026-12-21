@@ -8462,9 +8462,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let mut class_dec_regs = Vec::new();
         for id in class_decorators.iter() {
             let dec = self.ast.get_node_in_sub_range(id);
-            let reg = self.cur_mut().alloc_reg();
-            self.compile_expr_into(dec.expression(self.ast), reg)?;
-            class_dec_regs.push(reg);
+            class_dec_regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
         }
         let has_instance_method_decorators = elements.iter().any(|id| {
             let elem = self.ast.get_node_in_sub_range(id);
@@ -8531,16 +8529,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Evaluate all computed element property keys once in source order at class definition time.
         let mut computed_field_keys: FxHashMap<usize, String> = FxHashMap::default();
         let mut computed_method_keys: FxHashMap<usize, u16> = FxHashMap::default();
-        let mut element_dec_regs: FxHashMap<usize, Vec<u16>> = FxHashMap::default();
+        let mut element_dec_regs: FxHashMap<usize, Vec<(u16, u16)>> = FxHashMap::default();
         for (elem_idx, id) in elements.iter().enumerate() {
             let elem = self.ast.get_node_in_sub_range(id);
             if let Some(decorators) = self.element_decorators(elem) {
                 let mut regs = Vec::new();
                 for dec_id in decorators.iter() {
                     let dec = self.ast.get_node_in_sub_range(dec_id);
-                    let reg = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(dec.expression(self.ast), reg)?;
-                    regs.push(reg);
+                    regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
                 }
                 element_dec_regs.insert(elem_idx, regs);
             }
@@ -9269,20 +9265,37 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(reg)
     }
 
-    /// Calls each decorator in `dec_regs`, last first, with the value in `value_reg` and a
+    /// Evaluates the expression of a decorator and returns the registers of the decorator
+    /// and of its receiver. A decorator written as a member expression (`@obj.dec`) keeps
+    /// `obj` as its receiver; any other decorator has the receiver `undefined`. The parser
+    /// drops parentheses, so a parenthesized member expression keeps its receiver too.
+    fn compile_decorator_expr(&mut self, expr: Expr<B>) -> CompileResult<(u16, u16)> {
+        let this_reg = self.cur_mut().alloc_reg();
+        let dec_reg = self.cur_mut().alloc_reg();
+        if let ExprData::MemberExpression(mem) = self.ast.expr_data(expr) {
+            self.compile_member_callee(mem, this_reg, dec_reg)?;
+        } else {
+            self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
+            self.compile_expr_into(expr, dec_reg)?;
+        }
+        Ok((dec_reg, this_reg))
+    }
+
+    /// Calls each decorator in `dec_regs` (the registers of a decorator and of its
+    /// receiver), last first, with the value in `value_reg` and a
     /// new context object for an element of `kind`. A function that a decorator returns
     /// replaces `value_reg`, or is appended to the array in `collect_into`. The decorator
     /// has to return `undefined` or a function.
     fn emit_apply_decorators(
         &mut self,
-        dec_regs: &[u16],
+        dec_regs: &[(u16, u16)],
         kind: u16,
         value_reg: u16,
         name_reg: u16,
         inits_reg: u16,
         collect_into: Option<u16>,
     ) {
-        for &dec_reg in dec_regs.iter().rev() {
+        for &(dec_reg, dec_this) in dec_regs.iter().rev() {
             let save = self.cur().next_reg;
             let ctx = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::NewDecoratorContext {
@@ -9301,9 +9314,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 src: ctx,
             });
             let res = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::Call {
+            self.cur_mut().emit(Instr::CallWithThis {
                 dst: res,
                 callee: dec_reg,
+                this_reg: dec_this,
                 args_start: args,
                 argc: 2,
             });
@@ -9361,7 +9375,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn emit_decorate_field(
         &mut self,
         pd: PropertyDefinition<B>,
-        dec_regs: &[u16],
+        dec_regs: &[(u16, u16)],
         cells: &(String, String),
         key_var: Option<&String>,
     ) -> CompileResult {
