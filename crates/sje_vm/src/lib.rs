@@ -2086,6 +2086,25 @@ mod tests {
         assert_eq!(out, "true");
 
         let out = run_js(
+            "class A { static hi() { return 1; } }\nclass B extends A {}\n[Object.getPrototypeOf(B.bind(null)) === A, B.bind(null).hi()].join();",
+        );
+        assert_eq!(out, "true,1");
+
+        let out = run_js(
+            "function P() {}\nP.k = 1;\nfunction f() {}\nObject.setPrototypeOf(f, P); f.bind(null).k;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() {}\nconst a = [7];\nObject.setPrototypeOf(f, a); Object.getPrototypeOf(Function.prototype.bind.call(f, null)) === a;",
+        );
+        assert_eq!(out, "true");
+
+        let out =
+            run_js("function f() {}\nObject.getPrototypeOf(f.bind(null)) === Function.prototype;");
+        assert_eq!(out, "true");
+
+        let out = run_js(
             "class A {}\nclass B extends new Proxy(A, {}) {}\n['call' in B, 'x' in B].join();",
         );
         assert_eq!(out, "true,false");

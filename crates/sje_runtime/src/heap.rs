@@ -6360,7 +6360,20 @@ impl Heap {
 
     /// Allocates a new object carrying an [`ExoticObject`] payload.
     pub fn alloc_exotic_object(&mut self, proto: Option<ObjId>, exotic: ExoticObject) -> ObjId {
-        let id = self.alloc_object_with_proto(proto);
+        self.alloc_exotic_object_with_proto_value(
+            proto.map_or(JsValue::NULL, JsValue::from_obj_id),
+            exotic,
+        )
+    }
+
+    /// Allocates an exotic object whose `[[Prototype]]` is `proto`: `null` or an object-like
+    /// value, including an array, `Map`, `Set`, or function.
+    pub fn alloc_exotic_object_with_proto_value(
+        &mut self,
+        proto: JsValue,
+        exotic: ExoticObject,
+    ) -> ObjId {
+        let id = self.alloc_object_with_proto_value(proto);
         self.get_object_mut(id).set_exotic(exotic);
         self.sync_object_view(id);
         self.bump_proto_set_version();

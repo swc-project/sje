@@ -3155,19 +3155,9 @@ fn function_bind(
     heap.push_gc_roots(&bound_args);
     let result = (|| -> JsResult<JsValue> {
         // BoundFunctionCreate: the bound function inherits from the prototype of its
-        // target. A bound function object cannot inherit from a function value, so
-        // that case keeps `%Function.prototype%`.
-        let target_proto = heap.get_prototype_of_val(invoker, this_val)?;
-        heap.push_gc_root(target_proto);
-        let bound_proto = if target_proto.is_null() {
-            None
-        } else {
-            Some(
-                target_proto
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.function_proto),
-            )
-        };
+        // target, which can be any object-like value, including a function.
+        let bound_proto = heap.get_prototype_of_val(invoker, this_val)?;
+        heap.push_gc_root(bound_proto);
         let len_key = heap.well_known.length;
         let bound_len = if heap.has_own_property_invoker(invoker, this_val, len_key)? {
             let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
@@ -3196,7 +3186,7 @@ fn function_bind(
             .unwrap_or_default();
         let bound_name = format!("bound {target_name}");
 
-        let bound_obj = heap.alloc_exotic_object(
+        let bound_obj = heap.alloc_exotic_object_with_proto_value(
             bound_proto,
             ExoticObject::BoundFunction(Box::new(BoundFunctionState {
                 target: this_val,
