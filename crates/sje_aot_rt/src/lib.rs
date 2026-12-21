@@ -19,7 +19,7 @@ use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc, class_constructor_call_er
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
-    run_linked_module_with_limits,
+    run_linked_module_in_heap, run_linked_module_with_limits,
 };
 
 /// Maximum fixed parameter count for direct-register native ABI.

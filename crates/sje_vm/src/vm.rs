@@ -1454,7 +1454,7 @@ impl Vm {
                     .insert(key.to_owned(), ModuleEvalState::Evaluated);
                 return Ok(ns);
             }
-            ModuleSource::Compiled(module) => module,
+            ModuleSource::Compiled(module) => *module,
             ModuleSource::Host(init) => {
                 let mut names = Vec::new();
                 for (name, value) in init(heap)? {
@@ -1860,6 +1860,31 @@ impl Vm {
         let const_off = self.prepared.consts.len() as u32;
         let fn_off = self.prepared.module.functions.len() as u32;
         let site_off = self.prepared.module.template_sites.len() as u32;
+
+        // Keep the source text only when a function needs it. When the source text would
+        // grow past `u32::MAX` bytes, the functions lose their source ranges.
+        let has_source = module.functions.iter().any(|f| !f.source.is_empty());
+        let source_off = u32::try_from(self.prepared.module.source.len())
+            .ok()
+            .filter(|&off| {
+                u32::try_from(module.source.len()).is_ok_and(|n| off.checked_add(n).is_some())
+            });
+        match source_off {
+            Some(off) if has_source => {
+                for func in &mut module.functions {
+                    if !func.source.is_empty() {
+                        func.source.start += off;
+                        func.source.end += off;
+                    }
+                }
+                self.prepared.module.source.push_str(&module.source);
+            }
+            _ => {
+                for func in &mut module.functions {
+                    func.source = Default::default();
+                }
+            }
+        }
 
         let new_str_ids: Vec<StrId> = module.strings.iter().map(|s| heap.intern(s)).collect();
         let new_consts: Vec<JsValue> = module
@@ -7089,6 +7114,21 @@ impl JsInvoker for Vm {
     fn closure_is_strict(&self, heap: &Heap, fid: FuncId) -> Option<bool> {
         let proto_id = heap.get_closure(fid).proto_id as usize;
         Some(self.prepared.module.functions[proto_id].strict)
+    }
+
+    fn closure_source_text(&self, heap: &Heap, fid: FuncId) -> Option<String> {
+        let module = &self.prepared.module;
+        let range = module
+            .functions
+            .get(heap.get_closure(fid).proto_id as usize)?
+            .source;
+        if range.is_empty() {
+            return None;
+        }
+        module
+            .source
+            .get(range.start as usize..range.end as usize)
+            .map(str::to_owned)
     }
 
     fn eval_source(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
