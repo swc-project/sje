@@ -206,6 +206,11 @@ fn uncaught() {
     assert!(!ok);
     assert_eq!(error, "Uncaught Error: boom\n");
 
+    let (ok, error) =
+        eval_error("class V extends Error { get name() { return 'V'; } }; throw new V('bad')");
+    assert!(!ok);
+    assert_eq!(error, "Uncaught V: bad\n");
+
     let (ok, error) = eval_error("throw 5");
     assert!(!ok);
     assert_eq!(error, "Uncaught 5\n");

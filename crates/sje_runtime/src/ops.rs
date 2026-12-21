@@ -22,6 +22,17 @@ fn console_function_text(name: &str) -> String {
     }
 }
 
+/// Joins the `name` and `message` of an error as `name: message`.
+fn join_error_header(name: String, msg: String) -> String {
+    if name.is_empty() {
+        return msg;
+    }
+    if msg.is_empty() {
+        return name;
+    }
+    format!("{name}: {msg}")
+}
+
 /// Joins `items` as `prefix { a, b }`, or `prefix {}` when there are none.
 fn console_braced(prefix: &str, items: &[String]) -> String {
     let prefix = if prefix.is_empty() {
@@ -410,13 +421,7 @@ impl Heap {
                 self.value_to_string_inner(msg_val, visited, depth + 1)
             };
             visited.pop();
-            if name.is_empty() {
-                return msg;
-            }
-            if msg.is_empty() {
-                return name;
-            }
-            return format!("{name}: {msg}");
+            return join_error_header(name, msg);
         }
         if let Some(prim) = self.convertible_wrapper_value(val) {
             return self.value_to_string_inner(prim, visited, depth);
@@ -544,6 +549,51 @@ impl Heap {
             return self.format_console_object(oid, depth);
         }
         self.value_to_string(val)
+    }
+
+    /// Formats `val` like [`Heap::format_console_value`], and reads the `name` and
+    /// `message` of an error object through its accessors.
+    ///
+    /// The `&self` formatter cannot run JavaScript, so it reads the stored
+    /// placeholder of an accessor property. A getter that throws leaves the
+    /// result of [`Heap::format_console_value`]. Errors nested in other values
+    /// still use the `&self` formatter.
+    pub fn format_console_value_invoking(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> String {
+        if let Some(oid) = val.as_obj_id()
+            && self.is_branded_error(oid)
+        {
+            let mark = self.push_gc_roots(&[val]);
+            let header = self.error_header_invoking(invoker, val);
+            self.truncate_gc_roots(mark);
+            if let Ok(header) = header {
+                return header;
+            }
+        }
+        self.format_console_value(val, 0)
+    }
+
+    fn error_header_invoking(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        err: JsValue,
+    ) -> JsResult<String> {
+        let name_val = self.get_property_invoker(invoker, err, self.well_known.name)?;
+        let name = if name_val.is_undefined() {
+            "Error".to_owned()
+        } else {
+            self.value_to_string(name_val)
+        };
+        let msg_val = self.get_property_invoker(invoker, err, self.well_known.message)?;
+        let msg = if msg_val.is_undefined() {
+            String::new()
+        } else {
+            self.value_to_string(msg_val)
+        };
+        Ok(join_error_header(name, msg))
     }
 
     /// Formats `val` as a child of an array, object, or collection: strings are quoted.
@@ -698,6 +748,24 @@ impl Heap {
     pub fn format_uncaught(&self, err: &JsError) -> String {
         match err {
             JsError::Thrown(val) => format!("Uncaught {}", self.format_console_value(*val, 0)),
+            JsError::Runtime { .. } => err.to_string(),
+        }
+    }
+
+    /// Formats an uncaught exception like [`Heap::format_uncaught`], and reads the
+    /// `name` and `message` of a thrown error through its accessors with `invoker`.
+    pub fn format_uncaught_invoking(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        err: &JsError,
+    ) -> String {
+        match err {
+            JsError::Thrown(val) => {
+                format!(
+                    "Uncaught {}",
+                    self.format_console_value_invoking(invoker, *val)
+                )
+            }
             JsError::Runtime { .. } => err.to_string(),
         }
     }

@@ -1223,13 +1223,13 @@ fn builtin_symbol(
 
 // --- console ---
 
-fn format_console_args(heap: &Heap, args: &[JsValue]) -> String {
+fn format_console_args(heap: &mut Heap, invoker: &mut dyn JsInvoker, args: &[JsValue]) -> String {
     let mut line = String::new();
     for (idx, &arg) in args.iter().enumerate() {
         if idx > 0 {
             line.push(' ');
         }
-        line.push_str(&heap.format_console_value(arg, 0));
+        line.push_str(&heap.format_console_value_invoking(invoker, arg));
     }
     line
 }
@@ -1271,48 +1271,48 @@ fn console_label(
 
 fn console_log(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    console_line(heap, format_console_args(heap, args), false);
+    let line = format_console_args(heap, invoker, args);
+    console_line(heap, line, false);
     Ok(JsValue::UNDEFINED)
 }
 
 fn console_warn(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    console_line(heap, format_console_args(heap, args), true);
+    let line = format_console_args(heap, invoker, args);
+    console_line(heap, line, true);
     Ok(JsValue::UNDEFINED)
 }
 
 fn console_dir(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    console_line(
-        heap,
-        heap.format_console_value(args.first().copied().unwrap_or(JsValue::UNDEFINED), 0),
-        false,
-    );
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let line = heap.format_console_value_invoking(invoker, value);
+    console_line(heap, line, false);
     Ok(JsValue::UNDEFINED)
 }
 
 fn console_trace(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let line = if args.is_empty() {
         "Trace".to_owned()
     } else {
-        format!("Trace: {}", format_console_args(heap, args))
+        format!("Trace: {}", format_console_args(heap, invoker, args))
     };
     console_line(heap, line, true);
     Ok(JsValue::UNDEFINED)
@@ -1320,12 +1320,13 @@ fn console_trace(
 
 fn console_group(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     if !args.is_empty() {
-        console_line(heap, format_console_args(heap, args), false);
+        let line = format_console_args(heap, invoker, args);
+        console_line(heap, line, false);
     }
     heap.console_groups += 1;
     Ok(JsValue::UNDEFINED)
@@ -1382,7 +1383,7 @@ fn console_count_reset(
 
 fn console_assert(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -1390,7 +1391,7 @@ fn console_assert(
         let line = if args.len() > 1 {
             format!(
                 "Assertion failed: {}",
-                format_console_args(heap, &args[1..])
+                format_console_args(heap, invoker, &args[1..])
             )
         } else {
             "Assertion failed".to_owned()
@@ -1428,7 +1429,7 @@ fn print_timer(
         let mut line = format!("{label}: {ms:.3}ms");
         if !end && args.len() > 1 {
             line.push(' ');
-            line.push_str(&format_console_args(heap, &args[1..]));
+            line.push_str(&format_console_args(heap, invoker, &args[1..]));
         }
         console_line(heap, line, false);
     }
