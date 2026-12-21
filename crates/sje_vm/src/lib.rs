@@ -2881,6 +2881,21 @@ mod tests {
             run_js("globalThis.b = 'G'; function f(a = () => b, b = 2) { return a(); }\nf();");
         assert_eq!(out, "2");
 
+        let out = run_js_err("function f(a = (() => b)(), b = 2) { return a; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = (() => b)(), b) { return a; }\nf(undefined, 1)");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = (() => b)(), { b } = { b: 2 }) { return a; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = (() => a)()) { return a; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("function f(a = () => b, { b } = { b: 2 }) { return a(); }\nf();");
+        assert_eq!(out, "2");
+
         let out = run_js_err("function f(a = () => c, b = 2) { var c = 1; return a(); }\nf()");
         assert_eq!(out, "ReferenceError");
 

@@ -5953,6 +5953,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             self.resolve_variable(name)
                         } else if is_var {
                             self.cur().lookup_local(name)
+                        } else if self.cur().in_formal_params {
+                            // `predeclare_param_bindings` already bound a captured name.
+                            self.cur()
+                                .lookup_local(name)
+                                .filter(|s| matches!(s, VarStorage::LocalCell(_)))
                         } else {
                             None
                         };
@@ -8019,16 +8024,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         })
     }
 
-    /// Binds the captured parameter names of `items` and `rest` before the first initializer
-    /// runs. All parameter names are in the parameter environment before the initializers
-    /// run, so a function in an initializer sees a parameter that follows it (ECMA-262
-    /// FunctionDeclarationInstantiation step 21).
-    fn predeclare_param_bindings(
-        &mut self,
+    /// Collects the binding identifiers of the formal parameters `items` and `rest` into `out`.
+    fn collect_param_idents(
+        &self,
         items: SubRange<FormalParameterItem<B>>,
         rest: Option<FormalParameterRest<B>>,
+        out: &mut Vec<HoistedVar<'a>>,
     ) {
-        let mut idents = Vec::new();
         let patterns = items
             .iter()
             .filter_map(|id| {
@@ -8043,11 +8045,31 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // SAFETY: Every formal parameter pattern node is a binding pattern node, as in
             // `bind_formal_param_pattern`.
             let pat = unsafe { BindingPattern::from_node_id_unchecked(pat.node_id()) };
-            self.collect_pat_idents(pat, &mut idents);
+            self.collect_pat_idents(pat, out);
         }
+    }
+
+    /// Binds the captured parameter names of `items` and `rest` before the first initializer
+    /// runs. All parameter names are in the parameter environment before the initializers
+    /// run, so a function in an initializer sees a parameter that follows it (ECMA-262
+    /// FunctionDeclarationInstantiation step 21).
+    fn predeclare_param_bindings(
+        &mut self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) {
+        let mut idents = Vec::new();
+        self.collect_param_idents(items, rest, &mut idents);
         for HoistedVar { name, captured, .. } in idents {
             if captured {
-                self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                // The binding is uninitialized until its parameter is bound, so a function
+                // in an earlier initializer that reads it throws a `ReferenceError`.
+                let storage = self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                let save = self.cur().next_reg;
+                let reg = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::LoadEmpty { dst: reg });
+                self.emit_store_storage(storage, reg);
+                self.cur_mut().next_reg = save;
             }
         }
     }
@@ -8215,7 +8237,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         };
                         scope = parent;
                     }
-                    if !nested {
+                    if nested {
+                        // A function in the parameter list can run before the parameter is
+                        // bound, and sees the uninitialized binding of the cell.
+                        self.cold_mut().tdz_refs.insert(reference.node);
+                    } else {
                         self.cold_mut().param_tdz_refs.insert(reference.node);
                     }
                 }
@@ -8367,9 +8393,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         self.cur_mut().num_local_cells += 1;
                         slot
                     });
-                    if has_init {
+                    if has_init || existing.is_some() {
                         // The cell must hold the value after the default initializer runs,
-                        // not the argument copied at frame entry.
+                        // not the argument copied at frame entry. A predeclared cell holds
+                        // the uninitialized sentinel until its parameter is bound.
                         self.cur_mut().emit(Instr::SetLocalCell {
                             slot,
                             src: param_reg,
