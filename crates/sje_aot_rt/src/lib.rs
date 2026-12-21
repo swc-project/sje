@@ -549,12 +549,13 @@ unsafe extern "C" fn sje_rt_add_str(ctx: *mut AotContext, a: u64, b: u64) -> u64
         if let Some(sa_id) = va.as_str_id() {
             let heap = (*ctx).heap();
             if let Some(n) = vb.as_i32() {
-                return JsValue::from_str_id(heap.alloc_concat_str_i32_no_limits(sa_id, n))
-                    .raw_bits();
-            }
-            if let Some(sb_id) = vb.as_str_id() {
-                return JsValue::from_str_id(heap.concat_str_str_no_limits(sa_id, sb_id))
-                    .raw_bits();
+                if let Some(id) = heap.alloc_concat_str_i32_no_limits(sa_id, n) {
+                    return JsValue::from_str_id(id).raw_bits();
+                }
+            } else if let Some(sb_id) = vb.as_str_id()
+                && let Some(id) = heap.concat_str_str_no_limits(sa_id, sb_id)
+            {
+                return JsValue::from_str_id(id).raw_bits();
             }
         }
         sje_rt_add_slow(ctx, va, vb)

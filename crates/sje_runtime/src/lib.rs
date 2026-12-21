@@ -2029,16 +2029,16 @@ mod tests {
     fn string_concat_i32_unpaired() {
         let mut heap = Heap::new();
         let high = heap.alloc_utf16(&[0xd83d]);
-        let right = heap.alloc_concat_str_i32(high, -1);
+        let right = heap.alloc_concat_str_i32(high, -1).unwrap();
         assert_eq!(heap.string_units(right), [0xd83d, 45, 49]);
 
-        let right_fast = heap.alloc_concat_str_i32_no_limits(high, -1);
+        let right_fast = heap.alloc_concat_str_i32_no_limits(high, -1).unwrap();
         assert!(heap.strings_eq(right, right_fast));
 
-        let left = heap.alloc_concat_i32_str(-1, high);
+        let left = heap.alloc_concat_i32_str(-1, high).unwrap();
         assert_eq!(heap.string_units(left), [45, 49, 0xd83d]);
 
-        let left_fast = heap.alloc_concat_i32_str_no_limits(-1, high);
+        let left_fast = heap.alloc_concat_i32_str_no_limits(-1, high).unwrap();
         assert!(heap.strings_eq(left, left_fast));
     }
 
@@ -2048,25 +2048,25 @@ mod tests {
             let expected_ascii = expected_str.is_ascii();
 
             let before = heap.alloc_since_gc;
-            let right = heap.alloc_concat_str_i32(s_id, n);
+            let right = heap.alloc_concat_str_i32(s_id, n).unwrap();
             let right_delta = heap.alloc_since_gc - before;
             assert_eq!(heap.get_str(right), format!("{expected_str}{n}"));
             assert_eq!(heap.get_string(right).is_ascii(), expected_ascii);
 
             let before_nl = heap.alloc_since_gc;
-            let right_nl = heap.alloc_concat_str_i32_no_limits(s_id, n);
+            let right_nl = heap.alloc_concat_str_i32_no_limits(s_id, n).unwrap();
             assert_eq!(heap.alloc_since_gc - before_nl, right_delta);
             assert_eq!(heap.get_str(right_nl), format!("{expected_str}{n}"));
             assert_eq!(heap.get_string(right_nl).is_ascii(), expected_ascii);
 
             let before = heap.alloc_since_gc;
-            let left = heap.alloc_concat_i32_str(n, s_id);
+            let left = heap.alloc_concat_i32_str(n, s_id).unwrap();
             let left_delta = heap.alloc_since_gc - before;
             assert_eq!(heap.get_str(left), format!("{n}{expected_str}"));
             assert_eq!(heap.get_string(left).is_ascii(), expected_ascii);
 
             let before_nl = heap.alloc_since_gc;
-            let left_nl = heap.alloc_concat_i32_str_no_limits(n, s_id);
+            let left_nl = heap.alloc_concat_i32_str_no_limits(n, s_id).unwrap();
             assert_eq!(heap.alloc_since_gc - before_nl, left_delta);
             assert_eq!(heap.get_str(left_nl), format!("{n}{expected_str}"));
             assert_eq!(heap.get_string(left_nl).is_ascii(), expected_ascii);
@@ -2133,8 +2133,8 @@ mod tests {
             } else {
                 i * 17
             };
-            let s1 = heap.alloc_concat_str_i32(long_arena_prefix, n);
-            let s2 = heap.alloc_concat_i32_str(n, prefix);
+            let s1 = heap.alloc_concat_str_i32(long_arena_prefix, n).unwrap();
+            let s2 = heap.alloc_concat_i32_str(n, prefix).unwrap();
             assert_eq!(heap.get_str(s1), format!("{long_arena_prefix_text}{n}"));
             assert_eq!(heap.get_str(s2), format!("{n}item-"));
             if i % 50 == 0 {

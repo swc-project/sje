@@ -12499,6 +12499,31 @@ mod tests {
     }
 
     #[test]
+    fn string_length_limit() {
+        let setup = "var s = 'x'.repeat(2 ** 29); var n = s.length; function name(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }";
+
+        let out = run_js(&format!("{setup} name(() => s + s)"));
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(&format!(
+            "{setup} name(() => {{ s += s; }}) + ' ' + (s.length === n)"
+        ));
+        assert_eq!(out, "RangeError true");
+
+        let out = run_js(&format!("{setup} name(() => `${{s}}${{s}}`)"));
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(&format!("{setup} name(() => [s, s].join(''))"));
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(&format!("{setup} name(() => [s, {{}}, s].join(''))"));
+        assert_eq!(out, "RangeError");
+
+        let out = run_js("'ab' + 'cd' + 1 + ['x', 'y'].join('-')");
+        assert_eq!(out, "abcd1x-y");
+    }
+
+    #[test]
     fn string_prototype_coercion() {
         let out = run_js("'lego'.charAt({ valueOf() { return 1; } })");
         assert_eq!(out, "e");

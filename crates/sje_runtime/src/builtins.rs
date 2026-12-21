@@ -2109,6 +2109,7 @@ fn string_replace_string(
                 } else {
                     s.replacen(search, template, 1)
                 };
+                crate::string_proto::check_string_bytes(heap, out.len())?;
                 return Ok(JsValue::from_str_id(heap.alloc_string(out)));
             }
         }
@@ -2157,9 +2158,9 @@ fn string_replace_string(
             end_of_last = p + search.len();
         }
         out.extend_from_slice(&units[end_of_last..]);
-        Ok(JsValue::from_str_id(
-            heap.alloc_string(String::from_utf16_lossy(&out)),
-        ))
+        let out = String::from_utf16_lossy(&out);
+        crate::string_proto::check_string_bytes(heap, out.len())?;
+        Ok(JsValue::from_str_id(heap.alloc_string(out)))
     })();
     heap.truncate_gc_roots(mark);
     res
@@ -2687,7 +2688,10 @@ fn array_join(
                     }
                 }
             }
-            if fast_ok && !len_overflow {
+            if fast_ok && (len_overflow || total_len > crate::heap::MAX_STRING_BYTES) {
+                return Err(JsError::range_error("Invalid string length"));
+            }
+            if fast_ok {
                 if !has_other && total_len == 0 {
                     return Ok(JsValue::from_str_id(heap.well_known.empty));
                 }
@@ -2817,6 +2821,10 @@ fn array_join(
                         push_elem(&mut out, &mut i32_buf, el);
                     }
                 }
+                // The estimate for a non-integer number can be too small.
+                if out.len() > crate::heap::MAX_STRING_BYTES {
+                    return Err(JsError::range_error("Invalid string length"));
+                }
 
                 return Ok(JsValue::from_str_id(
                     heap.alloc_string_with_ascii(out, all_ascii),
@@ -2838,6 +2846,9 @@ fn array_join(
             if idx > 0 {
                 out.push_str(&sep_owned);
             }
+            if out.len() > crate::heap::MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
+            }
             let el =
                 heap.get_element_invoker(invoker, this_val, JsValue::from_number(idx as f64))?;
             if !el.is_nullish() && !el.is_empty() {
@@ -2848,6 +2859,9 @@ fn array_join(
                 let sid = sid_res?;
                 out.push_str(heap.get_str(sid));
             }
+        }
+        if out.len() > crate::heap::MAX_STRING_BYTES {
+            return Err(JsError::range_error("Invalid string length"));
         }
         Ok(out)
     })();

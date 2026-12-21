@@ -2007,11 +2007,17 @@ pub(crate) fn join(
                 if k > 0 {
                     out.push_str(&sep);
                 }
+                if out.len() > crate::heap::MAX_STRING_BYTES {
+                    return Err(JsError::range_error("Invalid string length"));
+                }
                 let v = get_index(heap, inv, o, k)?;
                 if !v.is_nullish() {
                     let sid = heap.to_string_checked(inv, v)?;
                     out.push_str(heap.get_str(sid));
                 }
+            }
+            if out.len() > crate::heap::MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
             }
             Ok(out)
         })?

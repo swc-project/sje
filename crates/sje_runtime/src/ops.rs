@@ -8,7 +8,7 @@ use sje_value::{JsValue, ObjId, StrId, format_js_i32, format_js_number, to_int32
 
 use crate::{
     error::{JsError, JsResult},
-    heap::{FnNameSlot, Heap, JsInvoker, NoopInvoker, PropKey, PropKind},
+    heap::{FnNameSlot, Heap, JsInvoker, MAX_STRING_BYTES, NoopInvoker, PropKey, PropKind},
     shape::ShapeIc,
 };
 
@@ -48,7 +48,7 @@ impl PrimitiveHint {
 fn concat_two_strs(a: &str, b: &str) -> String {
     let a_len = a.len();
     let b_len = b.len();
-    let total = a_len.checked_add(b_len).expect("string length overflow");
+    let total = a_len + b_len;
     let mut out = String::with_capacity(total);
     // SAFETY: `a` and `b` are valid UTF-8 and `out` has capacity >= `total`.
     unsafe {
@@ -751,16 +751,19 @@ impl Heap {
         &mut self,
         sa_id: StrId,
         sb_id: StrId,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let sa = self.get_string(sa_id);
         let sb = self.get_string(sb_id);
         let a_len = sa.len();
         if a_len == 0 {
-            return sb_id;
+            return Some(sb_id);
         }
         let b_len = sb.len();
         if b_len == 0 {
-            return sa_id;
+            return Some(sa_id);
+        }
+        if a_len + b_len > MAX_STRING_BYTES {
+            return None;
         }
         let is_ascii = sa.is_ascii() && sb.is_ascii();
         if !is_ascii
@@ -768,20 +771,21 @@ impl Heap {
         {
             let mut units = self.string_units(sa_id);
             units.extend(self.string_units(sb_id));
-            return self.alloc_utf16(&units);
+            return Some(self.alloc_utf16(&units));
         }
         let a_ptr = sa.as_bytes().as_ptr();
         let b_ptr = sb.as_bytes().as_ptr();
         // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
         // remain valid while allocating the destination string.
-        unsafe {
+        Some(unsafe {
             self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(a_ptr, a_len, b_ptr, b_len, is_ascii)
-        }
+        })
     }
 
-    /// No-limits AOT fast path for concatenating two strings.
+    /// No-limits AOT fast path for concatenating two strings. Returns `None`
+    /// when the result is longer than [`MAX_STRING_BYTES`].
     #[inline]
-    pub fn concat_str_str_no_limits(&mut self, sa_id: StrId, sb_id: StrId) -> StrId {
+    pub fn concat_str_str_no_limits(&mut self, sa_id: StrId, sb_id: StrId) -> Option<StrId> {
         self.concat_str_str_inner::<false>(sa_id, sb_id)
     }
 
@@ -793,19 +797,19 @@ impl Heap {
     ) -> Option<JsValue> {
         if let Some(sa_id) = a.as_str_id() {
             if let Some(n) = b.as_i32() {
-                return Some(JsValue::from_str_id(
-                    self.alloc_concat_str_i32_inner::<CHECK_LIMITS>(sa_id, n),
-                ));
+                return self
+                    .alloc_concat_str_i32_inner::<CHECK_LIMITS>(sa_id, n)
+                    .map(JsValue::from_str_id);
             }
             if let Some(sb_id) = b.as_str_id() {
-                return Some(JsValue::from_str_id(
-                    self.concat_str_str_inner::<CHECK_LIMITS>(sa_id, sb_id),
-                ));
+                return self
+                    .concat_str_str_inner::<CHECK_LIMITS>(sa_id, sb_id)
+                    .map(JsValue::from_str_id);
             }
         } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
-            return Some(JsValue::from_str_id(
-                self.alloc_concat_i32_str_inner::<CHECK_LIMITS>(n, sb_id),
-            ));
+            return self
+                .alloc_concat_i32_str_inner::<CHECK_LIMITS>(n, sb_id)
+                .map(JsValue::from_str_id);
         }
         None
     }
@@ -858,8 +862,17 @@ impl Heap {
             if let Some(res) = self.add_str_fast(a, b) {
                 return Ok(res);
             }
+            // Reject an over-long string operand before `value_to_string` copies it.
+            let str_len =
+                |heap: &Self, v: JsValue| v.as_str_id().map_or(0, |id| heap.get_string(id).len());
+            if str_len(self, a) + str_len(self, b) > MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
+            }
             let sa = self.value_to_string(a);
             let sb = self.value_to_string(b);
+            if sa.len() + sb.len() > MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
+            }
             let out = concat_two_strs(&sa, &sb);
             let id = self.alloc_string(out);
             return Ok(JsValue::from_str_id(id));
