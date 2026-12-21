@@ -60,6 +60,7 @@ fn may_allocate_without_gc_poll(instr: Instr) -> bool {
             | Instr::Nop
             | Instr::CoerceThis
             | Instr::SetGlobal { .. }
+            | Instr::InitGlobal { .. }
             | Instr::GetUpval { .. }
             | Instr::SetUpval { .. }
             | Instr::SetProto { .. }

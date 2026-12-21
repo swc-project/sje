@@ -23,8 +23,10 @@ mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
+mod shared_string;
 mod string_proto;
 pub mod temporal;
+mod utf16_index;
 pub mod weak;
 pub mod wrapper;
 
@@ -515,6 +517,28 @@ mod tests {
 
     fn strs_of<'a>(heap: &'a Heap, ids: &[StrId]) -> Vec<&'a str> {
         ids.iter().map(|&id| heap.get_str(id)).collect()
+    }
+
+    #[test]
+    fn array_push_intrinsic_tracking() {
+        let mut heap = Heap::new();
+        let push = heap.well_known.push;
+        let proto = heap.protos.array_proto;
+        assert!(heap.array_push_is_intrinsic());
+
+        let extra = heap.intern("extra");
+        heap.set_object_prop(proto, extra, JsValue::from_i32(1));
+        assert!(heap.array_push_is_intrinsic());
+
+        let original = heap.get_object_prop(proto, push);
+        heap.set_object_prop(proto, push, JsValue::from_i32(2));
+        assert!(!heap.array_push_is_intrinsic());
+
+        heap.set_object_prop(proto, push, original);
+        assert!(heap.array_push_is_intrinsic());
+
+        heap.delete_object_prop(proto, push);
+        assert!(!heap.array_push_is_intrinsic());
     }
 
     #[test]
@@ -1320,6 +1344,43 @@ mod tests {
     }
 
     #[test]
+    fn gc_threshold_scales_with_live_heap() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 100_000);
+
+        let live: Vec<JsValue> = (0..300_000)
+            .map(|_| JsValue::from_obj_id(heap.alloc_object()))
+            .collect();
+        let holder = JsValue::from_arr_id(heap.alloc_array(live));
+        heap.collect_garbage(&[holder]);
+        assert!(heap.gc_threshold >= 300_000);
+
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 100_000);
+
+        heap.set_gc_threshold(8);
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 8);
+    }
+
+    #[test]
+    fn container_growth_counts_toward_gc_trigger() {
+        let mut heap = Heap::new();
+        let before = heap.alloc_since_gc;
+        for _ in 0..100 {
+            heap.charge_map_entry();
+        }
+        assert!(heap.alloc_since_gc > before);
+
+        let before = heap.alloc_since_gc;
+        for _ in 0..1000 {
+            heap.charge_array_growth(1).unwrap();
+        }
+        assert!(heap.alloc_since_gc > before);
+    }
+
+    #[test]
     fn object_slot_pool_delete_and_gc_recycling() {
         let mut heap = Heap::new();
         let keys: Vec<StrId> = ["a", "b", "c", "d", "e"]
@@ -1441,6 +1502,55 @@ mod tests {
 
     fn regexp_rejects(pattern: &str, flags: &str) -> bool {
         CompiledRegExp::compile(pattern, flags).is_err()
+    }
+
+    #[test]
+    fn regexp_ignore_case_canonicalize() {
+        assert!(regexp_matches("b", "i", "B"));
+        assert!(regexp_matches("\u{e9}", "i", "\u{c9}"));
+        assert!(regexp_matches("[\u{430}-\u{44f}]", "i", "\u{416}"));
+
+        assert!(!regexp_matches("k", "i", "\u{212A}"));
+        assert!(!regexp_matches("[a-z]", "i", "\u{212A}"));
+        assert!(regexp_matches("k", "iu", "\u{212A}"));
+
+        assert!(!regexp_matches("s", "i", "\u{17F}"));
+        assert!(regexp_matches("s", "iu", "\u{17F}"));
+
+        assert!(regexp_matches("\u{3c3}", "i", "\u{3c2}"));
+        assert!(regexp_matches("\u{3a3}", "i", "\u{3c2}"));
+        assert!(regexp_matches("[\u{3b1}-\u{3c9}]", "i", "\u{3a3}"));
+        assert!(regexp_matches("(\u{3c3})\\1", "i", "\u{3c3}\u{3c2}"));
+        assert!(regexp_matches("\u{b5}", "i", "\u{3bc}"));
+
+        assert!(!regexp_matches("\u{df}", "i", "\u{1E9E}"));
+        assert!(regexp_matches("\u{df}", "iu", "\u{1E9E}"));
+
+        assert!(regexp_matches("\\w", "iu", "\u{212A}"));
+        assert!(!regexp_matches("\\W", "iu", "\u{212A}"));
+        assert!(!regexp_matches("\\w", "i", "\u{212A}"));
+        assert!(regexp_matches("\\W", "i", "\u{212A}"));
+        assert!(regexp_matches("\\b", "iu", "\u{17F}"));
+        assert!(!regexp_matches("\\b", "i", "\u{17F}"));
+    }
+
+    #[test]
+    fn regexp_long_input_step_budget() {
+        let long = "a".repeat(3_000_000);
+        assert_eq!(regexp_match_end("\\w+", "", &long), 3_000_000);
+        assert!(regexp_matches("^a*$", "", &long));
+        assert!(regexp_matches("^[\\s\\S]*$", "", &long));
+        assert_eq!(
+            regexp_match_end("[^x]*x", "", &(long.clone() + "x")),
+            3_000_001
+        );
+
+        let pairs = "ab".repeat(300_000);
+        assert_eq!(regexp_match_end("(?:a|b)*", "", &pairs), 600_000);
+        assert!(regexp_matches("^(?:a|b)*$", "", &pairs));
+
+        assert!(!regexp_matches("^(a+)+$", "", &("a".repeat(30) + "b")));
+        assert!(!regexp_matches("(a+)+b", "", &"a".repeat(30)));
     }
 
     #[test]
@@ -1763,7 +1873,7 @@ mod tests {
         }
         let mut gc_heap = Heap::new();
         builtins::install_builtins(&mut gc_heap);
-        gc_heap.gc_threshold = 1;
+        gc_heap.set_gc_threshold(1);
         let gc_input = gc_heap.alloc_string(format!("é{}", "ab".repeat(10)));
         let gc_re = gc_heap.alloc_regexp("b", "g").unwrap();
         let li_obj = gc_heap.alloc_object();
@@ -2154,5 +2264,68 @@ mod tests {
         }
         heap.collect_garbage(&[]);
         assert!(heap.string_arena_active_chunks() <= 1);
+    }
+
+    #[test]
+    fn string_append_shares_buffers() {
+        let mut heap = Heap::new();
+        let piece = JsValue::from_str_id(heap.alloc_str("b"));
+        let mut s = JsValue::from_str_id(heap.alloc_str(&"a".repeat(300)));
+        for _ in 0..1000 {
+            s = heap.add_str_fast(s, piece).unwrap();
+        }
+        let expected = format!("{}{}", "a".repeat(300), "b".repeat(1000));
+        assert_eq!(heap.get_str(s.as_str_id().unwrap()), expected);
+        assert!(heap.shared_string_buffers() <= 8);
+
+        heap.collect_garbage(&[s]);
+        assert_eq!(heap.shared_string_buffers(), 1);
+        assert_eq!(heap.get_str(s.as_str_id().unwrap()), expected);
+
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.shared_string_buffers(), 0);
+    }
+
+    #[test]
+    fn utf16_index_lookups() {
+        let mut heap = Heap::new();
+        let text = format!("é{}😀{}", "a".repeat(500), "한".repeat(500));
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let sid = heap.alloc_string(text);
+        assert_eq!(heap.string_utf16_len(sid), units.len());
+        assert_eq!(heap.string_code_unit_at(sid, 128), Some(units[128]));
+        assert_eq!(heap.string_code_unit_at(sid, 501), Some(units[501]));
+        assert_eq!(heap.string_code_unit_at(sid, 502), Some(units[502]));
+        assert_eq!(heap.string_code_unit_at(sid, units.len()), None);
+        assert_eq!(heap.string_utf16_to_byte(sid, 501), (502, false));
+        assert_eq!(heap.string_utf16_to_byte(sid, 502), (502, true));
+        assert_eq!(heap.string_utf16_to_byte(sid, 503), (506, false));
+        assert_eq!(
+            heap.string_utf16_to_byte(sid, units.len() + 9),
+            (heap.get_string(sid).len(), false)
+        );
+        assert_eq!(heap.string_byte_to_utf16(sid, 506), 503);
+        assert_eq!(
+            heap.string_byte_to_utf16(sid, heap.get_string(sid).len()),
+            units.len()
+        );
+    }
+
+    #[test]
+    fn utf16_index_cache_replacement() {
+        let mut heap = Heap::new();
+        let ids: Vec<_> = (0..12)
+            .map(|i| heap.alloc_string(format!("é{}", "a".repeat(400 + i))))
+            .collect();
+        for (i, &sid) in ids.iter().enumerate() {
+            assert_eq!(heap.string_utf16_len(sid), 401 + i);
+        }
+        assert_eq!(heap.string_utf16_len(ids[0]), 401);
+
+        let first = heap.alloc_string(format!("é{}", "a".repeat(400)));
+        assert_eq!(heap.string_utf16_len(first), 401);
+        heap.collect_garbage(&[]);
+        let second = heap.alloc_string(format!("éé{}", "a".repeat(398)));
+        assert_eq!(heap.string_utf16_len(second), 400);
     }
 }
