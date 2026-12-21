@@ -3734,6 +3734,116 @@ mod tests {
     }
 
     #[test]
+    fn class_declaration_inner_binding() {
+        let out = run_js(
+            "class A { static f() { return A; } m() { return A; } } var B = A; A = null; [B.f() === B, new B().m() === B].join();",
+        );
+        assert_eq!(out, "true,true");
+
+        let out = run_js(
+            "(() => { class D { static f() { return D; } } var E = D; D = 1; return E.f() === E; })()",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err("class K { static f() { K = 1; } } K.f()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "function d(c) { return class extends c {}; } @d class K { static f() { K = 1; } } K.f()",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "function d(c) { return c; } @d class A { static f() { return A; } } var B = A; A = null; B.f() === B",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("class K { static f() { try { K = 1; } catch (e) {} } } K.f(); typeof K");
+        assert_eq!(out, "function");
+
+        let out = run_js_err("class E { m() { E++; } } new E().m()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("class G { m() { ({ G } = { G: 1 }); } } new G().m()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("class H { m() { for (H of [1]); } } new H().m()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { class C { m() { C = 2; } } new C().m(); })()");
+        assert_eq!(out, "TypeError");
+
+        let out =
+            run_js("class A { static m() { return A; } } A = 5; [typeof A, typeof A.m].join();");
+        assert_eq!(out, "number,undefined");
+
+        let out = run_js("(() => { class A {} A = 5; return typeof A; })()");
+        assert_eq!(out, "number");
+
+        let out = run_js_err("class A extends (() => A)() {}");
+        assert_eq!(out, "ReferenceError");
+
+        let out =
+            run_js("class A { static x = A; static { A.y = A; } } [A.x === A, A.y === A].join();");
+        assert_eq!(out, "true,true");
+    }
+
+    #[test]
+    fn const_pattern_bindings() {
+        let out = run_js_err("(() => { const { a } = { a: 1 }; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const [a] = [1]; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const [...a] = [1]; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a: { b } } = { a: { b: 1 } }; b = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a = 5 } = {}; a = 2; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a } = { a: 1 }; (() => { a = 2; })(); })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { const { a } = { a: 1 }; a++; })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("const { a } = { a: 1 }; a = 2");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const x of [1]) { x = 2; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const x of [1]) { x++; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const x in { a: 1 }) { x = 2; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("(() => { for (const { length } in { ab: 1 }) { length = 1; } })()");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err("for (const x of [1]) { x = 2; }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("(() => { const { a, b } = { a: 1, b: 2 }; return a + b; })()");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "(() => { const r = []; for (const x of [1, 2]) { r.push(() => x); } return r.map((f) => f()).join(); })()",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "(() => { let { a } = { a: 1 }; a = 2; for (let x of [1]) { x = 2; } for (var y of [1]) { y = 3; } return a + y; })()",
+        );
+        assert_eq!(out, "5");
+    }
+
+    #[test]
     fn array_destructuring_closes_iterator_on_throw() {
         let close_count = |pattern: &str| {
             run_js(&format!(
@@ -9669,6 +9779,64 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn global_function_rebinding() {
+        let out = run_js("function g() { return 1; }\nvar g = function () { return 2; };\ng();");
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("function h() { return 1; }\nfor (var h of [function () { return 2; }]);\nh();");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function f() { return 1; }\nconst a = f();\n(function () { globalThis.f = function () { return 2; }; })();\n[a, f(), globalThis.f()].join();",
+        );
+        assert_eq!(out, "1,2,2");
+
+        let out = run_js("function m() { return 1; }\nthis.m = function () { return 2; };\nm();");
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("function h() { return 1; }\n(0, eval)('h = function () { return 2; }');\nh();");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function k() { return 1; }\nObject.defineProperty(globalThis, 'k', { value: function () { return 2; } });\nk();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function log(x) { return 'real:' + x; }\nfunction work() { return log('a'); }\nglobalThis.log = function (x) { return 'mock:' + x; };\nwork();",
+        );
+        assert_eq!(out, "mock:a");
+
+        let out = run_js(
+            "function r() { return 'r1'; }\nfunction s() { return r(); }\nvar r = function () { return 'r2'; };\ns();",
+        );
+        assert_eq!(out, "r2");
+
+        let out = run_js("function g() { return 1; }\ng = function () { return 2; };\ng();");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function f() { return 1; }\nfunction g() { globalThis.f = function () { return 2; }; }\n[f(g()), f()].join();",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "function f() { return 1; }\nfunction g() { globalThis.f = function () { return 2; }; }\nfunction w() { return f(g()); }\n[w(), w()].join();",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js("function add(a, b) { return a + b; }\nadd(1, 2) + ',' + add(3, 4);");
+        assert_eq!(out, "3,7");
+
+        let out = run_js(
+            "function add(a, b) { return a + b; }\nfunction twice(x) { return add(x, x); }\ntwice(21);",
+        );
+        assert_eq!(out, "42");
+    }
+
+    #[test]
     fn eval_declarations() {
         assert_eq!(run_js("eval('let x = 1; eval(\"x\")')"), "1");
 
@@ -10718,6 +10886,33 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             &[("f.mjs", "export default function fn() { fn = 2; }")],
         );
         assert_eq!(out, "2");
+
+        let out = run_esm(
+            "import c from './c.mjs'; export default [typeof c, c];",
+            &[("c.mjs", "export default class C {}\nC = 5;")],
+        );
+        assert_eq!(out, "number,5");
+
+        let out = run_esm(
+            "import c from './c.mjs'; export default [typeof c, c.name].join();",
+            &[("c.mjs", "export default class C {}")],
+        );
+        assert_eq!(out, "function,C");
+
+        let out = run_esm(
+            "import c from './c.mjs'; export default [typeof c, c.x].join();",
+            &[("c.mjs", "export default class C { static x = 1; }")],
+        );
+        assert_eq!(out, "function,1");
+
+        let out = run_esm(
+            "import A from './a.mjs'; export default A.x;",
+            &[(
+                "a.mjs",
+                "import C from './a.mjs'; export default class A { static x = (() => { try { return typeof C; } catch (e) { return e.name; } })(); }",
+            )],
+        );
+        assert_eq!(out, "ReferenceError");
 
         let out = run_esm(
             "import f from './f.mjs'; export default f();",
@@ -15425,7 +15620,7 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
 
         let run_proto_with_poison =
             |callee: FunctionProto, arg: JsValue| -> (PreparedFuncMeta, JsValue) {
-                let poison = make_proto(
+                let mut poison = make_proto(
                     0,
                     6,
                     Vec::new(),
@@ -15439,11 +15634,23 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
                         Instr::Return { val: 0 },
                     ],
                 );
+                poison.name_str = 1;
+                // A call of a known function runs it only while its global binding holds it.
                 let entry = make_proto(
                     0,
-                    3,
+                    5,
                     Vec::new(),
                     vec![
+                        Instr::MakeClosure {
+                            dst: 3,
+                            proto_id: 1,
+                        },
+                        Instr::SetGlobal { name: 1, src: 3 },
+                        Instr::MakeClosure {
+                            dst: 4,
+                            proto_id: 2,
+                        },
+                        Instr::SetGlobal { name: 0, src: 4 },
                         Instr::CallKnown {
                             dst: 0,
                             proto_id: 1,
@@ -15467,7 +15674,7 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
                 let module = CompiledModule {
                     source: Default::default(),
                     module_record: Default::default(),
-                    strings: vec![String::from("f")],
+                    strings: vec![String::from("f"), String::from("p")],
                     constants: vec![c],
                     functions: vec![entry, poison, callee],
                     template_sites: Vec::new(),

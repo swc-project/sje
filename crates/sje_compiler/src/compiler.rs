@@ -3602,7 +3602,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                 let name = self.ast.get_utf8(id.name(self.ast));
                                 self.cur_mut().declare_local(Cow::Borrowed(name), true);
                                 let init_end = self.ast.span(stmt.node_id()).end;
-                                self.predeclare_tdz_class(c, false, init_end, false);
+                                self.predeclare_tdz_class(c, false, false, init_end, false);
                             }
                             None
                         }
@@ -3690,21 +3690,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn prescan_module_exports(&mut self, stmts: SubRange<Stmt<B>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
-            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt)
-                && let ExportDefaultDeclarationKindData::Function(f) = self
+            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt) {
+                // The local binding of a default function or named class declaration updates
+                // the default export when it changes.
+                let local = match self
                     .ast
                     .export_default_declaration_kind_data(exp.declaration(self.ast))
-            {
-                // A hoisted default function updates the default export when its local
-                // binding changes.
-                let local = f
-                    .id(self.ast)
-                    .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast)));
-                self.cold_mut()
-                    .exported_locals
-                    .entry(Cow::Borrowed(local))
-                    .or_default()
-                    .push(Cow::Borrowed("default"));
+                {
+                    ExportDefaultDeclarationKindData::Function(f) => Some(
+                        f.id(self.ast)
+                            .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast))),
+                    ),
+                    ExportDefaultDeclarationKindData::Class(c) => c
+                        .id(self.ast)
+                        .map(|id| self.ast.get_utf8(id.name(self.ast))),
+                    _ => None,
+                };
+                if let Some(local) = local {
+                    self.cold_mut()
+                        .exported_locals
+                        .entry(Cow::Borrowed(local))
+                        .or_default()
+                        .push(Cow::Borrowed("default"));
+                }
             }
             if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt) {
                 if let Some(decl) = exp.declaration(self.ast) {
@@ -4064,11 +4072,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadUndef { dst });
             }
         }
-        let def_id = self.intern_str("default");
-        self.cur_mut().emit(Instr::ExportBinding {
-            name: def_id,
-            val: dst,
-        });
+        // A named class declaration updates the default export itself, after its static
+        // initializers ran.
+        let binds_class_name = matches!(
+            self.ast
+                .export_default_declaration_kind_data(exp.declaration(self.ast)),
+            ExportDefaultDeclarationKindData::Class(cls) if cls.id(self.ast).is_some()
+        );
+        if !binds_class_name {
+            let def_id = self.intern_str("default");
+            self.cur_mut().emit(Instr::ExportBinding {
+                name: def_id,
+                val: dst,
+            });
+        }
         self.cur_mut().next_reg = save;
         Ok(())
     }
@@ -4349,7 +4366,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             DeclData::VariableDeclaration(vd) => {
                 self.predeclare_tdz_var_decl(vd, None, every_ref);
             }
-            DeclData::Class(cls) => self.predeclare_tdz_class(cls, false, init_end, every_ref),
+            DeclData::Class(cls) => {
+                self.predeclare_tdz_class(cls, false, false, init_end, every_ref)
+            }
             _ => {}
         }
     }
@@ -4358,6 +4377,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         cls: Class<B>,
         is_const: bool,
+        captured: bool,
         init_end: u32,
         every_ref: bool,
     ) {
@@ -4384,7 +4404,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let var = HoistedVar {
             name: self.ast.get_utf8(id.name(self.ast)),
             node: id.node_id().into_raw(),
-            captured: self.is_captured(id.node_id().into_raw()),
+            captured: captured || self.is_captured(id.node_id().into_raw()),
             annex_b: false,
         };
         self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
@@ -5976,6 +5996,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 is_global_top,
                 true,
                 kind == VariableKind::Var,
+                is_const,
             )?;
             // Keep the registers when the pattern declared new locals, for example in a
             // `for (let { a } = o; ...)` head, where the bindings are not hoisted.
@@ -6033,7 +6054,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_global_top: bool,
         declare: bool,
     ) -> CompileResult {
-        self.bind_pattern_with_kind(pat, val_reg, is_global_top, declare, false)
+        self.bind_pattern_with_kind(pat, val_reg, is_global_top, declare, false, false)
     }
 
     fn bind_pattern_with_kind(
@@ -6043,6 +6064,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_global_top: bool,
         declare: bool,
         is_var: bool,
+        is_const: bool,
     ) -> CompileResult {
         match self.ast.binding_pattern_data(pat) {
             BindingPatternData::BindingIdentifier(ident) => {
@@ -6062,6 +6084,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         };
                         self.cur_mut().emit(init);
+                        if is_const {
+                            self.const_globals.insert(name);
+                        }
                     } else {
                         let sync_export = self.is_module
                             && self.cur().is_top_level
@@ -6078,7 +6103,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             Some(s) => s,
                             None => {
                                 let captured = self.is_captured(ident.node_id().into_raw());
-                                self.cur_mut().declare_local(Cow::Borrowed(name), captured)
+                                self.cur_mut().declare_local_with_const(
+                                    Cow::Borrowed(name),
+                                    captured,
+                                    is_const,
+                                )
                             }
                         };
                         self.emit_store_storage(storage, val_reg);
@@ -6121,6 +6150,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     is_global_top,
                     declare,
                     is_var,
+                    is_const,
                 )?;
                 // Registers that the target allocated for new local bindings must stay
                 // reserved.
@@ -6191,6 +6221,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                 }
@@ -6247,6 +6278,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                     let end_pc = self.cur().current_pc();
@@ -6387,6 +6419,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         is_global_top,
                         declare,
                         is_var,
+                        is_const,
                     )?;
                     // Registers that the nested pattern allocated for new local bindings
                     // must stay reserved.
@@ -6425,6 +6458,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                 }
@@ -6997,6 +7031,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         false,
                         true,
                         vd.kind(self.ast) == VariableKind::Var,
+                        matches!(
+                            vd.kind(self.ast),
+                            VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing
+                        ),
                     )?;
                 }
                 Ok(())
@@ -8517,7 +8555,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => false,
             }
         });
-        let inner_name = name.filter(|_| !bind_decl);
         // Evaluate the class decorators in source order before the heritage. They run in the
         // scope around the class, so the inner binding of the class name does not shadow the
         // variables that they use. Their registers stay allocated until the end of the class
@@ -8529,14 +8566,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             class_dec_regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
         }
 
+        // The class body sees an immutable binding of the class name, also for a declaration,
+        // which is separate from the mutable binding that the declaration creates.
         let entered_class_scope =
-            has_computed_keys || has_private_members || inner_name.is_some() || has_decorators;
+            has_computed_keys || has_private_members || name.is_some() || has_decorators;
         if entered_class_scope {
             self.enter_scope();
         }
-        let inner_binding = inner_name.map(|name| {
+        let inner_binding = name.map(|name| {
             if has_super || has_computed_keys || has_decorators {
-                self.predeclare_tdz_class(cls, true, self.ast.span(cls.node_id()).end, false);
+                self.predeclare_tdz_class(cls, true, true, self.ast.span(cls.node_id()).end, false);
             }
             self.cur_mut()
                 .declare_local_with_const(Cow::Borrowed(name), true, true)
@@ -9199,9 +9238,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 });
             } else if let Some(storage) = decl_storage {
                 self.emit_store_storage(storage, dst);
-                if is_module_top {
-                    self.emit_live_export_sync(cname, dst);
-                }
             }
         }
 
@@ -9332,6 +9368,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // The initializers that class decorators add run after the static elements.
         if let Some(inits_reg) = class_inits_reg {
             self.emit_run_initializers_reg(inits_reg, dst, None);
+        }
+
+        // The exports of the declaration see the class only after its static initializers
+        // ran: a read of an export during them, through a circular import, is still in its
+        // temporal dead zone.
+        if bind_decl
+            && is_module_top
+            && decl_storage.is_some()
+            && let Some(cname) = name
+        {
+            self.emit_live_export_sync(cname, dst);
         }
 
         if has_private_members {
@@ -10579,6 +10626,75 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => return true,
             }
         }
+    }
+
+    /// Returns `false` only when evaluating `expr` cannot call a function that the script
+    /// declares or creates, so it cannot replace a global function binding.
+    ///
+    /// The check is conservative: expression kinds that it does not inspect return `true`.
+    /// A conversion of an operand or a getter can run script code, which this check ignores.
+    fn expr_may_call(&self, mut expr: Expr<B>) -> bool {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::NumericLiteral(_)
+                | ExprData::StringLiteral(_)
+                | ExprData::BooleanLiteral(_)
+                | ExprData::NullLiteral(_)
+                | ExprData::BigIntLiteral(_)
+                | ExprData::RegExpLiteral(_)
+                | ExprData::ThisExpression(_)
+                | ExprData::IdentifierReference(_)
+                | ExprData::Function(_)
+                | ExprData::ArrowFunctionExpression(_) => return false,
+                ExprData::ParenthesizedExpression(p) => expr = p.expression(self.ast),
+                ExprData::UnaryExpression(un) => expr = un.argument(self.ast),
+                ExprData::BinaryExpression(bin) => {
+                    if self.expr_may_call(bin.left(self.ast)) {
+                        return true;
+                    }
+                    expr = bin.right(self.ast);
+                }
+                ExprData::LogicalExpression(log) => {
+                    if self.expr_may_call(log.left(self.ast)) {
+                        return true;
+                    }
+                    expr = log.right(self.ast);
+                }
+                ExprData::ConditionalExpression(cond) => {
+                    if self.expr_may_call(cond.test(self.ast))
+                        || self.expr_may_call(cond.consequent(self.ast))
+                    {
+                        return true;
+                    }
+                    expr = cond.alternate(self.ast);
+                }
+                ExprData::MemberExpression(mem) => {
+                    if mem.computed(self.ast) {
+                        match self.ast.property_key_data(mem.property(self.ast)) {
+                            PropertyKeyData::Expr(e) => {
+                                if self.expr_may_call(e) {
+                                    return true;
+                                }
+                            }
+                            PropertyKeyData::IdentifierName(_) => return true,
+                        }
+                    }
+                    expr = mem.object(self.ast);
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    /// Returns `false` only when evaluating `args` cannot call a function that the script
+    /// declares or creates.
+    fn args_may_call(&self, args: SubRange<Argument<B>>) -> bool {
+        args.iter().any(
+            |id| match self.ast.argument_data(self.ast.get_node_in_sub_range(id)) {
+                ArgumentData::Expr(e) => self.expr_may_call(e),
+                ArgumentData::SpreadElement(_) => true,
+            },
+        )
     }
 
     /// Compiles `expr` whose value nobody reads into the scratch register `dst`.
@@ -12187,6 +12303,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Fast path 1: Direct call to known immutable top-level function (`CallKnown`).
         if !self.known_functions.is_empty()
             && !call.optional(self.ast)
+            // A call of the function binding takes the callee before it evaluates the
+            // arguments, so an argument that calls code cannot be allowed to replace it.
+            && !self.args_may_call(args)
             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
         {
             let name = self.ast.get_utf8(ident.name(self.ast));
