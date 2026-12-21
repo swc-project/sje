@@ -8444,6 +8444,16 @@ mod tests {
         let out = run_js("function g() { return 1; }\ng = function () { return 2; };\ng();");
         assert_eq!(out, "2");
 
+        let out = run_js(
+            "function f() { return 1; }\nfunction g() { globalThis.f = function () { return 2; }; }\n[f(g()), f()].join();",
+        );
+        assert_eq!(out, "1,2");
+
+        let out = run_js(
+            "function f() { return 1; }\nfunction g() { globalThis.f = function () { return 2; }; }\nfunction w() { return f(g()); }\n[w(), w()].join();",
+        );
+        assert_eq!(out, "1,2");
+
         let out = run_js("function add(a, b) { return a + b; }\nadd(1, 2) + ',' + add(3, 4);");
         assert_eq!(out, "3,7");
 

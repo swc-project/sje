@@ -9928,6 +9928,75 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Returns `false` only when evaluating `expr` cannot call a function that the script
+    /// declares or creates, so it cannot replace a global function binding.
+    ///
+    /// The check is conservative: expression kinds that it does not inspect return `true`.
+    /// A conversion of an operand or a getter can run script code, which this check ignores.
+    fn expr_may_call(&self, mut expr: Expr<B>) -> bool {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::NumericLiteral(_)
+                | ExprData::StringLiteral(_)
+                | ExprData::BooleanLiteral(_)
+                | ExprData::NullLiteral(_)
+                | ExprData::BigIntLiteral(_)
+                | ExprData::RegExpLiteral(_)
+                | ExprData::ThisExpression(_)
+                | ExprData::IdentifierReference(_)
+                | ExprData::Function(_)
+                | ExprData::ArrowFunctionExpression(_) => return false,
+                ExprData::ParenthesizedExpression(p) => expr = p.expression(self.ast),
+                ExprData::UnaryExpression(un) => expr = un.argument(self.ast),
+                ExprData::BinaryExpression(bin) => {
+                    if self.expr_may_call(bin.left(self.ast)) {
+                        return true;
+                    }
+                    expr = bin.right(self.ast);
+                }
+                ExprData::LogicalExpression(log) => {
+                    if self.expr_may_call(log.left(self.ast)) {
+                        return true;
+                    }
+                    expr = log.right(self.ast);
+                }
+                ExprData::ConditionalExpression(cond) => {
+                    if self.expr_may_call(cond.test(self.ast))
+                        || self.expr_may_call(cond.consequent(self.ast))
+                    {
+                        return true;
+                    }
+                    expr = cond.alternate(self.ast);
+                }
+                ExprData::MemberExpression(mem) => {
+                    if mem.computed(self.ast) {
+                        match self.ast.property_key_data(mem.property(self.ast)) {
+                            PropertyKeyData::Expr(e) => {
+                                if self.expr_may_call(e) {
+                                    return true;
+                                }
+                            }
+                            PropertyKeyData::IdentifierName(_) => return true,
+                        }
+                    }
+                    expr = mem.object(self.ast);
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    /// Returns `false` only when evaluating `args` cannot call a function that the script
+    /// declares or creates.
+    fn args_may_call(&self, args: SubRange<Argument<B>>) -> bool {
+        args.iter().any(
+            |id| match self.ast.argument_data(self.ast.get_node_in_sub_range(id)) {
+                ArgumentData::Expr(e) => self.expr_may_call(e),
+                ArgumentData::SpreadElement(_) => true,
+            },
+        )
+    }
+
     /// Compiles `expr` whose value nobody reads into the scratch register `dst`.
     fn compile_expr_for_effect(&mut self, expr: Expr<B>, dst: u16) -> CompileResult {
         match self.ast.expr_data(expr) {
@@ -11534,6 +11603,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Fast path 1: Direct call to known immutable top-level function (`CallKnown`).
         if !self.known_functions.is_empty()
             && !call.optional(self.ast)
+            // A call of the function binding takes the callee before it evaluates the
+            // arguments, so an argument that calls code cannot be allowed to replace it.
+            && !self.args_may_call(args)
             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
         {
             let name = self.ast.get_utf8(ident.name(self.ast));
