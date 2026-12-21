@@ -4899,6 +4899,7 @@ mod tests {
                 catch_reg: 1,
             }],
             return_handlers: Vec::new(),
+            source: Default::default(),
             code: vec![
                 Instr::LoadInt { dst: 0, imm: 0 },
                 Instr::JumpIfFalse { cond: 0, target: 5 },
