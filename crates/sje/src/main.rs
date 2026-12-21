@@ -14,7 +14,7 @@ use std::{
 
 #[cfg(feature = "jit")]
 use sje_aot::AotEngine;
-use sje_aot::{Triple, emit_object_bytes, emit_target_object_bytes};
+use sje_aot::{Triple, emit_script_object_bytes};
 use sje_compiler::{
     CompiledModule, compile_module_source, compile_source, decode_module, encode_module,
 };
@@ -564,10 +564,14 @@ fn build_native(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("sje_module");
-    let obj_bytes = match &link_options.target {
-        Some(target) => emit_target_object_bytes(&module, obj_name, target),
-        None => emit_object_bytes(&module, obj_name),
-    };
+    // The executable resolves relative dynamic imports from the script path.
+    let script_path = std::path::absolute(input).unwrap_or_else(|_| input.into());
+    let obj_bytes = emit_script_object_bytes(
+        &module,
+        obj_name,
+        &script_path.to_string_lossy(),
+        link_options.target.as_ref(),
+    );
     let obj_bytes = match obj_bytes {
         Ok(b) => b,
         Err(e) => {

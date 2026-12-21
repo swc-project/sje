@@ -13,9 +13,10 @@ use crate::ir::{
     ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
     UpvalueDesc,
 };
+use crate::validate::validate_module;
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -118,9 +119,7 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
                 );
             }
         }
-        if !module.module_record.is_empty() {
-            encode_module_record(&mut w, &module.module_record);
-        }
+        encode_module_record(&mut w, &module.module_record);
 
         w.written()
     };
@@ -190,8 +189,7 @@ fn max_encoded_len(module: &CompiledModule) -> usize {
     len
 }
 
-/// Size of the optional flag word after the module record tables. It is present only when a
-/// flag is set, so the encoding of a module without flags is unchanged.
+/// Size of the flag word after the module record tables.
 const MODULE_RECORD_FLAGS_BYTES: usize = 4;
 /// Module record flag: the module has a top-level `await`.
 const MODULE_RECORD_TLA_BIT: u32 = 1;
@@ -232,14 +230,25 @@ fn encode_module_record(w: &mut BufWriter<'_>, record: &ModuleRecord) {
     for &request in &record.star_exports {
         w.write_u32(request);
     }
-    if record.has_top_level_await {
-        w.write_u32(MODULE_RECORD_TLA_BIT);
-    }
+    w.write_u32(if record.has_top_level_await {
+        MODULE_RECORD_TLA_BIT
+    } else {
+        0
+    });
 }
 
 /// Deserializes a `.sjec` binary artifact back into a `CompiledModule`.
+///
+/// Besides the wire structure, it checks that every constant, table entry, and instruction
+/// operand refers to an entry that exists, so a corrupt artifact is an error and not a panic
+/// when the module runs.
 pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
-    decode_module_inner(bytes).map_err(DecodeErr::into_string)
+    decode_module_inner(bytes)
+        .and_then(|module| {
+            validate_module(&module).map_err(DecodeErr::Invalid)?;
+            Ok(module)
+        })
+        .map_err(DecodeErr::into_string)
 }
 
 fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
@@ -356,12 +365,7 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     } else {
         decode_template_sites_and_deps(&mut cur)?
     };
-    // A module record follows only when the module has one.
-    let module_record = if cur.rest.is_empty() {
-        ModuleRecord::default()
-    } else {
-        decode_module_record(&mut cur)?
-    };
+    let module_record = decode_module_record(&mut cur)?;
 
     Ok(CompiledModule {
         module_record,
@@ -607,11 +611,7 @@ fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr>
             import_name: word(b, 8),
         })?;
     let star_exports = decode_table::<MODULE_STAR_EXPORT_BYTES, _>(cur, |b| word(b, 0))?;
-    let flags = if cur.rest.is_empty() {
-        0
-    } else {
-        cur.read_u32()?
-    };
+    let flags = cur.read_u32()?;
     Ok(ModuleRecord {
         imports,
         local_exports,
@@ -855,12 +855,13 @@ fn decode_function_tables_and_code_len(
 }
 
 /// Number of dense wire opcodes (`0..OPCODE_COUNT`).
-const OPCODE_COUNT: usize = 122;
+const OPCODE_COUNT: usize = 123;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 15] = [
+const HIGH_OPCODES: [u8; 16] = [
     180, 181, // Global declarations and `delete` of global bindings.
+    182, // Initialization of global lexical bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
     200, // Property key conversion before evaluating an assigned value.
@@ -942,7 +943,7 @@ macro_rules! dispatch_op_shape {
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 | 193 | 210 | 211 | 250 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            9 | 107 => $u32_u16,
+            9 | 107 | 182 => $u32_u16,
             50 | 51 | 52 | 92 => $u16x2_u32,
             66 | 69 | 70 | 117 | 194 | 220 | 230 => $u16x4,
             93 | 110 => $u16_u32_u16,
@@ -950,7 +951,7 @@ macro_rules! dispatch_op_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 122 | 240 => $rare,
             _ => $invalid,
         }
     };
@@ -989,7 +990,7 @@ macro_rules! dispatch_le_decode_shape {
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 | 193 | 210 | 211 | 250 => $payload6,
+            | 111 | 115 | 116 | 118 | 182 | 193 | 210 | 211 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 => $payload8,
             93 | 110 => $u16_u32_u16,
@@ -997,7 +998,7 @@ macro_rules! dispatch_le_decode_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 122 | 240 => $rare,
             _ => $invalid,
         }
     }};
@@ -1446,9 +1447,11 @@ const _: () = {
                 count,
             } => check_u16_u32_u16x2(&instr, 94, dst, name, objs, count),
             Instr::Dispose { .. } => check_rare(instr, 95),
+            Instr::AddDisposable { .. } => check_rare(instr, 122),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
             Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
+            Instr::InitGlobal { name, src } => check_u32_u16(&instr, 182, name, src),
             Instr::LoadEmpty { dst } => check_u16(&instr, 190, dst),
             Instr::CheckTdz { src, name } => check_u16_u32(&instr, 191, src, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
@@ -1894,10 +1897,16 @@ const _: () = {
         },
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
+        Instr::AddDisposable {
+            dst: 0,
+            src: 0,
+            is_async: false,
+        },
     ];
     const HIGH_SAMPLES: [Instr; HIGH_OPCODES.len()] = [
         Instr::DeclareGlobals { decls: 0 },
         Instr::DeleteGlobal { dst: 0, name: 0 },
+        Instr::InitGlobal { name: 0, src: 0 },
         Instr::LoadEmpty { dst: 0 },
         Instr::CheckTdz { src: 0, name: 0 },
         Instr::GetSuperBase { dst: 0 },
@@ -2300,6 +2309,18 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
                 );
                 6
             }
+            Instr::AddDisposable {
+                dst: a,
+                src,
+                is_async,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    122u64 | ((a as u64) << 8) | ((src as u64) << 24) | (u64::from(is_async) << 40),
+                );
+                6
+            }
             Instr::NewRegExp {
                 dst: a,
                 pattern,
@@ -2588,6 +2609,14 @@ unsafe fn decode_rare_instr_into(
         ),
         98 => (
             Instr::GetIterator {
+                dst: read_u16_at(buf, 1),
+                src: read_u16_at(buf, 3),
+                is_async: buf[5] != 0,
+            },
+            nz!(6),
+        ),
+        122 => (
+            Instr::AddDisposable {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
                 is_async: buf[5] != 0,
@@ -3256,6 +3285,7 @@ enum DecodeErr {
     InvalidUtf16Literal,
     UnknownConstTag(u8),
     UnknownOpcode(u8),
+    Invalid(&'static str),
 }
 
 impl DecodeErr {
@@ -3272,6 +3302,7 @@ impl DecodeErr {
             Self::InvalidUtf8 => "invalid UTF-8 in .sjec string pool".to_owned(),
             Self::UnknownConstTag(tag) => format!("unknown constant tag {tag}"),
             Self::UnknownOpcode(op) => format!("unknown instruction opcode {op}"),
+            Self::Invalid(reason) => format!("invalid .sjec module: {reason}"),
         }
     }
 }
@@ -3316,7 +3347,13 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile_source;
+    use crate::{compile_module_source, compile_source};
+
+    /// Structural decode without the cross-table validation of the public `decode_module`: the
+    /// wire-format tests below build modules with arbitrary operands.
+    fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
+        decode_module_inner(bytes).map_err(DecodeErr::into_string)
+    }
 
     fn assert_module_roundtrip(module: &CompiledModule) {
         let encoded = encode_module(module);
@@ -3746,6 +3783,7 @@ mod tests {
             Instr::CheckTdz { src: 2, name: 809 },
             Instr::DeclareGlobals { decls: 810 },
             Instr::DeleteGlobal { dst: 1, name: 811 },
+            Instr::InitGlobal { name: 812, src: 1 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,
@@ -5467,8 +5505,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x04\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(4)), true));
+        let res = decode_rejection(b"SJEC\x05\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(5)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
@@ -5508,17 +5546,17 @@ mod tests {
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
-        let res = decode_rejection(&module_with_single_function_code(1, &[122]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(122)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[123]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(123)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[254]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(254)), true));
 
         let res = decode_rejection(&module_with_single_function_code(
             1,
-            &[123, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[124, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         ));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(123)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(124)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[255; 20]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(255)), true));
@@ -5739,6 +5777,213 @@ mod tests {
         for cut in 0..valid.len() {
             assert_eq!(decode_rejection(&valid[..cut]), (Err(DecodeErr::Eof), true));
         }
+    }
+
+    fn compiled_script(source: &str) -> CompiledModule {
+        compile_source(source, "t.js").unwrap()
+    }
+
+    fn encoded_module(source: &str) -> Vec<u8> {
+        encode_module(&compile_module_source(source, "t.mjs").unwrap())
+    }
+
+    fn assert_strict_prefixes_eof(bytes: &[u8]) {
+        for cut in 0..bytes.len() {
+            assert_eq!(decode_rejection(&bytes[..cut]), (Err(DecodeErr::Eof), true));
+        }
+    }
+
+    const OPERAND_SOURCE: &str = "x = 'a' + 1.5;";
+
+    /// Inserts `instr` at the start of the entry function, which keeps the code ending with a
+    /// terminator and every other operand in range.
+    fn rejects_instr(source: &str, instr: Instr) -> bool {
+        let mut module = compiled_script(source);
+        module.functions[0].code.insert(0, instr);
+        super::decode_module(&encode_module(&module)).is_err()
+    }
+
+    #[test]
+    fn module_record_truncation() {
+        let exports = encoded_module("export const a = 1;");
+        assert_strict_prefixes_eof(&exports);
+        let record = super::decode_module(&exports).unwrap().module_record;
+        assert_eq!(record.local_exports.len(), 1);
+
+        let tla = encoded_module("await 1;");
+        assert_strict_prefixes_eof(&tla);
+        assert!(
+            super::decode_module(&tla)
+                .unwrap()
+                .module_record
+                .has_top_level_await
+        );
+
+        let both = encoded_module("export const a = await 1;");
+        assert_strict_prefixes_eof(&both);
+        let record = super::decode_module(&both).unwrap().module_record;
+        assert!(record.has_top_level_await && record.local_exports.len() == 1);
+
+        let empty = encoded_module("const a = 1;");
+        assert_strict_prefixes_eof(&empty);
+        assert!(
+            super::decode_module(&empty)
+                .unwrap()
+                .module_record
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn validates_constants_and_tables() {
+        let mut module = compiled_script("1;");
+        module.constants.push(ConstValue::Str(99));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.constants.push(ConstValue::BigInt(99));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.strings.push("not digits".to_owned());
+        module
+            .constants
+            .push(ConstValue::BigInt(module.strings.len() as u32 - 1));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.template_sites.push((vec![99], vec![99]));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions.clear();
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions[0].name_str = 99;
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compile_module_source("export const a = 1;", "t.mjs").unwrap();
+        module.module_record.local_exports[0].local_name = 99;
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compile_module_source("export const a = 1;", "t.mjs").unwrap();
+        module.module_deps.push(ModuleDep {
+            spec: 99,
+            is_json: false,
+            is_defer: false,
+        });
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+    }
+
+    #[test]
+    fn validates_instruction_operands() {
+        let valid = Instr::LoadConst { dst: 0, idx: 0 };
+        assert!(!rejects_instr(OPERAND_SOURCE, valid));
+
+        let valid = Instr::GetGlobal { dst: 0, name: 0 };
+        assert!(!rejects_instr(OPERAND_SOURCE, valid));
+
+        let valid = Instr::Jump { target: 0 };
+        assert!(!rejects_instr(OPERAND_SOURCE, valid));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::LoadConst { dst: 0, idx: 99 }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::LoadInt {
+                dst: u16::MAX,
+                imm: 1
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::GetGlobal { dst: 0, name: 99 }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::MakeClosure {
+                dst: 0,
+                proto_id: 99
+            }
+        ));
+
+        assert!(rejects_instr(OPERAND_SOURCE, Instr::Jump { target: 99 }));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::GetTemplateObject {
+                dst: 0,
+                site_id: 99
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::GetLocalCell { dst: 0, slot: 99 }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::GetUpval { dst: 0, idx: 99 }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::GetProp {
+                dst: 0,
+                obj: 0,
+                key: 0,
+                ic: 99
+            }
+        ));
+
+        let call = Instr::Call {
+            dst: 0,
+            callee: 0,
+            args_start: u16::MAX - 1,
+            argc: 3,
+        };
+        assert!(rejects_instr(OPERAND_SOURCE, call));
+    }
+
+    #[test]
+    fn validates_function_metadata() {
+        let mut module = compiled_script("1;");
+        module.functions[0].handlers.push(ExceptionHandler {
+            try_start: 0,
+            try_end: 1,
+            catch_pc: 99,
+            catch_reg: 0,
+        });
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions[0].code.push(Instr::Nop);
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions[0].code.clear();
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+    }
+
+    #[test]
+    fn accepts_compiled_modules() {
+        let source = "function f(a) { let n = 0; try { n += a; } catch (e) { n = 1; } return () => n; }\nf(1)();";
+        assert!(super::decode_module(&encode_module(&compiled_script(source))).is_ok());
+
+        let source =
+            "class A { #x = 1; static m() { return `a${1}b`; } }\nfunction* g() { yield 1; }\n10n;";
+        assert!(super::decode_module(&encode_module(&compiled_script(source))).is_ok());
+
+        let source =
+            "import a from 'a'; export { b } from 'b'; export * from 'c'; export default a;";
+        assert!(super::decode_module(&encoded_module(source)).is_ok());
     }
 
     fn module_with_strings(strings: Vec<String>) -> CompiledModule {
@@ -6139,6 +6384,7 @@ mod tests {
         bytes.extend_from_slice(&0u32.to_le_bytes()); // template_sites
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 module_dep
         bytes.extend_from_slice(&[0, 0, 0, 0, 0x99]); // spec = 0, is_json = 0x99 -> true
+        bytes.extend_from_slice(&[0; MODULE_RECORD_COUNT_BYTES + MODULE_RECORD_FLAGS_BYTES]); // empty module record
 
         let decoded = decode_module(&bytes).unwrap();
         assert_eq!(
@@ -6549,9 +6795,9 @@ mod tests {
         let mut empty_cur = Reader { rest: &[] };
         assert_eq!(decode_code(&mut empty_cur, 1), Err(DecodeErr::Eof));
 
-        assert_unknown_opcode_boundaries(122);
-
         assert_unknown_opcode_boundaries(123);
+
+        assert_unknown_opcode_boundaries(124);
 
         assert_unknown_opcode_boundaries(201);
 

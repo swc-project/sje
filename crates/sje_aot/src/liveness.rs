@@ -214,7 +214,9 @@ fn uses_and_def(instr: Instr, uses: &mut [u64]) -> InstrDef {
             slice_insert(uses, src);
             InstrDef::Reg(dst)
         }
-        Instr::SetGlobal { src, .. } | Instr::SetUpval { src, .. } => {
+        Instr::SetGlobal { src, .. }
+        | Instr::InitGlobal { src, .. }
+        | Instr::SetUpval { src, .. } => {
             slice_insert(uses, src);
             InstrDef::None
         }

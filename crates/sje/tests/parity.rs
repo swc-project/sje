@@ -37,7 +37,7 @@ fn eager(mode: &str) -> ExitCode {
     let module = compile_source(&source, "main.js").unwrap();
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
-    heap.gc_threshold = 1;
+    heap.set_gc_threshold(1);
     let result = match mode {
         "vm" => vm.run(&mut heap),
         #[cfg(feature = "jit")]
@@ -400,4 +400,38 @@ fn executable() {
         "",
         Some("reading\nTypeError:"),
     );
+
+    dynamic_imports(&lib);
+}
+
+// A linked executable resolves relative dynamic imports from its script.
+fn dynamic_imports(lib: &Path) {
+    let root =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dynamic-{}", std::process::id()));
+    let app = root.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("dep.mjs"), "export const x = 42;").unwrap();
+    fs::write(
+        app.join("main.js"),
+        "import('./dep.mjs').then(m => console.log(m.x));",
+    )
+    .unwrap();
+    checked(
+        &root,
+        Command::new(SJE)
+            .args(["build", "app/main.js", "-o", "app/main", "--runtime-lib"])
+            .arg(lib),
+    );
+    assert_eq!(
+        checked(&root, &mut Command::new(root.join("app/main"))),
+        "42\n"
+    );
+    assert_eq!(checked(&app, &mut Command::new(app.join("main"))), "42\n");
+
+    fs::write(root.join("dep.mjs"), "export const x = 7;").unwrap();
+    assert_eq!(
+        checked(&root, &mut Command::new(root.join("app/main"))),
+        "42\n"
+    );
+    fs::remove_dir_all(root).unwrap();
 }

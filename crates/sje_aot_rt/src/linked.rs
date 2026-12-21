@@ -75,6 +75,11 @@ pub struct LinkedModule {
     pub native_fns_len: usize,
     /// Native code of the entry function, or null when the VM must run it.
     pub entry: *const u8,
+    /// Start of the UTF-8 path of the script, which resolves its relative
+    /// dynamic imports. Null when the module has no path.
+    pub referrer_ptr: *const u8,
+    /// Length of the script path in bytes.
+    pub referrer_len: usize,
 }
 
 // SAFETY: A `LinkedModule` is immutable data that refers only to immutable
@@ -105,8 +110,8 @@ pub unsafe fn run_linked_module(module: &LinkedModule) -> JsResult<(JsValue, Hea
 ///
 /// # Safety
 ///
-/// The bytecode and native function table must be valid for their declared
-/// lengths throughout the call. They and any native entry must come from
+/// The bytecode, the native function table, and the script path must be valid
+/// for their declared lengths throughout the call. They and any native entry must come from
 /// the same module that `sje_aot` compiled for this target. All generated code
 /// must remain valid until the call returns.
 pub unsafe fn run_linked_module_with_limits(
@@ -139,10 +144,11 @@ pub unsafe fn run_linked_module_in_heap(
     }
     // SAFETY: The caller guarantees that the pointers and lengths describe
     // data of the object file.
-    let (bytecode, native_fns) = unsafe {
+    let (bytecode, native_fns, referrer) = unsafe {
         (
             slice_or_empty(module.bytecode_ptr, module.bytecode_len),
             slice_or_empty(module.native_fns_ptr, module.native_fns_len),
+            slice_or_empty(module.referrer_ptr, module.referrer_len),
         )
     };
     let compiled = decode_module(bytecode).map_err(JsError::error)?;
@@ -154,6 +160,11 @@ pub unsafe fn run_linked_module_in_heap(
     let entry = (!module.entry.is_null()).then_some(module.entry);
     heap.track_rejections();
     let mut vm = Vm::new(compiled, heap);
+    if !referrer.is_empty() {
+        let referrer = core::str::from_utf8(referrer)
+            .map_err(|_| JsError::error("the script path of the native code is not UTF-8"))?;
+        vm.set_script_referrer(referrer);
+    }
     // SAFETY: The caller guarantees that the code is native code that
     // `sje_aot` generated for this module and target.
     unsafe { execute_native(entry, native_fns, &mut vm, heap) }
@@ -264,9 +275,13 @@ pub unsafe fn execute_native(
             .last_error
             .unwrap_or_else(|| JsError::error("Unknown native exception")))
     } else {
+        let value = JsValue::from_raw_bits(raw);
         if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(vm)?;
+            let mark = heap.push_gc_root(value);
+            let drained = heap.drain_microtasks(vm);
+            heap.truncate_gc_roots(mark);
+            drained?;
         }
-        Ok(JsValue::from_raw_bits(raw))
+        Ok(value)
     }
 }
