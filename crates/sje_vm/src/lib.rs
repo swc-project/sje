@@ -886,7 +886,12 @@ mod tests {
         let result = run_js(
             "function d(n) { return () => v => v + n; } class A { @d(1) @d(2) x = 'a'; }\nnew A().x;",
         );
-        assert_eq!(result, "a21");
+        assert_eq!(result, "a12");
+
+        let result = run_js(
+            "function d(n) { return () => v => v + n; } class A { @d(1) @d(2) @d(3) static x = 'a'; }\nA.x;",
+        );
+        assert_eq!(result, "a123");
 
         let result = run_js(
             "function d() { return function (v) { return this instanceof A; }; } class A { @d x = 1; }\nnew A().x;",

@@ -160,9 +160,12 @@ impl Heap {
         self.create_data_property_str(invoker, target, key, f)
     }
 
-    /// Calls each function in the array `list`. With `chain`, each call receives `value`
-    /// and returns the `value` of the next call, and the result is the last value. Without
-    /// `chain`, the calls receive no arguments and `value` is the result.
+    /// Calls each function in the array `list`. Without `chain`, the calls run in array
+    /// order, receive no arguments, and `value` is the result. With `chain`, the array holds
+    /// the initializers that field decorators return, in the order that the decorators ran
+    /// (last decorator first). The calls run from the end of the array, so that the
+    /// initializer of the first decorator runs first. Each call receives `value` and
+    /// returns the `value` of the next call, and the result is the last value.
     pub fn run_decorator_initializers(
         &mut self,
         invoker: &mut dyn JsInvoker,
@@ -174,7 +177,10 @@ impl Heap {
         let Some(aid) = list.as_arr_id() else {
             return Ok(value);
         };
-        let funcs = self.get_array(aid).elements.clone();
+        let mut funcs = self.get_array(aid).elements.clone();
+        if chain {
+            funcs.reverse();
+        }
         let root_mark = self.push_gc_roots(&funcs);
         let mut value = value;
         let res = (|| {
