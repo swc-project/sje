@@ -3588,6 +3588,17 @@ mod tests {
         })
     }
 
+    /// Like `run_both_i32_array`, for sources whose entry code is not native.
+    fn run_both_i32_array_function(src: &str) -> (String, String) {
+        run_both_with(src, |module, _| {
+            assert!(codegen::is_i32_array_eligible(
+                module,
+                1,
+                &module.functions[1]
+            ));
+        })
+    }
+
     fn i32_array_ir(src: &str) -> String {
         let module = compile_source(src, "i32_array_ir.js").unwrap();
         codegen::lower_i32_array_ir(&module, 1)
@@ -3747,6 +3758,24 @@ mod tests {
             "function negStep(n, step) { const a = []; for (let i = 0; i < 5; i++) a.push(i + 1); let s = 0; for (let i = 0; i < n; i += step) { s += a[i]; if (i < 0) break; } return s; }\n[negStep(5, 2), negStep(0, -1), String(negStep(5, -1))].join(',');",
         );
         assert_eq!(vm, "9,0,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\nvar hits = 0; Array.prototype.push = function(x) { hits++; return 7; };\n[fill(5), hits].join(',');",
+        );
+        assert_eq!(vm, "0,5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\ndelete Array.prototype.push;\nlet err = ''; try { fill(5); } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(vm, "TypeError");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\nconst before = fill(5); Array.prototype.extra = 1; const after = fill(6); Array.prototype.push = function(x) { return 7; };\n[before, after, fill(7)].join(',');",
+        );
+        assert_eq!(vm, "5,6,0");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_i32_array(
@@ -4190,8 +4219,20 @@ mod tests {
         let (vm, aot) = run_both_native(
             "function doPush(target, x) { return target.push(x); }\nArray.prototype.push = function(x) { this.last = x; return 200 + x; };\nconst protoObj = Object.create(Array.prototype); const arr = [1];\n[doPush(protoObj, 5), protoObj.last, doPush(arr, 8), arr.length].join(',');",
         );
+        assert_eq!(vm, "205,5,208,1");
         assert_eq!(vm, aot);
-        assert!(vm.starts_with("205,5,"));
+
+        let (vm, aot) = run_both(
+            "function doPush(target, x) { return target.push(x); }\ndelete Array.prototype.push;\nconst a = [];\nlet err = ''; try { doPush(a, 1); } catch (e) { err = e.name; }\n[err, a.length].join(',');",
+        );
+        assert_eq!(vm, "TypeError,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function doPush(target, x) { return target.push(x); }\nconst a = [1]; Object.setPrototypeOf(a, { push(x) { return 77; } });\n[doPush(a, 2), a.length].join(',');",
+        );
+        assert_eq!(vm, "77,1");
+        assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
             "function doPush(target, x) { return target.push(x); }\nconst arr = [1]; arr.push = function(x) { return 300 + x; };\nconst obj = { push(x) { return 400 + x; } };\n[doPush(arr, 2), arr.length, doPush(obj, 3)].join(',');",

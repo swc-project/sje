@@ -441,6 +441,7 @@ define_runtime_symbols!(
     sje_rt_array_push_one,
     sje_rt_local_buf_grow,
     sje_rt_local_buf_free,
+    sje_rt_array_push_intact,
     sje_rt_array_spread,
     sje_rt_object_spread,
     sje_rt_get_prop,
@@ -2517,6 +2518,13 @@ unsafe fn sje_rt_call_method_slow(
         };
         sje_rt_call_method_dispatch(ctx, obj, method, args_ptr, argc, true)
     }
+}
+
+/// Returns `1` while `Array.prototype.push` is the intrinsic function, which native
+/// twins that append to local arrays without a property lookup require.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_array_push_intact(ctx: *mut AotContext) -> u32 {
+    u32::from(unsafe { (*ctx).heap() }.array_push_is_intrinsic())
 }
 
 #[unsafe(no_mangle)]
