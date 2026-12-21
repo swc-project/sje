@@ -1,6 +1,7 @@
 //! Register-based bytecode VM with flat register stack and monomorphic inline caches.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     hint::cold_path,
 };
@@ -446,6 +447,9 @@ pub struct PreparedModule {
     pub(crate) pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
     pub(crate) global_cache: Vec<GlobalCacheEntry>,
+    /// For each function, the [`Heap::globals_version`] at which the global binding of its
+    /// name last held the function, which a `CallKnown` call of the function relies on.
+    pub(crate) known_guard: Vec<Cell<u64>>,
     pub(crate) template_cache: Vec<JsValue>,
 }
 
@@ -584,8 +588,29 @@ impl PreparedModule {
             pure_ctors_initialized: false,
             packed_code,
             global_cache,
+            known_guard: vec![Cell::new(0); funcs_len],
             template_cache,
         }
+    }
+
+    /// Returns whether the global binding of the name of the top-level function `proto_id`
+    /// still holds that function, so that a `CallKnown` call of it runs the function that a
+    /// call by name runs.
+    #[inline(always)]
+    fn known_function_bound(&self, heap: &Heap, proto_id: u32) -> bool {
+        self.known_guard[proto_id as usize].get() == heap.globals_version
+            || self.verify_known_function(heap, proto_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_known_function(&self, heap: &Heap, proto_id: u32) -> bool {
+        let name = self.module.functions[proto_id as usize].name_str;
+        let bound = heap.global_holds_function(self.str_ids[name as usize], proto_id);
+        if bound {
+            self.known_guard[proto_id as usize].set(heap.globals_version);
+        }
+        bound
     }
 
     /// Populates [`Self::pure_ctors`] and [`Self::pure_ctor_indices`]
@@ -1857,6 +1882,7 @@ impl Vm {
                 .func_meta
                 .push(PreparedFuncMeta::from_proto(func));
             self.prepared.pure_ctor_indices.push(NO_PURE_CTOR);
+            self.prepared.known_guard.push(Cell::new(0));
         }
         for (cooked, raw) in &mut module.template_sites {
             for idx in cooked {
@@ -4053,6 +4079,7 @@ impl Vm {
                             if !HAS_LIMITS
                                 && meta.is_simple
                                 && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
+                                && prepared.known_function_bound(heap, target_proto)
                             {
                                 let caller_args_start = base + instr.b() as usize;
                                 let copy_n = (instr.c() as usize).min(meta.arity as usize);
@@ -4496,16 +4523,12 @@ impl Vm {
                     proto_id: target_proto,
                 } => {
                     self.frames[frame_idx].pc = pc as u32;
-                    if let Err(err) = self.push_frame_from_regs(
+                    if let Err(err) = self.call_known(
                         heap,
                         target_proto,
-                        None,
-                        JsValue::UNDEFINED,
+                        base + dst as usize,
                         base + args_start as usize,
                         argc as usize,
-                        Some(base + dst as usize),
-                        None,
-                        None,
                     ) {
                         cold_path();
                         if !self.handle_exception(heap, &err, min_depth) {
@@ -4957,16 +4980,12 @@ impl Vm {
                 args_start,
                 argc,
             } => self
-                .push_frame_from_regs(
+                .call_known(
                     heap,
                     target_proto,
-                    None,
-                    JsValue::UNDEFINED,
+                    base + dst as usize,
                     base + args_start as usize,
                     argc as usize,
-                    Some(base + dst as usize),
-                    None,
-                    None,
                 )
                 .map(|()| None),
             Instr::Call {
@@ -5116,6 +5135,47 @@ impl Vm {
                 None,
             )
         }
+    }
+
+    /// Calls the top-level function declaration `proto_id` of a script by its name. When the
+    /// global binding of the name no longer holds the function, because a `var` declaration,
+    /// a write through the global object, or `eval` replaced it, calls the current value of
+    /// the binding instead.
+    fn call_known(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: u32,
+        dst_idx: usize,
+        args_start: usize,
+        argc: usize,
+    ) -> JsResult<()> {
+        if self.prepared.known_function_bound(heap, proto_id) {
+            return self.push_frame_from_regs(
+                heap,
+                proto_id,
+                None,
+                JsValue::UNDEFINED,
+                args_start,
+                argc,
+                Some(dst_idx),
+                None,
+                None,
+            );
+        }
+        let name = self.prepared.module.functions[proto_id as usize].name_str;
+        let Some(callee) = self.load_global(heap, name)? else {
+            let name = heap.get_str(self.prepared.str_ids[name as usize]);
+            return Err(JsError::reference_error(format!("{name} is not defined")));
+        };
+        self.dispatch_call_from_regs(
+            heap,
+            callee,
+            JsValue::UNDEFINED,
+            args_start,
+            argc,
+            dst_idx,
+            None,
+        )
     }
 
     /// Reads the global binding named by string `name` of the current module, and caches

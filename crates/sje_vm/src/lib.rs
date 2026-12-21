@@ -7622,6 +7622,54 @@ mod tests {
     }
 
     #[test]
+    fn global_function_rebinding() {
+        let out = run_js("function g() { return 1; }\nvar g = function () { return 2; };\ng();");
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("function h() { return 1; }\nfor (var h of [function () { return 2; }]);\nh();");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function f() { return 1; }\nconst a = f();\n(function () { globalThis.f = function () { return 2; }; })();\n[a, f(), globalThis.f()].join();",
+        );
+        assert_eq!(out, "1,2,2");
+
+        let out = run_js("function m() { return 1; }\nthis.m = function () { return 2; };\nm();");
+        assert_eq!(out, "2");
+
+        let out =
+            run_js("function h() { return 1; }\n(0, eval)('h = function () { return 2; }');\nh();");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function k() { return 1; }\nObject.defineProperty(globalThis, 'k', { value: function () { return 2; } });\nk();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function log(x) { return 'real:' + x; }\nfunction work() { return log('a'); }\nglobalThis.log = function (x) { return 'mock:' + x; };\nwork();",
+        );
+        assert_eq!(out, "mock:a");
+
+        let out = run_js(
+            "function r() { return 'r1'; }\nfunction s() { return r(); }\nvar r = function () { return 'r2'; };\ns();",
+        );
+        assert_eq!(out, "r2");
+
+        let out = run_js("function g() { return 1; }\ng = function () { return 2; };\ng();");
+        assert_eq!(out, "2");
+
+        let out = run_js("function add(a, b) { return a + b; }\nadd(1, 2) + ',' + add(3, 4);");
+        assert_eq!(out, "3,7");
+
+        let out = run_js(
+            "function add(a, b) { return a + b; }\nfunction twice(x) { return add(x, x); }\ntwice(21);",
+        );
+        assert_eq!(out, "42");
+    }
+
+    #[test]
     fn eval_declarations() {
         assert_eq!(run_js("eval('let x = 1; eval(\"x\")')"), "1");
 
@@ -12799,7 +12847,7 @@ mod tests {
 
         let run_proto_with_poison =
             |callee: FunctionProto, arg: JsValue| -> (PreparedFuncMeta, JsValue) {
-                let poison = make_proto(
+                let mut poison = make_proto(
                     0,
                     6,
                     Vec::new(),
@@ -12813,11 +12861,23 @@ mod tests {
                         Instr::Return { val: 0 },
                     ],
                 );
+                poison.name_str = 1;
+                // A call of a known function runs it only while its global binding holds it.
                 let entry = make_proto(
                     0,
-                    3,
+                    5,
                     Vec::new(),
                     vec![
+                        Instr::MakeClosure {
+                            dst: 3,
+                            proto_id: 1,
+                        },
+                        Instr::SetGlobal { name: 1, src: 3 },
+                        Instr::MakeClosure {
+                            dst: 4,
+                            proto_id: 2,
+                        },
+                        Instr::SetGlobal { name: 0, src: 4 },
                         Instr::CallKnown {
                             dst: 0,
                             proto_id: 1,
@@ -12840,7 +12900,7 @@ mod tests {
                 };
                 let module = CompiledModule {
                     module_record: Default::default(),
-                    strings: vec![String::from("f")],
+                    strings: vec![String::from("f"), String::from("p")],
                     constants: vec![c],
                     functions: vec![entry, poison, callee],
                     template_sites: Vec::new(),

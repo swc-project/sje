@@ -88,6 +88,15 @@ impl Heap {
         is_data.then_some(value)
     }
 
+    /// Returns whether the global binding `key` currently holds a closure of the function
+    /// `proto_id`, without running JavaScript code.
+    #[inline]
+    pub fn global_holds_function(&self, key: StrId, proto_id: u32) -> bool {
+        self.global_binding_cacheable(key)
+            .and_then(JsValue::as_func_id)
+            .is_some_and(|fid| self.get_closure(fid).proto_id == proto_id)
+    }
+
     /// Returns the value of the global binding `key` (ECMA-262 GetBindingValue of the
     /// global environment), or `None` when no global binding has the name.
     pub fn get_global_binding(
