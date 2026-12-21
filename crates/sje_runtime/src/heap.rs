@@ -6507,7 +6507,9 @@ impl Heap {
                                     ExoticObject::TypedArray(ta) => {
                                         worklist.push(JsValue::from_obj_id(ta.buffer));
                                     }
-                                    ExoticObject::Date(_) | ExoticObject::Temporal(_) => {}
+                                    ExoticObject::Date(_)
+                                    | ExoticObject::Temporal(_)
+                                    | ExoticObject::RawJson => {}
                                     ExoticObject::MappedArguments(state) => {
                                         for &uv in state.cells.iter().flatten() {
                                             if marked.upvals.insert(uv.0)

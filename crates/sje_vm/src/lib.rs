@@ -7262,6 +7262,35 @@ mod tests {
     }
 
     #[test]
+    fn json_raw_json_objects() {
+        let out = run_js("JSON.stringify({ a: JSON.rawJSON('42') });");
+        assert_eq!(out, "{\"a\":42}");
+
+        let out = run_js("JSON.stringify({ a: { __is_raw_json__: true, rawJSON: '42' } });");
+        assert_eq!(out, "{\"a\":{\"__is_raw_json__\":true,\"rawJSON\":\"42\"}}");
+
+        let out = run_js(
+            "JSON.stringify({ u: JSON.parse('{\"__is_raw_json__\":true,\"rawJSON\":\"1,2\"}') });",
+        );
+        assert_eq!(
+            out,
+            "{\"u\":{\"__is_raw_json__\":true,\"rawJSON\":\"1,2\"}}"
+        );
+
+        let out = run_js("JSON.isRawJSON({ __is_raw_json__: true, rawJSON: '1' });");
+        assert_eq!(out, "false");
+
+        let out = run_js("JSON.isRawJSON(Object.create(JSON.rawJSON('1')));");
+        assert_eq!(out, "false");
+
+        let out = run_js("JSON.stringify({ c: Object.create(JSON.rawJSON('1')) });");
+        assert_eq!(out, "{\"c\":{}}");
+
+        let out = run_js("Reflect.ownKeys(JSON.rawJSON('1')).join();");
+        assert_eq!(out, "rawJSON");
+    }
+
+    #[test]
     fn json_unicode_escapes() {
         let result = run_js(r"JSON.stringify('😀'.charAt(0))");
         assert_eq!(result, r#""\ud83d""#);

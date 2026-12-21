@@ -3164,21 +3164,10 @@ fn json_raw_json(
             "JSON.rawJSON text must represent a JSON primitive value",
         ));
     }
-    let obj = heap.alloc_object_with_proto(None);
+    let obj = heap.alloc_exotic_object(None, ExoticObject::RawJson);
     let k_raw = heap.intern("rawJSON");
-    let k_marker = heap.intern("__is_raw_json__");
     let text_v = JsValue::from_str_id(heap.alloc_string(text));
     heap.set_object_prop(obj, k_raw, text_v);
-    let _ = heap.object_define_own_property(
-        obj,
-        crate::heap::PropKey::Str(k_marker),
-        Some(JsValue::TRUE),
-        Some(false),
-        None,
-        None,
-        Some(false),
-        Some(false),
-    );
     heap.object_freeze(obj);
     Ok(JsValue::from_obj_id(obj))
 }
@@ -3190,10 +3179,9 @@ fn json_is_raw_json(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ok = val.as_obj_id().is_some_and(|oid| {
-        let k = heap.intern("__is_raw_json__");
-        heap.get_object_prop(oid, k).as_bool() == Some(true)
-    });
+    let ok = val
+        .as_obj_id()
+        .is_some_and(|oid| matches!(heap.get_object(oid).exotic(), Some(ExoticObject::RawJson)));
     Ok(JsValue::from_bool(ok))
 }
 
@@ -3517,13 +3505,12 @@ fn serialize_json_prop(
         }
 
         // Check JSON.rawJSON
-        if let Some(oid) = val.as_obj_id() {
-            let k_marker = heap.intern("__is_raw_json__");
-            if heap.get_object_prop(oid, k_marker).as_bool() == Some(true) {
-                let k_raw = heap.intern("rawJSON");
-                if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
-                    return Ok(Some(heap.get_str(rsid).to_owned()));
-                }
+        if let Some(oid) = val.as_obj_id()
+            && matches!(heap.get_object(oid).exotic(), Some(ExoticObject::RawJson))
+        {
+            let k_raw = heap.intern("rawJSON");
+            if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
+                return Ok(Some(heap.get_str(rsid).to_owned()));
             }
         }
 
