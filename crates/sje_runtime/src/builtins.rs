@@ -4072,7 +4072,7 @@ fn builtin_map_ctor(
                 map.entries.push(Some((k, v)));
                 map.index.insert(ck, slot);
                 map.len += 1;
-                heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+                heap.charge_map_entry();
             }
             Ok(())
         })
@@ -4124,7 +4124,7 @@ fn map_set(
         map.entries.push(Some((key, val)));
         map.index.insert(ck, slot);
         map.len += 1;
-        heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        heap.charge_map_entry();
     }
     Ok(this_val)
 }
@@ -4318,7 +4318,7 @@ fn insert_set_value(heap: &mut Heap, sid: sje_value::SetId, item: JsValue) {
         set.entries.push(Some(item));
         set.index.insert(ck, slot);
         set.len += 1;
-        heap.charge_heap(size_of::<Option<JsValue>>());
+        heap.charge_set_entry();
     }
 }
 
@@ -4343,7 +4343,7 @@ fn set_add(
         set.entries.push(Some(val));
         set.index.insert(ck, slot);
         set.len += 1;
-        heap.charge_heap(size_of::<Option<JsValue>>());
+        heap.charge_set_entry();
     }
     Ok(this_val)
 }

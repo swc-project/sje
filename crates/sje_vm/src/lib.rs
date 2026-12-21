@@ -105,6 +105,17 @@ mod tests {
         (out, heap.gc_collections)
     }
 
+    /// Runs `src` with a collection after `units` more allocation units than
+    /// the heap and VM setup charged, and returns the output and collection count.
+    fn run_js_gc_after_setup(src: &str, units: usize) -> (String, usize) {
+        let module = compile_source(src, "test_gc.js").unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.set_gc_threshold(heap.alloc_since_gc + units);
+        let val = vm.run(&mut heap).unwrap();
+        (heap.value_to_string(val), heap.gc_collections)
+    }
+
     fn limited_vm(src: &str, limits: ExecutionLimits) -> (Vm, Heap) {
         let module = compile_source(src, "limit.js").unwrap();
         let mut heap = Heap::with_limits(limits);
@@ -257,6 +268,43 @@ mod tests {
 
         let out = run_js_with_temp_root_gc(&format!("{churn} (() => 7);"));
         assert!(out.starts_with("function"));
+    }
+
+    #[test]
+    fn container_growth_triggers_collection() {
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, 1); return m.size; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            100,
+        );
+        assert_eq!(out, "4000");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const s = new Set(); for (let i = 0; i < 1000; i++) s.add(i); return s.size; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            100,
+        );
+        assert_eq!(out, "4000");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const a = []; for (let i = 0; i < 4000; i++) a.push(i); return a.length; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            20,
+        );
+        assert_eq!(out, "16000");
+        assert!(gcs > 0);
+
+        let (out, gcs) = run_js_gc_after_setup(
+            "function f() { const a = []; for (let i = 0; i < 4000; i++) a[i] = i; return a.length; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
+            20,
+        );
+        assert_eq!(out, "16000");
+        assert!(gcs > 0);
+
+        let (out, _) = run_js_gc_after_setup(
+            "const keep = new Map(); for (let i = 0; i < 1000; i++) keep.set(i, i * 2); function f() { const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, 1); return m.size; } for (let r = 0; r < 4; r++) f(); let bad = 0; for (let i = 0; i < 1000; i++) if (keep.get(i) !== i * 2) bad++; bad",
+            100,
+        );
+        assert_eq!(out, "0");
     }
 
     #[test]

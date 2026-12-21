@@ -1903,7 +1903,7 @@ fn map_group_by(
                     map.entries.push(Some((key, JsValue::from_arr_id(aid))));
                     map.index.insert(ck, slot);
                     map.len += 1;
-                    h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+                    h.charge_map_entry();
                 }
                 Ok(())
             })();
@@ -1942,7 +1942,7 @@ fn map_get_or_insert(
     map.entries.push(Some((key, default_val)));
     map.index.insert(ck, slot);
     map.len += 1;
-    h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+    h.charge_map_entry();
     Ok(default_val)
 }
 
@@ -1980,7 +1980,7 @@ fn map_get_or_insert_computed(
         map.entries.push(Some((key, computed)));
         map.index.insert(ck, slot);
         map.len += 1;
-        h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        h.charge_map_entry();
     }
     Ok(computed)
 }
@@ -2155,6 +2155,7 @@ fn copy_set(h: &mut Heap, sid: sje_value::SetId) -> sje_value::SetId {
     let bytes = copy.len * size_of::<Option<JsValue>>();
     *h.get_set_mut(out) = copy;
     h.charge_heap(bytes);
+    h.charge_gc_growth(bytes);
     out
 }
 
@@ -2171,7 +2172,7 @@ fn set_insert_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
         s.entries.push(Some(v));
         s.index.insert(ck, slot);
         s.len += 1;
-        h.charge_heap(size_of::<Option<JsValue>>());
+        h.charge_set_entry();
     }
 }
 

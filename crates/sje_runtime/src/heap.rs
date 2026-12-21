@@ -1894,6 +1894,8 @@ pub struct Heap {
     pub gc_threshold: usize,
     /// Base allocation units between collections, before scaling by live size.
     gc_threshold_base: usize,
+    /// Container growth bytes not yet charged as a whole GC unit.
+    gc_growth_bytes: usize,
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
@@ -2202,6 +2204,7 @@ impl Heap {
             alloc_since_gc: 0,
             gc_threshold: 100_000,
             gc_threshold_base: 100_000,
+            gc_growth_bytes: 0,
             gc_collections: 0,
             temp_roots: Vec::new(),
             host_owner: None,
@@ -3094,6 +3097,35 @@ impl Heap {
         self.gc_threshold_base = units;
     }
 
+    /// Charges `bytes` of container growth as GC pressure without counting an
+    /// allocation, so many small appends add up to whole GC units.
+    #[inline(always)]
+    pub fn charge_gc_growth(&mut self, bytes: usize) {
+        self.gc_growth_bytes = self.gc_growth_bytes.saturating_add(bytes);
+        if self.gc_growth_bytes >= GC_BYTES_PER_UNIT {
+            self.alloc_since_gc = self
+                .alloc_since_gc
+                .saturating_add(self.gc_growth_bytes / GC_BYTES_PER_UNIT);
+            self.gc_growth_bytes %= GC_BYTES_PER_UNIT;
+        }
+    }
+
+    /// Charges a new `Map` entry against the execution limits and the GC trigger.
+    #[inline]
+    pub(crate) fn charge_map_entry(&mut self) {
+        self.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        self.charge_gc_growth(
+            size_of::<Option<(JsValue, JsValue)>>() + size_of::<(CollectionKey, usize)>(),
+        );
+    }
+
+    /// Charges a new `Set` entry against the execution limits and the GC trigger.
+    #[inline]
+    pub(crate) fn charge_set_entry(&mut self) {
+        self.charge_heap(size_of::<Option<JsValue>>());
+        self.charge_gc_growth(size_of::<Option<JsValue>>() + size_of::<(CollectionKey, usize)>());
+    }
+
     /// Charges extra GC pressure proportional to a variable-size byte allocation.
     #[inline(always)]
     pub(crate) fn charge_buffer_growth(&mut self, byte_len: usize) -> JsResult<()> {
@@ -3762,7 +3794,9 @@ impl Heap {
     /// Checks and charges additional dense elements before growing an array.
     #[inline]
     pub fn charge_array_growth(&mut self, count: usize) -> JsResult<()> {
-        self.charge_heap(count.saturating_mul(size_of::<JsValue>()));
+        let bytes = count.saturating_mul(size_of::<JsValue>());
+        self.charge_heap(bytes);
+        self.charge_gc_growth(bytes);
         self.check_execution()
     }
 
@@ -3819,6 +3853,7 @@ impl Heap {
         } else {
             debug_assert!(self.execution.is_none());
         }
+        self.charge_gc_growth(size_of::<JsValue>());
         Some(len)
     }
 
@@ -6796,6 +6831,7 @@ impl Heap {
         }
 
         self.alloc_since_gc = 0;
+        self.gc_growth_bytes = 0;
         self.gc_threshold = self.gc_threshold_base.saturating_add(
             self.live_gc_units(&marked)
                 .saturating_sub(GC_PACING_FREE_UNITS),

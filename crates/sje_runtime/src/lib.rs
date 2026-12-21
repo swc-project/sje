@@ -1338,6 +1338,22 @@ mod tests {
     }
 
     #[test]
+    fn container_growth_counts_toward_gc_trigger() {
+        let mut heap = Heap::new();
+        let before = heap.alloc_since_gc;
+        for _ in 0..100 {
+            heap.charge_map_entry();
+        }
+        assert!(heap.alloc_since_gc > before);
+
+        let before = heap.alloc_since_gc;
+        for _ in 0..1000 {
+            heap.charge_array_growth(1).unwrap();
+        }
+        assert!(heap.alloc_since_gc > before);
+    }
+
+    #[test]
     fn object_slot_pool_delete_and_gc_recycling() {
         let mut heap = Heap::new();
         let keys: Vec<StrId> = ["a", "b", "c", "d", "e"]

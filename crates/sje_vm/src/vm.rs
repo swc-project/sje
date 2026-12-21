@@ -3961,13 +3961,15 @@ impl Vm {
                                         }
                                         heap.get_array_mut(aid).elements[i] = v;
                                     } else {
-                                        if i == arr.elements.len() {
+                                        let grown = i + 1 - arr.elements.len();
+                                        if grown == 1 {
                                             arr.elements.push(v);
                                         } else {
                                             arr.elements.resize(i + 1, JsValue::EMPTY);
                                             arr.elements[i] = v;
                                         }
                                         heap.sync_array_view(aid);
+                                        heap.charge_gc_growth(grown * size_of::<JsValue>());
                                     }
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
