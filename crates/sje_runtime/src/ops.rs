@@ -8,9 +8,33 @@ use sje_value::{JsValue, ObjId, StrId, format_js_i32, format_js_number, to_int32
 
 use crate::{
     error::{JsError, JsResult},
+    exotic::{ExoticObject, PromiseStatus},
     heap::{FnNameSlot, Heap, JsInvoker, NoopInvoker, PropKey, PropKind},
     shape::ShapeIc,
 };
+
+/// Formats the function value named `name` the way `console.log` shows it.
+fn console_function_text(name: &str) -> String {
+    if name.is_empty() {
+        "[Function (anonymous)]".to_owned()
+    } else {
+        format!("[Function: {name}]")
+    }
+}
+
+/// Joins `items` as `prefix { a, b }`, or `prefix {}` when there are none.
+fn console_braced(prefix: &str, items: &[String]) -> String {
+    let prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix} ")
+    };
+    if items.is_empty() {
+        format!("{prefix}{{}}")
+    } else {
+        format!("{prefix}{{ {} }}", items.join(", "))
+    }
+}
 
 /// Boxes a non-negative length or index without an `f64` round-trip when it
 /// fits in an inline `i32`.
@@ -462,55 +486,193 @@ impl Heap {
         if let Some(bid) = val.as_bigint_id() {
             return format!("{}n", self.get_bigint(bid));
         }
+        if let Some(n) = val.as_number() {
+            return if n == 0.0 && n.is_sign_negative() {
+                "-0".to_owned()
+            } else {
+                self.value_to_string(val)
+            };
+        }
+        if let Some(fid) = val.as_func_id() {
+            return console_function_text(self.get_str(self.get_closure(fid).name));
+        }
+        if let Some(nid) = val.as_native_fn_id() {
+            return console_function_text(self.get_str(self.native_fn(nid).name));
+        }
         if depth > 4 {
             return "[Object]".to_owned();
         }
         if let Some(aid) = val.as_arr_id() {
-            let elems = &self.get_array(aid).elements;
-            let mut out = String::from("[ ");
-            for (idx, &el) in elems.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                if let Some(sid) = el.as_str_id() {
-                    out.push('\'');
-                    out.push_str(self.get_str(sid));
-                    out.push('\'');
-                } else {
-                    out.push_str(&self.format_console_value(el, depth + 1));
-                }
-            }
-            out.push_str(" ]");
-            return out;
+            return self.format_console_array(self.get_array(aid).elements.as_slice(), depth);
+        }
+        if let Some(mid) = val.as_map_id() {
+            let items = self
+                .get_map(mid)
+                .entries
+                .iter()
+                .flatten()
+                .map(|&(k, v)| {
+                    format!(
+                        "{} => {}",
+                        self.format_console_nested(k, depth + 1),
+                        self.format_console_nested(v, depth + 1)
+                    )
+                })
+                .collect::<Vec<_>>();
+            return console_braced(&format!("Map({})", items.len()), &items);
+        }
+        if let Some(sid) = val.as_set_id() {
+            let items = self
+                .get_set(sid)
+                .entries
+                .iter()
+                .flatten()
+                .map(|&v| self.format_console_nested(v, depth + 1))
+                .collect::<Vec<_>>();
+            return console_braced(&format!("Set({})", items.len()), &items);
         }
         if let Some(oid) = val.as_obj_id() {
             if self.is_branded_error(oid) {
                 return self.value_to_string(val);
             }
-            let keys = self.object_own_keys(oid);
-            if keys.is_empty() {
-                return "{}".to_owned();
+            if let Some(name) = self.builtin_constructor_name(oid) {
+                return console_function_text(&name);
             }
-            let mut out = String::from("{ ");
-            for (idx, key) in keys.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(self.get_str(key));
-                out.push_str(": ");
-                let v = self.get_object_prop(oid, key);
-                if let Some(sid) = v.as_str_id() {
-                    out.push('\'');
-                    out.push_str(self.get_str(sid));
-                    out.push('\'');
-                } else {
-                    out.push_str(&self.format_console_value(v, depth + 1));
-                }
+            if let Some(text) = self.format_console_exotic(oid, depth) {
+                return text;
             }
-            out.push_str(" }");
-            return out;
+            return self.format_console_object(oid, depth);
         }
         self.value_to_string(val)
+    }
+
+    /// Formats `val` as a child of an array, object, or collection: strings are quoted.
+    fn format_console_nested(&self, val: JsValue, depth: usize) -> String {
+        match val.as_str_id() {
+            Some(sid) => format!("'{}'", self.get_str(sid)),
+            None => self.format_console_value(val, depth),
+        }
+    }
+
+    fn format_console_array(&self, elems: &[JsValue], depth: usize) -> String {
+        let mut items = Vec::new();
+        let mut idx = 0;
+        while idx < elems.len() {
+            if elems[idx].is_empty() {
+                let holes = elems[idx..].iter().take_while(|e| e.is_empty()).count();
+                let plural = if holes == 1 { "" } else { "s" };
+                items.push(format!("<{holes} empty item{plural}>"));
+                idx += holes;
+            } else {
+                items.push(self.format_console_nested(elems[idx], depth + 1));
+                idx += 1;
+            }
+        }
+        if items.is_empty() {
+            return "[]".to_owned();
+        }
+        format!("[ {} ]", items.join(", "))
+    }
+
+    /// Formats a `Date`, `RegExp`, `Promise`, or primitive wrapper object, or returns
+    /// `None` for any other object.
+    fn format_console_exotic(&self, oid: ObjId, depth: usize) -> Option<String> {
+        let obj = self.get_object(oid);
+        if !obj.has_exotic() {
+            return None;
+        }
+        match obj.exotic()? {
+            ExoticObject::Date(ms) => Some(
+                crate::builtins_ext::format_iso(*ms).unwrap_or_else(|_| "Invalid Date".to_owned()),
+            ),
+            ExoticObject::RegExp(state) => {
+                Some(crate::regexp::regexp_literal_text(&state.compiled))
+            }
+            ExoticObject::Promise(state) => Some(match state.status {
+                PromiseStatus::Pending => "Promise { <pending> }".to_owned(),
+                PromiseStatus::Fulfilled(v) => {
+                    format!("Promise {{ {} }}", self.format_console_nested(v, depth + 1))
+                }
+                PromiseStatus::Rejected(v) => format!(
+                    "Promise {{ <rejected> {} }}",
+                    self.format_console_nested(v, depth + 1)
+                ),
+            }),
+            ExoticObject::PrimitiveWrapper(prim) => {
+                let kind = if prim.is_string() {
+                    "String"
+                } else if prim.is_bool() {
+                    "Boolean"
+                } else if prim.is_bigint() {
+                    "BigInt"
+                } else if prim.is_symbol() {
+                    "Symbol"
+                } else {
+                    "Number"
+                };
+                Some(format!(
+                    "[{kind}: {}]",
+                    self.format_console_nested(*prim, depth + 1)
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn format_console_object(&self, oid: ObjId, depth: usize) -> String {
+        let attrs = self.get_object(oid).attrs();
+        let items = self
+            .object_own_keys(oid)
+            .into_iter()
+            .map(|key| {
+                let accessor = attrs
+                    .and_then(|a| a.get(&PropKey::Str(key)))
+                    .and_then(|a| match a.kind {
+                        PropKind::Accessor { get, set } => Some((get, set)),
+                        PropKind::Data { .. } => None,
+                    });
+                let text = match accessor {
+                    Some((get, set)) => match (get.is_undefined(), set.is_undefined()) {
+                        (false, false) => "[Getter/Setter]".to_owned(),
+                        (true, false) => "[Setter]".to_owned(),
+                        _ => "[Getter]".to_owned(),
+                    },
+                    None => self.format_console_nested(self.get_object_prop(oid, key), depth + 1),
+                };
+                format!("{}: {text}", self.get_str(key))
+            })
+            .collect::<Vec<_>>();
+        let prefix = match self.console_constructor_name(oid) {
+            None => "[Object: null prototype]".to_owned(),
+            Some(name) if name == "Object" => String::new(),
+            Some(name) => name,
+        };
+        console_braced(&prefix, &items)
+    }
+
+    /// Returns the name of the nearest `constructor` function on the prototype chain of
+    /// `oid`, or `None` when the chain has none.
+    fn console_constructor_name(&self, oid: ObjId) -> Option<String> {
+        let proto = self.get_object(oid).prototype.as_obj_id()?;
+        let ctor = self.get_object_prop(proto, self.well_known.constructor);
+        let name = if let Some(fid) = ctor.as_func_id() {
+            self.get_closure(fid).name
+        } else if let Some(nid) = ctor.as_native_fn_id() {
+            self.native_fn(nid).name
+        } else {
+            return self.builtin_constructor_name(ctor.as_obj_id()?);
+        };
+        Some(self.get_str(name).to_owned())
+    }
+
+    /// Returns the `name` of the built-in function object `oid`, or `None` if `oid` is
+    /// not a built-in function object.
+    fn builtin_constructor_name(&self, oid: ObjId) -> Option<String> {
+        self.get_object(oid).rare()?.native_call?;
+        let name = self
+            .get_object_prop(oid, self.well_known.name)
+            .as_str_id()?;
+        Some(self.get_str(name).to_owned())
     }
 
     /// Converts a `JsValue` into an interned property key `StrId`.

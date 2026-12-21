@@ -302,7 +302,7 @@ fn parse_iso_date_string(s: &str) -> f64 {
     time_clip(raw - tz_offset_ms)
 }
 
-fn format_iso(ms: f64) -> JsResult<String> {
+pub(crate) fn format_iso(ms: f64) -> JsResult<String> {
     let Some((y, m, d, _, hh, mm, ss, msec)) = decompose_ms(ms) else {
         return Err(JsError::range_error("Invalid time value"));
     };
