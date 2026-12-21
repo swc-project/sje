@@ -5918,6 +5918,27 @@ mod tests {
     }
 
     #[test]
+    fn date_parsing_legacy_colon_offset() {
+        let result = run_js("Date.parse('Jun 15 2021 12:00 +02:00')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 GMT+02:00')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 UTC-05:00')");
+        assert_eq!(result, "1623776400000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 -02:00')");
+        assert_eq!(result, "1623765600000");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 +02:00 +03:00')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun 15 2021 12:00 EST:00')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
     fn date_formatting() {
         let result = run_js("Date.parse(new Date(0).toString())");
         assert_eq!(result, "0");

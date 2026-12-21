@@ -552,7 +552,7 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
                 &mut day,
                 ascii_number(d, 2).filter(|d| (1..=31).contains(d))?,
             )?;
-        } else if token.contains(':') {
+        } else if first.is_ascii_digit() && token.contains(':') {
             set_once(&mut time, legacy_time(token)?)?;
         } else if first.is_ascii_alphabetic() {
             let end = token
@@ -581,7 +581,11 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
             }
         } else if first == b'+' || first == b'-' {
             let digits = &token[1..];
-            if first == b'-' && time.is_none() && year.is_none() && (4..=6).contains(&digits.len())
+            if first == b'-'
+                && time.is_none()
+                && year.is_none()
+                && (4..=6).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
             {
                 set_once(&mut year, -i64::from(ascii_number(digits, 6)?))?;
             } else {
