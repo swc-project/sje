@@ -2039,10 +2039,9 @@ impl Vm {
         heap.check_execution()?;
         let referrer = self.current_module_key().map(str::to_owned);
         self.load_module(heap, spec, referrer.as_deref(), false)
-            .map(|(_, ns)| ns)
     }
 
-    /// Loads, links, and starts to evaluate the module that `spec` names. Returns its key and
+    /// Loads, links, and starts to evaluate the module that `spec` names. Returns its
     /// namespace object. The module can still evaluate asynchronously.
     fn load_module(
         &mut self,
@@ -2050,26 +2049,37 @@ impl Vm {
         spec: &str,
         referrer: Option<&str>,
         is_json: bool,
-    ) -> JsResult<(String, ObjId)> {
+    ) -> JsResult<ObjId> {
         let (key, ns) = self.load_and_link_module(heap, spec, referrer, is_json)?;
         self.evaluate_module_by_key(heap, &key)?;
-        Ok((key, ns))
+        Ok(ns)
     }
 
-    /// Settles the promise `pid` of a dynamic import with the outcome of its load. When the
-    /// load succeeded, the promise waits for the modules in `keys` that are evaluating
-    /// asynchronously, and then fulfills with the namespace object.
+    /// Settles the promise `pid` of a dynamic import with the outcome of the evaluation of
+    /// its module. When the evaluation started, the promise waits for the modules in `keys`
+    /// that are evaluating asynchronously, and then fulfills with the namespace object.
+    /// As in ECMA-262 ContinueDynamicImport, `pid` settles in a reaction job to the promise
+    /// of the evaluation, one job after the evaluation settles.
     fn settle_import(
         &mut self,
         heap: &mut Heap,
         pid: ObjId,
         outcome: JsResult<(ObjId, Vec<String>)>,
     ) {
+        let evaluation = heap.alloc_promise();
+        heap.attach_promise_reaction(
+            evaluation,
+            PromiseReaction::Then {
+                on_fulfilled: None,
+                on_rejected: None,
+                target_promise: pid,
+            },
+        );
         let (namespace, keys) = match outcome {
             Ok(loaded) => loaded,
             Err(err) => {
                 let reason = error_to_js_value(heap, err);
-                heap.reject_promise(pid, reason);
+                heap.reject_promise(evaluation, reason);
                 return;
             }
         };
@@ -2081,7 +2091,7 @@ impl Vm {
                 match self.module_states.get(module) {
                     Some(ModuleEvalState::Failed(err)) => {
                         let reason = error_to_js_value(heap, err.clone());
-                        heap.reject_promise(pid, reason);
+                        heap.reject_promise(evaluation, reason);
                         return;
                     }
                     Some(ModuleEvalState::EvaluatingAsync { .. })
@@ -2094,35 +2104,28 @@ impl Vm {
             }
         }
         if awaiting.is_empty() {
-            heap.fulfill_promise_direct(pid, JsValue::from_obj_id(namespace));
+            heap.fulfill_promise_direct(evaluation, JsValue::from_obj_id(namespace));
         } else {
             self.import_waits.push(ImportWait {
-                promise: pid,
+                promise: evaluation,
                 namespace,
                 awaiting,
             });
         }
     }
 
-    /// Loads the module that `spec` names for `import.defer()` (ECMA-262 ContinueDynamicImport
-    /// with the phase `defer`). Evaluates only the asynchronous dependencies of the module, and
-    /// returns its deferred namespace object.
-    fn load_module_deferred(
-        &mut self,
-        heap: &mut Heap,
-        spec: &str,
-        referrer: Option<&str>,
-        is_json: bool,
-    ) -> JsResult<(ObjId, Vec<String>)> {
-        let (key, _) = self.load_and_link_module(heap, spec, referrer, is_json)?;
+    /// Evaluates the asynchronous dependencies of the linked module `key` for `import.defer()`
+    /// (ECMA-262 ContinueDynamicImport with the phase `defer`), and returns the deferred
+    /// namespace object of the module with the modules that it evaluated.
+    fn evaluate_deferred(&mut self, heap: &mut Heap, key: &str) -> JsResult<(ObjId, Vec<String>)> {
         let mut gathered = Vec::new();
-        self.gather_async_deps(&key, &mut Vec::new(), &mut gathered);
+        self.gather_async_deps(key, &mut Vec::new(), &mut gathered);
         for module in &gathered {
             self.evaluate_module_by_key(heap, module)?;
         }
         let ns = self
-            .deferred_namespace(heap, &key)
-            .ok_or_else(|| JsError::error(format!("Unlinked module '{spec}'")))?;
+            .deferred_namespace(heap, key)
+            .ok_or_else(|| JsError::error(format!("Unlinked module '{key}'")))?;
         Ok((ns, gathered))
     }
 
@@ -7570,11 +7573,21 @@ impl JsInvoker for Vm {
 
     fn run_dynamic_import(&mut self, heap: &mut Heap, import: DynamicImport) -> JsResult<()> {
         let referrer = import.referrer.as_deref();
+        let linked = self.load_and_link_module(heap, &import.specifier, referrer, import.is_json);
+        let (key, ns) = match linked {
+            Ok(linked) => linked,
+            Err(err) => {
+                // A load or link error rejects the promise at once.
+                let reason = error_to_js_value(heap, err);
+                heap.reject_promise(import.promise, reason);
+                return Ok(());
+            }
+        };
         let outcome = if import.is_defer {
-            self.load_module_deferred(heap, &import.specifier, referrer, import.is_json)
+            self.evaluate_deferred(heap, &key)
         } else {
-            self.load_module(heap, &import.specifier, referrer, import.is_json)
-                .map(|(key, ns)| (ns, vec![key]))
+            self.evaluate_module_by_key(heap, &key)
+                .map(|()| (ns, vec![key]))
         };
         self.settle_import(heap, import.promise, outcome);
         Ok(())

@@ -9844,6 +9844,10 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
 
         let out = run_esm("import('./t.mjs').catch(e => console.log(e.message));", &[("t.mjs", "await null; throw new Error('x');")]);
         assert_eq!(out, "x");
+
+        // The promise of the import rejects after the evaluation of the module fails.
+        let out = run_esm("import('./a.mjs').catch(() => console.log('fail'));", &[("a.mjs", "import './b.mjs'; import './c.mjs';"), ("b.mjs", "throw new Error('x'); await 0;"), ("c.mjs", "await null; await null; console.log('c');")]);
+        assert_eq!(out, "c\nfail");
     }
 
     #[rustfmt::skip]
