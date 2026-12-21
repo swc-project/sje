@@ -2935,7 +2935,7 @@ fn object_keys(
                     .collect())
             }
         } else if let Some(aid) = target.as_arr_id() {
-            Ok(heap.array_enumerable_index_keys(aid))
+            heap.array_enumerable_own_keys(aid)
         } else {
             Ok(heap
                 .extra_props_enumerable_keys(target)?
@@ -2999,25 +2999,19 @@ fn object_values(
             }
         } else if let Some(aid) = target.as_arr_id() {
             if heap.get_array(aid).extra_props.is_some() {
-                let len = heap.get_array(aid).elements.len();
-                for i in 0..len {
-                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                        continue;
-                    };
-                    let s = heap.intern(&i.to_string());
-                    let v = if let Some(e) = heap.get_array(aid).extra_props
-                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                let keys = heap.array_own_str_keys(aid)?;
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    // A getter can remove or hide a later property.
+                    if !heap
+                        .get_own_prop_attrs_val(target, PropKey::Str(k))
+                        .is_some_and(|a| a.enumerable)
                     {
-                        if !attrs.enumerable {
-                            continue;
-                        }
-                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
-                    } else if elem.is_empty() {
-                        // A hole is not an own property.
                         continue;
-                    } else {
-                        elem
-                    };
+                    }
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                     heap.push_temp_root(v);
                     vals.push(v);
                 }
@@ -3103,27 +3097,21 @@ fn object_entries(
             }
         } else if let Some(aid) = target.as_arr_id() {
             if heap.get_array(aid).extra_props.is_some() {
-                let len = heap.get_array(aid).elements.len();
-                for i in 0..len {
-                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                        continue;
-                    };
-                    let s = heap.intern(&i.to_string());
-                    let v = if let Some(e) = heap.get_array(aid).extra_props
-                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                let keys = heap.array_own_str_keys(aid)?;
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    // A getter can remove or hide a later property.
+                    if !heap
+                        .get_own_prop_attrs_val(target, PropKey::Str(k))
+                        .is_some_and(|a| a.enumerable)
                     {
-                        if !attrs.enumerable {
-                            continue;
-                        }
-                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
-                    } else if elem.is_empty() {
-                        // A hole is not an own property.
                         continue;
-                    } else {
-                        elem
-                    };
+                    }
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                     let pair =
-                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(s), v]));
+                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
                     heap.push_temp_root(pair);
                     pairs.push(pair);
                 }

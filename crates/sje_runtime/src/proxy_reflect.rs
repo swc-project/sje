@@ -2938,27 +2938,39 @@ impl Heap {
         res
     }
 
-    /// Returns the enumerable own index keys of array `aid` in ascending order, as
-    /// strings. Holes and non-enumerable index properties are skipped.
-    pub fn array_enumerable_index_keys(&mut self, aid: ArrId) -> Vec<JsValue> {
-        let len = self.get_array(aid).elements.len();
-        let has_extra = self.get_array(aid).extra_props.is_some();
-        let target = JsValue::from_arr_id(aid);
-        let mut keys = Vec::with_capacity(len);
-        for i in 0..len {
-            if has_extra {
-                let key = self.intern(&i.to_string());
-                if self
-                    .get_own_prop_attrs_val(target, PropKey::Str(key))
-                    .is_some_and(|a| a.enumerable)
-                {
-                    keys.push(JsValue::from_str_id(key));
+    /// Returns the own string keys of array `aid` in `[[OwnPropertyKeys]]` order: index
+    /// keys, `length`, then the named properties in creation order.
+    pub fn array_own_str_keys(&mut self, aid: ArrId) -> JsResult<Vec<StrId>> {
+        let keys = self.ordinary_own_keys(JsValue::from_arr_id(aid))?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| match k {
+                PropKey::Str(s) => Some(s),
+                PropKey::Sym(_) => None,
+            })
+            .collect())
+    }
+
+    /// Returns the enumerable own string keys of array `aid` in `[[OwnPropertyKeys]]`
+    /// order. Holes and non-enumerable properties are skipped.
+    pub fn array_enumerable_own_keys(&mut self, aid: ArrId) -> JsResult<Vec<JsValue>> {
+        if self.get_array(aid).extra_props.is_none() {
+            let len = self.get_array(aid).elements.len();
+            let mut keys = Vec::with_capacity(len);
+            for i in 0..len {
+                if !self.get_array(aid).elements[i].is_empty() {
+                    keys.push(JsValue::from_str_id(self.alloc_string(i.to_string())));
                 }
-            } else if !self.get_array(aid).elements[i].is_empty() {
-                keys.push(JsValue::from_str_id(self.alloc_string(i.to_string())));
             }
+            return Ok(keys);
         }
-        keys
+        let target = JsValue::from_arr_id(aid);
+        let mut keys = self.array_own_str_keys(aid)?;
+        keys.retain(|&k| {
+            self.get_own_prop_attrs_val(target, PropKey::Str(k))
+                .is_some_and(|a| a.enumerable)
+        });
+        Ok(keys.into_iter().map(JsValue::from_str_id).collect())
     }
 
     /// Reads all elements `0..len` of array `aid`, honoring indexed accessors

@@ -1337,6 +1337,23 @@ mod tests {
             "function f() {}\nObject.defineProperty(f, 'a', { enumerable: true, get() { delete f.b; return 1; } });\nf.b = 2;\nJSON.stringify([Object.values(f), Object.entries(f)]);",
         );
         assert_eq!(out, "[[1],[[\"a\",1]]]");
+
+        let out = run_js("JSON.stringify(Object.keys(/(a)/.exec('xa')));");
+        assert_eq!(out, "[\"0\",\"1\",\"index\",\"input\",\"groups\"]");
+
+        let out = run_js("const a = [1]; a.x = 2; JSON.stringify(Object.keys(a));");
+        assert_eq!(out, "[\"0\",\"x\"]");
+
+        let out = run_js("const a = [1]; a.x = 2; JSON.stringify(Object.values(a));");
+        assert_eq!(out, "[1,2]");
+
+        let out = run_js("const a = [1]; a.x = 2; JSON.stringify(Object.entries(a));");
+        assert_eq!(out, "[[\"0\",1],[\"x\",2]]");
+
+        let out = run_js(
+            "const a = [1, 2]; a.x = 3; Object.defineProperty(a, 'y', { value: 4 }); JSON.stringify([Object.keys(a), Object.values(a)]);",
+        );
+        assert_eq!(out, "[[\"0\",\"1\",\"x\"],[1,2,3]]");
     }
 
     #[test]
