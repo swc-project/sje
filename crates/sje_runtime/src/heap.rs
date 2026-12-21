@@ -3290,6 +3290,20 @@ impl Heap {
         parts
     }
 
+    /// Calls `f` with the function prototype index of every live closure and of every
+    /// suspended generator or async function. A prototype that no call reports cannot start
+    /// running again, unless a running frame uses it.
+    pub fn for_each_live_proto_id(&self, mut f: impl FnMut(u32)) {
+        for closure in self.closures.iter().flatten() {
+            f(closure.proto_id);
+        }
+        for object in self.objects.iter().flatten() {
+            if let Some(ExoticObject::Generator(state)) = object.exotic() {
+                f(state.proto_id);
+            }
+        }
+    }
+
     /// Sets the base number of allocation units between collections.
     ///
     /// Collections of a large live heap start later than this; see
