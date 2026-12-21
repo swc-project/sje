@@ -691,12 +691,20 @@ fn global_is_finite(
 
 fn global_parse_int(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let raw = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let mut s = raw.trim_start();
+    // ToString(string) runs before ToInt32(radix), and both can call user code.
+    let raw =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let mut radix = match args.get(1).copied() {
+        Some(v) => sje_value::to_int32(heap.to_number_checked(invoker, v)?),
+        None => 0,
+    };
+    let mut s = heap
+        .get_str(raw)
+        .trim_start_matches(crate::string_proto::is_js_whitespace);
     let neg = if let Some(rest) = s.strip_prefix('-') {
         s = rest;
         true
@@ -705,11 +713,6 @@ fn global_parse_int(
         false
     } else {
         false
-    };
-
-    let mut radix = match args.get(1).copied() {
-        Some(v) if !v.is_undefined() => heap.to_int32_val(v),
-        _ => 0,
     };
 
     if radix == 0 {
@@ -728,20 +731,16 @@ fn global_parse_int(
     }
 
     let radix_u32 = radix as u32;
-    let mut acc = 0.0f64;
-    let mut parsed_any = false;
-    for ch in s.chars() {
-        match ch.to_digit(radix_u32) {
-            Some(d) => {
-                acc = acc * (radix_u32 as f64) + (d as f64);
-                parsed_any = true;
-            }
-            None => break,
-        }
-    }
-    if !parsed_any {
+    let end = s
+        .find(|c: char| c.to_digit(radix_u32).is_none())
+        .unwrap_or(s.len());
+    let digits = &s[..end];
+    if digits.is_empty() {
         return Ok(JsValue::NAN);
     }
+    let acc = digits.chars().fold(0.0f64, |acc, ch| {
+        acc * f64::from(radix_u32) + f64::from(ch.to_digit(radix_u32).unwrap_or(0))
+    });
     Ok(JsValue::from_number(if neg { -acc } else { acc }))
 }
 

@@ -1699,6 +1699,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_int_conversions() {
+        assert_eq!(
+            run_js("parseInt({ toString() { return '12'; } }, 10)"),
+            "12"
+        );
+
+        assert_eq!(run_js("parseInt('10', { valueOf() { return 2; } })"), "2");
+
+        assert_eq!(run_js("parseInt('12', 10)"), "12");
+
+        assert_eq!(
+            run_js("try { parseInt({ toString() { throw 42; } }); } catch (e) { e; }"),
+            "42"
+        );
+
+        assert_eq!(
+            run_js("try { parseInt('1', { valueOf() { throw 42; } }); } catch (e) { e; }"),
+            "42"
+        );
+
+        assert_eq!(
+            run_js("try { parseInt(Symbol()); } catch (e) { e.name; }"),
+            "TypeError"
+        );
+
+        assert_eq!(run_js("parseInt('\\uFEFF\\u3000 12')"), "12");
+    }
+
+    #[test]
     fn decimal_number_strings() {
         assert_eq!(run_js("isNaN({ valueOf() { return 5; } })"), "false");
 
