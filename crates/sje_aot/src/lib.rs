@@ -40,7 +40,7 @@ use crate::{
 /// host. Use [`emit_target_object_bytes`] for code that must run on other
 /// machines.
 pub fn emit_object_bytes(module: &CompiledModule, name: &str) -> Result<Vec<u8>, String> {
-    emit_object_with_isa(module, name, build_host_isa(true)?)
+    emit_object_with_isa(module, name, None, build_host_isa(true)?)
 }
 
 /// Emits a native object file like [`emit_object_bytes`], with machine code for
@@ -54,19 +54,41 @@ pub fn emit_target_object_bytes(
     name: &str,
     target: &Triple,
 ) -> Result<Vec<u8>, String> {
-    emit_object_with_isa(module, name, build_target_isa(target, true)?)
+    emit_object_with_isa(module, name, None, build_target_isa(target, true)?)
+}
+
+/// Emits a native object file for a script at `script_path`, like
+/// [`emit_object_bytes`] for the host or like [`emit_target_object_bytes`]
+/// for `target`.
+///
+/// The object file stores `script_path`. A program that runs the module with
+/// [`run_linked_module`](sje_aot_rt::run_linked_module) resolves the relative
+/// dynamic imports of the script from this path, as the VM does for a script
+/// that it runs from source. Use an absolute path.
+pub fn emit_script_object_bytes(
+    module: &CompiledModule,
+    name: &str,
+    script_path: &str,
+    target: Option<&Triple>,
+) -> Result<Vec<u8>, String> {
+    let isa = match target {
+        Some(target) => build_target_isa(target, true)?,
+        None => build_host_isa(true)?,
+    };
+    emit_object_with_isa(module, name, Some(script_path), isa)
 }
 
 fn emit_object_with_isa(
     module: &CompiledModule,
     name: &str,
+    script_path: Option<&str>,
     isa: Arc<dyn TargetIsa>,
 ) -> Result<Vec<u8>, String> {
     let obj_builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
     let mut obj_module = ObjectModule::new(obj_builder);
     let compiled = compile_to_cranelift_module(module, &mut obj_module)?;
-    define_linked_module(&mut obj_module, module, &compiled)?;
+    define_linked_module(&mut obj_module, module, script_path, &compiled)?;
     let product = obj_module.finish();
     product.emit().map_err(|e| e.to_string())
 }
@@ -79,6 +101,7 @@ fn emit_object_with_isa(
 fn define_linked_module(
     obj: &mut ObjectModule,
     module: &CompiledModule,
+    script_path: Option<&str>,
     compiled: &CompiledCranelift,
 ) -> Result<(), String> {
     let ptr = obj.isa().pointer_bytes() as usize;
@@ -147,12 +170,23 @@ fn define_linked_module(
     }
     obj.define_data(table_id, &data).map_err(map_err)?;
 
+    let referrer_id = script_path
+        .map(|path| {
+            let id = obj.declare_anonymous_data(false, false).map_err(map_err)?;
+            let mut data = DataDescription::new();
+            data.define(path.as_bytes().to_vec().into_boxed_slice());
+            obj.define_data(id, &data).map_err(map_err)?;
+            Ok::<_, String>(id)
+        })
+        .transpose()?;
+
     // `LinkedModule { abi_version: u64, bytecode_ptr, bytecode_len,
-    // native_fns_ptr, native_fns_len, entry }`.
-    let mut desc = vec![0u8; 8 + 5 * ptr];
+    // native_fns_ptr, native_fns_len, entry, referrer_ptr, referrer_len }`.
+    let mut desc = vec![0u8; 8 + 7 * ptr];
     put_u64(&mut desc, 0, AOT_ABI_VERSION);
     put_usize(&mut desc, 8 + ptr, bytecode_len);
     put_usize(&mut desc, 8 + 3 * ptr, plans.len());
+    put_usize(&mut desc, 8 + 6 * ptr, script_path.map_or(0, str::len));
     let desc_id = obj
         .declare_data(LINKED_MODULE_SYMBOL, Linkage::Export, false, false)
         .map_err(map_err)?;
@@ -166,6 +200,10 @@ fn define_linked_module(
     if let Some(entry) = compiled.fn_ids.first().copied().flatten() {
         let func = obj.declare_func_in_data(entry, &mut data);
         data.write_function_addr((8 + 4 * ptr) as u32, func);
+    }
+    if let Some(id) = referrer_id {
+        let referrer_gv = obj.declare_data_in_data(id, &mut data);
+        data.write_data_addr((8 + 5 * ptr) as u32, referrer_gv, 0);
     }
     obj.define_data(desc_id, &data).map_err(map_err)?;
     Ok(())
@@ -193,7 +231,7 @@ mod object_tests {
         assert!(sym.is_global() && !sym.is_undefined());
         let section = file.section_by_index(sym.section_index().unwrap()).unwrap();
         let start = sym.address() - section.address();
-        let len = 8 + 5 * u64::from(file.architecture().address_size().unwrap().bytes());
+        let len = 8 + 7 * u64::from(file.architecture().address_size().unwrap().bytes());
         let data = section.data().unwrap();
         let version = u64::from_le_bytes(data[start as usize..][..8].try_into().unwrap());
         let relocs = section
@@ -260,6 +298,11 @@ mod object_tests {
         assert_eq!(version, AOT_ABI_VERSION);
         assert_eq!(relocs, 3);
         assert!(!has_symbol(&loop_free, "sje_rt_gc_safepoint"));
+
+        let module =
+            compile_source("function add(a, b) { return a + b; }\nadd(1, 2);", "obj.js").unwrap();
+        let script = emit_script_object_bytes(&module, "obj", "/app/main.js", None).unwrap();
+        assert_eq!(linked_module(&script).1, 4);
 
         let for_loop = emit("let last = null; for (let i = 0; i < 10; i++) { last = { a: i }; }");
         assert!(has_symbol(&for_loop, "sje_rt_gc_safepoint"));
@@ -363,7 +406,7 @@ mod object_tests {
         let compiled = compile_to_cranelift_module(&module, &mut obj).unwrap();
         let wrappers: Vec<bool> = compiled.fn_ids.iter().map(Option::is_some).collect();
         let has_native = compiled.has_native.clone();
-        define_linked_module(&mut obj, &module, &compiled).unwrap();
+        define_linked_module(&mut obj, &module, None, &compiled).unwrap();
         let bytes = obj.finish().emit().unwrap();
         let file = object::File::parse(bytes.as_slice()).unwrap();
         let defined_fns = file
@@ -459,6 +502,8 @@ mod tests {
             native_fns_ptr: engine.native_fns.as_ptr(),
             native_fns_len: engine.native_fns.len(),
             entry: engine.entry_ptr.unwrap_or(std::ptr::null()),
+            referrer_ptr: std::ptr::null(),
+            referrer_len: 0,
         };
         // SAFETY: The bytecode, function table and entry all come from the
         // same module. The JIT keeps the host code alive through both calls.
