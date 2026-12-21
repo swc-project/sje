@@ -5774,6 +5774,39 @@ impl Heap {
             }
             return None;
         }
+        if let Some(mid) = target.as_map_id() {
+            if let Some(extra) = self.get_map(mid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.get_map_mut(mid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
+        if let Some(sid) = target.as_set_id() {
+            if let Some(extra) = self.get_set(sid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.get_set_mut(sid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            if let Some(extra) = self.native_fn(nid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.native_fn_mut(nid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
         None
     }
 
@@ -5799,6 +5832,24 @@ impl Heap {
         if let Some(fid) = target.as_func_id() {
             return self
                 .get_closure(fid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        if let Some(mid) = target.as_map_id() {
+            return self
+                .get_map(mid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        if let Some(sid) = target.as_set_id() {
+            return self
+                .get_set(sid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            return self
+                .native_fn(nid)
                 .extra_props
                 .is_none_or(|extra| self.get_object(extra).is_extensible());
         }

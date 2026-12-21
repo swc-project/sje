@@ -3171,6 +3171,47 @@ mod tests {
     }
 
     #[test]
+    fn private_members_on_collections_and_native_functions() {
+        let result =
+            run_js("class M extends Map { #x = 1; get x() { return this.#x; } } new M().x");
+        assert_eq!(result, "1");
+
+        let result = run_js(
+            "class S extends Set { #m() { return 3; } get x() { return this.#m(); } } new S().x",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js(
+            "class B { constructor(o) { return o; } } class T extends B { #y = 1; static get(o) { return o.#y; } } new T(Math.max); T.get(Math.max)",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js(
+            "class M extends Map { #x = 1; static has(o) { return #x in o; } } [M.has(new Map), M.has(new M)].join()",
+        );
+        assert_eq!(result, "false,true");
+
+        let result = run_js_err_name(
+            "class M extends Map { #x = 1; static get(o) { return o.#x; } } M.get(new Map)",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "class M extends Set { #x = 1; static set(o) { o.#x = 2; } } M.set(new Set)",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "class B { constructor(o) { return o; } } class T extends B { #y = 1; } const m = new Map(); Object.preventExtensions(m); new T(m)",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result =
+            run_js("class M extends Map { static #c = 3; static c() { return M.#c; } } M.c()");
+        assert_eq!(result, "3");
+    }
+
+    #[test]
     fn with_statement_object_environments() {
         let out = run_js(
             "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; }\no.x = 2; f();",
