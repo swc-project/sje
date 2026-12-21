@@ -417,6 +417,7 @@ mod tests {
             failed("throw new Error('boom')"),
             json!({"name": "Error", "message": "boom"})
         );
+
         assert_eq!(
             failed("throw new TypeError('bad')"),
             json!({"name": "TypeError", "message": "bad"})
@@ -435,6 +436,7 @@ mod tests {
         assert_eq!(error["message"], json!("boom"));
 
         assert_eq!(failed("throw 'plain'"), json!("plain"));
+
         assert_eq!(failed("throw {code: 7}"), json!({"code": 7}));
     }
 
