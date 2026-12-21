@@ -2188,6 +2188,47 @@ mod tests {
     }
 
     #[test]
+    fn unlabeled_break_skips_labeled_statements() {
+        let out = run_js(
+            "function f() { var n = 0; while (n < 3) { n++; L: { break; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: if (i == 0) { break; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: try { break; } finally { n += 1000; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "1001");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { switch (i) { case 0: L: { break; } n += 100; } n++; } return n; }\nf();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: { break L; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "303");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: { continue; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "function f() { var n = 0; for (var i = 0; i < 3; i++) { n++; L: for (;;) { break; } n += 100; } return n; }\nf();",
+        );
+        assert_eq!(out, "303");
+
+        let out = run_js_err_name("eval('L: { break; }');");
+        assert_eq!(out, "SyntaxError");
+    }
+
+    #[test]
     fn control_flow_scoping_and_operators() {
         let out = run_js(
             "let log = ''; function f() { try { log += 't'; return 1; } finally { log += 'f'; } }\n[f(), log].join(',');",

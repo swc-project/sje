@@ -1093,6 +1093,9 @@ struct LoopContext<'a> {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
+    /// The context of a labeled statement that is not a loop or `switch`. Only `break label`
+    /// targets it; an unlabeled `break` skips it.
+    label_only: bool,
     /// Iterator to close when control leaves the loop early.
     iter_close: Option<LoopIterClose>,
 }
@@ -5270,6 +5273,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             break_jumps: Vec::new(),
                             continue_jumps: Vec::new(),
                             is_switch: true,
+                            label_only: true,
                             iter_close: None,
                         });
                         self.compile_stmt(body)?;
@@ -5289,7 +5293,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let target_idx = if let Some(lbl) = target_label {
                     self.cur().loops.iter().rposition(|c| c.label == Some(lbl))
                 } else {
-                    self.cur().loops.len().checked_sub(1)
+                    self.cur().loops.iter().rposition(|c| !c.label_only)
                 };
                 if let Some(idx) = target_idx {
                     self.emit_abrupt_cleanup(idx, idx + 1, false)?;
@@ -6093,6 +6097,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
 
@@ -6132,6 +6137,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
 
@@ -6207,6 +6213,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
 
@@ -6347,6 +6354,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: Some(LoopIterClose {
                 iter: iter_reg,
                 is_async: is_await,
@@ -6523,6 +6531,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
         self.compile_stmt(fin.body(self.ast))?;
@@ -6676,6 +6685,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: true,
+            label_only: false,
             iter_close: None,
         });
 
