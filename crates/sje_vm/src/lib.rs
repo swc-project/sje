@@ -3195,6 +3195,44 @@ mod tests {
     }
 
     #[test]
+    fn async_iterator_dispose() {
+        let out = run_js(
+            "async function* ag() {} const proto = Object.getPrototypeOf(Object.getPrototypeOf(ag.prototype)); console.log(typeof proto[Symbol.asyncDispose]);",
+        );
+        assert_eq!(out, "function");
+
+        let out = run_js(
+            "const log = []; async function* ag() { try { yield 1; yield 2; } finally { log.push('fin'); } } (async () => { { await using g = ag(); await g.next(); } log.push('after'); console.log(log.join()); })();",
+        );
+        assert_eq!(out, "fin,after");
+
+        let out = run_js(
+            "const log = []; async function* ag() { try { yield 1; } finally { log.push('fin'); } } (async () => { { await using g = ag(); } console.log(log.length); })();",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "async function* ag() { yield 1; } (async () => { const g = ag(); await g.next(); await g.next(); await g[Symbol.asyncDispose](); console.log('done'); })();",
+        );
+        assert_eq!(out, "done");
+
+        let out = run_js(
+            "async function* ag() {} const proto = Object.getPrototypeOf(Object.getPrototypeOf(ag.prototype)); const it = { __proto__: proto, return() { return Promise.reject(new Error('r')); } }; it[Symbol.asyncDispose]().catch(e => console.log(e.message));",
+        );
+        assert_eq!(out, "r");
+
+        let out = run_js(
+            "async function* ag() {} const proto = Object.getPrototypeOf(Object.getPrototypeOf(ag.prototype)); const it = { __proto__: proto, return(v) { return Promise.resolve(5); } }; it[Symbol.asyncDispose]().then(v => console.log(String(v)));",
+        );
+        assert_eq!(out, "undefined");
+
+        let out = run_js(
+            "const log = []; function* sg() { try { yield 1; } finally { log.push('fin'); } } { using g = sg(); g.next(); } log.push('after'); log.join();",
+        );
+        assert_eq!(out, "fin,after");
+    }
+
+    #[test]
     fn with_statement_object_environments() {
         let out = run_js(
             "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; }\no.x = 2; f();",
