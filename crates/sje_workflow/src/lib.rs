@@ -24,7 +24,9 @@ use serde_json::Value as Json;
 use sje_compiler::{CompileError, CompiledModule, compile_module_source, compile_source};
 use sje_runtime::{
     ExoticObject, Heap, JsError, JsInvoker, JsResult, PromiseStatus,
-    builtins_ext::json_stringify_full, heap::Persistent, json::json_parse,
+    builtins_ext::json_stringify_full,
+    heap::{NATIVE_ERROR_NAMES, Persistent},
+    json::json_parse,
 };
 use sje_value::JsValue;
 use sje_vm::{MemoryLoader, Vm};
@@ -118,17 +120,10 @@ fn detach(heap: &mut Heap, vm: &mut dyn JsInvoker, error: JsError) -> JsError {
         Ok(Some(details)) => details,
         _ => ("Error".into(), heap.value_to_string(value)),
     };
-    let kind = [
-        "TypeError",
-        "ReferenceError",
-        "RangeError",
-        "SyntaxError",
-        "EvalError",
-        "URIError",
-    ]
-    .into_iter()
-    .find(|kind| *kind == name)
-    .unwrap_or("Error");
+    let kind = NATIVE_ERROR_NAMES
+        .into_iter()
+        .find(|kind| *kind == name)
+        .unwrap_or("Error");
     JsError::Runtime { kind, message }
 }
 
@@ -457,6 +452,22 @@ mod tests {
         assert!(matches!(
             error,
             Err(JsError::Runtime { kind: "TypeError", ref message }) if message == "tla"
+        ));
+
+        let error = start_module(
+            "throw new AggregateError([], 'agg'); export default async function w() {}",
+        );
+        assert!(matches!(
+            error,
+            Err(JsError::Runtime { kind: "AggregateError", ref message }) if message == "agg"
+        ));
+
+        let error = start_module(
+            "throw new SuppressedError(new Error('a'), new Error('b'), 'sup'); export default async function w() {}",
+        );
+        assert!(matches!(
+            error,
+            Err(JsError::Runtime { kind: "SuppressedError", ref message }) if message == "sup"
         ));
 
         let error = start_module("throw 'plain'; export default async function w() {}");
