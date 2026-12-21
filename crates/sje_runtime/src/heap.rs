@@ -1850,6 +1850,9 @@ pub struct Heap {
     /// The built-in `Array.prototype.push`, which the one-argument push fast path replaces
     /// only while `Array.prototype.push` still holds it.
     pub(crate) array_push_fn: Option<NativeFnId>,
+    /// The `[[Construct]]` functions of `Map`, `Set`, `WeakMap` and `WeakSet`, in the
+    /// order of [`crate::builtins::CollectionKind`].
+    pub(crate) collection_construct_fns: [Option<NativeFnId>; 4],
     /// Direct-mapped slot caches of own data properties of the built-in prototypes
     /// that a property read on a primitive or a function starts at, indexed by
     /// [`proto_slot_cache_index`].
@@ -2173,6 +2176,7 @@ impl Heap {
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
             array_push_fn: None,
+            collection_construct_fns: [None; 4],
             proto_slot_cache: Box::new([ProtoSlotCache::default(); PROTO_SLOT_CACHE_LEN]),
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,

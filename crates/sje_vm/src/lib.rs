@@ -9860,6 +9860,50 @@ mod tests {
     }
 
     #[test]
+    fn collection_constructor_adders() {
+        let result = run_js(
+            "class M extends Map { set(k, v) { return super.set(k, v * 2); } }\nnew M([[1, 5]]).get(1);",
+        );
+        assert_eq!(result, "10");
+
+        let result = run_js(
+            "let n = 0; class S extends Set { add(v) { n++; return super.add(v); } }\nnew S([1, 2, 2]); n;",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js(
+            "let n = 0; class WS extends WeakSet { add(v) { n++; return super.add(v); } }\nnew WS([{}, {}]); n;",
+        );
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "let n = 0; class WM extends WeakMap { set(k, v) { n++; return super.set(k, v); } }\nnew WM([[{}, 1], [{}, 2]]); n;",
+        );
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "let n = 0; function F() {}\nF.prototype = { set(k, v) { n++; return this; }, __proto__: Map.prototype };\nconst m = Reflect.construct(Map, [[[1, 2]]], F); [n, m.size].join();",
+        );
+        assert_eq!(result, "1,0");
+
+        let result =
+            run_js_err_name("class N extends Map {}\nN.prototype.set = 1;\nnew N([[1, 2]]);");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "let n = 0; Map.prototype.set = function (k, v) { n++; return this; };\nnew Map([[1, 2]]); n;",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js("new Map([[1, 2]]).get(1);");
+        assert_eq!(result, "2");
+
+        let result =
+            run_js("Object.getPrototypeOf(Reflect.construct(Set, [], Array)) === Array.prototype;");
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn weak_map_ephemeron_gc() {
         let out = run_js_with_gc(
             "const wm = new WeakMap(); const k = {}; (function () { wm.set(k, 'non-interned-prefix-' + 'weakmap-value'); })(); for (let i = 0; i < 64; i++) { const junk = 'reused-string-slot-padding-' + i; }\nwm.get(k);",
