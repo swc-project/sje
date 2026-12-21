@@ -276,6 +276,13 @@ const MAX_SHARED_SPARE: usize = 64 << 20;
 /// Maximum byte length of a non-interned string stored in [`StringArena`].
 pub(crate) const STRING_ARENA_MAX_LEN: usize = 256;
 
+/// The largest string, in UTF-8 bytes, that a script can build. Longer results
+/// throw a `RangeError`, which keeps every length below the `u32` length field.
+pub(crate) const MAX_STRING_BYTES: usize = (1 << 30) - 25;
+
+/// The most bytes that the decimal form of an `i32` takes.
+const I32_DECIMAL_MAX_LEN: usize = 11;
+
 /// Size of each bump-allocated byte chunk in [`StringArena`] (64 KiB).
 const STRING_ARENA_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -2535,7 +2542,8 @@ impl Heap {
         b_len: usize,
         is_ascii: bool,
     ) -> StrId {
-        let total = a_len.checked_add(b_len).expect("string length overflow");
+        debug_assert!(a_len.saturating_add(b_len) <= MAX_STRING_BYTES);
+        let total = a_len + b_len;
         if total == 0 {
             return self.well_known.empty;
         }
@@ -2617,13 +2625,13 @@ impl Heap {
     /// Allocates a new string by concatenating `sa_id` with base-10 `n` directly
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
-    pub fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
+    pub fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> Option<StrId> {
         self.alloc_concat_str_i32_inner::<true>(sa_id, n)
     }
 
     /// No-limits AOT fast path for concatenating `sa_id` with base-10 `n`.
     #[inline]
-    pub fn alloc_concat_str_i32_no_limits(&mut self, sa_id: StrId, n: i32) -> StrId {
+    pub fn alloc_concat_str_i32_no_limits(&mut self, sa_id: StrId, n: i32) -> Option<StrId> {
         self.alloc_concat_str_i32_inner::<false>(sa_id, n)
     }
 
@@ -2632,17 +2640,20 @@ impl Heap {
         &mut self,
         sa_id: StrId,
         n: i32,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let sa = self.get_string(sa_id);
         let a_len = sa.len();
         let is_ascii = sa.is_ascii();
         if !is_ascii && let Some(units) = self.unpaired_units(sa_id) {
+            if a_len > MAX_STRING_BYTES - I32_DECIMAL_MAX_LEN {
+                return None;
+            }
             let joined = units
                 .iter()
                 .copied()
                 .chain(n.to_string().encode_utf16())
                 .collect();
-            return self.alloc_unpaired_string(joined);
+            return Some(self.alloc_unpaired_string(joined));
         }
         let a_ptr = sa.as_bytes().as_ptr();
         if a_len <= STRING_ARENA_MAX_LEN - 11 && a_len + 11 <= self.string_arena.cur_rem {
@@ -2666,9 +2677,11 @@ impl Heap {
                     NonNull::new_unchecked(dst),
                 )
             };
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst_nn, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst_nn, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         // SAFETY: `a_ptr..a_ptr.add(a_len)` remains valid until the slow path finishes
         // copying because no GC or arena compaction runs inside this call.
@@ -2684,9 +2697,11 @@ impl Heap {
         a_len: usize,
         is_ascii: bool,
         n: i32,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let num_len = sje_value::i32_decimal_len(n);
-        let total = a_len.checked_add(num_len).expect("string length overflow");
+        let total = a_len
+            .checked_add(num_len)
+            .filter(|&t| t <= MAX_STRING_BYTES)?;
         if total <= STRING_ARENA_MAX_LEN {
             let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
             // SAFETY: Caller guarantees `a_ptr` points into a fixed owned/arena buffer
@@ -2700,33 +2715,35 @@ impl Heap {
                 );
                 sje_value::write_i32_exact_unchecked(n, num_out);
             }
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         if !CHECK_LIMITS {
             debug_assert!(self.execution.is_none());
         }
         // SAFETY: `write` initializes the `num_len` digits of `n`, which are ASCII.
-        unsafe {
+        Some(unsafe {
             self.alloc_concat_append(a_id, num_len, is_ascii, |dst| {
                 let num_out =
                     core::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), num_len);
                 sje_value::write_i32_exact_unchecked(n, num_out);
             })
-        }
+        })
     }
 
     /// Allocates a new string by concatenating base-10 `n` with `sb_id` directly
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
-    pub fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
+    pub fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> Option<StrId> {
         self.alloc_concat_i32_str_inner::<true>(n, sb_id)
     }
 
     /// No-limits AOT fast path for concatenating base-10 `n` with `sb_id`.
     #[inline]
-    pub fn alloc_concat_i32_str_no_limits(&mut self, n: i32, sb_id: StrId) -> StrId {
+    pub fn alloc_concat_i32_str_no_limits(&mut self, n: i32, sb_id: StrId) -> Option<StrId> {
         self.alloc_concat_i32_str_inner::<false>(n, sb_id)
     }
 
@@ -2735,17 +2752,20 @@ impl Heap {
         &mut self,
         n: i32,
         sb_id: StrId,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let sb = self.get_string(sb_id);
         let b_len = sb.len();
         let is_ascii = sb.is_ascii();
         if !is_ascii && let Some(units) = self.unpaired_units(sb_id) {
+            if b_len > MAX_STRING_BYTES - I32_DECIMAL_MAX_LEN {
+                return None;
+            }
             let joined = n
                 .to_string()
                 .encode_utf16()
                 .chain(units.iter().copied())
                 .collect();
-            return self.alloc_unpaired_string(joined);
+            return Some(self.alloc_unpaired_string(joined));
         }
         let b_ptr = sb.as_bytes().as_ptr();
         if b_len <= STRING_ARENA_MAX_LEN - 11 && b_len + 11 <= self.string_arena.cur_rem {
@@ -2769,9 +2789,11 @@ impl Heap {
                     NonNull::new_unchecked(dst),
                 )
             };
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst_nn, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst_nn, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         // SAFETY: `b_ptr..b_ptr.add(b_len)` remains valid until the slow path finishes
         // copying because no GC or arena compaction runs inside this call.
@@ -2786,9 +2808,11 @@ impl Heap {
         b_ptr: *const u8,
         b_len: usize,
         is_ascii: bool,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let num_len = sje_value::i32_decimal_len(n);
-        let total = num_len.checked_add(b_len).expect("string length overflow");
+        let total = num_len
+            .checked_add(b_len)
+            .filter(|&t| t <= MAX_STRING_BYTES)?;
         if total <= STRING_ARENA_MAX_LEN {
             let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
             // SAFETY: Caller guarantees `b_ptr` points into a fixed owned/arena buffer
@@ -2802,14 +2826,16 @@ impl Heap {
                 sje_value::write_i32_exact_unchecked(n, num_out);
                 copy_short_nonoverlapping(b_ptr, dst.as_ptr().add(num_len), b_len);
             }
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         if !CHECK_LIMITS {
             debug_assert!(self.execution.is_none());
         }
-        self.alloc_concat_i32_str_large(n, num_len, b_ptr, b_len, total, is_ascii)
+        Some(self.alloc_concat_i32_str_large(n, num_len, b_ptr, b_len, total, is_ascii))
     }
 
     #[cold]
@@ -3187,12 +3213,30 @@ impl Heap {
             }
             parts
         } else {
+            // Elements are UTF-16 code units, so a supplementary character gives two.
             let mut parts = Vec::new();
-            let mut buf = [0u8; 4];
-            for ch in hay.chars().take(limit) {
-                let s = ch.encode_utf8(&mut buf);
-                let id = self.alloc_str_with_ascii(s, ch.is_ascii());
-                parts.push(JsValue::from_str_id(id));
+            if let Some(units) = self.unpaired_strings.get(&hay_id).cloned() {
+                for &unit in units.iter().take(limit) {
+                    let id = self.alloc_utf16(&[unit]);
+                    parts.push(JsValue::from_str_id(id));
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                for ch in hay.chars() {
+                    if ch.len_utf16() == 1 {
+                        let s = ch.encode_utf8(&mut buf);
+                        let id = self.alloc_str_with_ascii(s, ch.is_ascii());
+                        parts.push(JsValue::from_str_id(id));
+                    } else {
+                        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                            parts.push(JsValue::from_str_id(self.alloc_utf16(&[unit])));
+                        }
+                    }
+                    if parts.len() >= limit {
+                        parts.truncate(limit);
+                        break;
+                    }
+                }
             }
             parts
         };

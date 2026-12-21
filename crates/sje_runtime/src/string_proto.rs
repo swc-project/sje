@@ -15,14 +15,11 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     error::{JsError, JsResult},
-    heap::{Heap, JsInvoker},
+    heap::{Heap, JsInvoker, MAX_STRING_BYTES},
     ops::from_usize_len,
     regexp_protocol::is_regexp,
     utf16_index::{utf16_count, utf16_to_byte},
 };
-
-/// The largest result, in bytes, of a method that builds a long string.
-const MAX_STRING_BYTES: usize = (1 << 30) - 25;
 
 // ============================================================================
 // Abstract operations
@@ -126,7 +123,7 @@ fn reject_regexp(
 
 /// Throws a `RangeError` if a result of `bytes` bytes is too long, and checks
 /// the heap limit of the execution.
-fn check_string_bytes(heap: &mut Heap, bytes: usize) -> JsResult<()> {
+pub(crate) fn check_string_bytes(heap: &mut Heap, bytes: usize) -> JsResult<()> {
     if bytes > MAX_STRING_BYTES {
         return Err(JsError::range_error("Invalid string length"));
     }

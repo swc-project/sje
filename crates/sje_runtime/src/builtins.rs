@@ -1966,17 +1966,20 @@ fn string_from_code_point(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let mut out = String::with_capacity(args.len());
+    let mut units = Vec::with_capacity(args.len());
     for &arg in args {
         let cp = heap.to_number_checked(invoker, arg)?;
         if !cp.is_finite() || cp.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&cp) {
             return Err(JsError::range_error("Invalid code point"));
         }
-        if let Some(ch) = char::from_u32(cp as u32) {
-            out.push(ch);
+        // A surrogate code point is its own code unit, so adjacent halves pair up.
+        let cp = cp as u32;
+        match char::from_u32(cp) {
+            Some(ch) => units.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
+            None => units.push(cp as u16),
         }
     }
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    Ok(JsValue::from_str_id(heap.alloc_utf16(&units)))
 }
 
 fn string_split(
@@ -2136,6 +2139,7 @@ fn string_replace_string(
                 } else {
                     s.replacen(search, template, 1)
                 };
+                crate::string_proto::check_string_bytes(heap, out.len())?;
                 return Ok(JsValue::from_str_id(heap.alloc_string(out)));
             }
         }
@@ -2184,9 +2188,9 @@ fn string_replace_string(
             end_of_last = p + search.len();
         }
         out.extend_from_slice(&units[end_of_last..]);
-        Ok(JsValue::from_str_id(
-            heap.alloc_string(String::from_utf16_lossy(&out)),
-        ))
+        let out = String::from_utf16_lossy(&out);
+        crate::string_proto::check_string_bytes(heap, out.len())?;
+        Ok(JsValue::from_str_id(heap.alloc_string(out)))
     })();
     heap.truncate_gc_roots(mark);
     res
@@ -2671,11 +2675,18 @@ fn array_join(
                 (js_str.as_str(), js_str.is_ascii())
             }
         };
+        // A string with an unpaired surrogate needs its exact UTF-16 units, which only
+        // the general path keeps.
+        let sep_unpaired =
+            matches!(sep, JoinSep::Str(sid) if !sep_is_ascii && heap.unpaired_units(sid).is_some());
         let strings = &heap.strings;
         let elems = &heap.get_array(aid).elements;
         if elems.len() >= len {
             let slice = &elems[..len];
             let (mut total_len, mut len_overflow) = sep_str.len().overflowing_mul(len - 1);
+            // `total_len` estimates 16 bytes for a number or a BigInt that is not an
+            // `Int32`, which only gives a capacity: its text has one byte at least.
+            let mut estimated = 0usize;
             let mut ascii_flags = if sep_is_ascii {
                 crate::heap::STR_FLAG_ASCII
             } else {
@@ -2683,10 +2694,17 @@ fn array_join(
             };
             let mut all_strings = true;
             let mut has_other = false;
-            let mut fast_ok = true;
+            let mut fast_ok = !sep_unpaired;
             for &el in slice {
+                if !fast_ok {
+                    break;
+                }
                 if let Some(sid) = el.as_str_id() {
                     let js_str = strings[sid.index()].as_ref().expect("valid StrId");
+                    if !js_str.is_ascii() && heap.unpaired_units(sid).is_some() {
+                        fast_ok = false;
+                        break;
+                    }
                     let (next, ovf) = total_len.overflowing_add(js_str.len());
                     total_len = next;
                     len_overflow |= ovf;
@@ -2705,6 +2723,7 @@ fn array_join(
                         len_overflow |= ovf;
                     } else if el.as_f64_only().is_some() || el.is_bigint() {
                         has_other = true;
+                        estimated += 1;
                         let (next, ovf) = total_len.overflowing_add(16);
                         total_len = next;
                         len_overflow |= ovf;
@@ -2714,7 +2733,12 @@ fn array_join(
                     }
                 }
             }
-            if fast_ok && !len_overflow {
+            if fast_ok
+                && (len_overflow || total_len - 15 * estimated > crate::heap::MAX_STRING_BYTES)
+            {
+                return Err(JsError::range_error("Invalid string length"));
+            }
+            if fast_ok {
                 if !has_other && total_len == 0 {
                     return Ok(JsValue::from_str_id(heap.well_known.empty));
                 }
@@ -2816,7 +2840,7 @@ fn array_join(
                     ));
                 }
 
-                let mut out = String::with_capacity(total_len);
+                let mut out = String::with_capacity(total_len.min(crate::heap::MAX_STRING_BYTES));
                 let mut i32_buf = [0u8; 12];
                 let push_elem = |out: &mut String, i32_buf: &mut [u8; 12], el: JsValue| {
                     if let Some(sid) = el.as_str_id() {
@@ -2844,6 +2868,10 @@ fn array_join(
                         push_elem(&mut out, &mut i32_buf, el);
                     }
                 }
+                // The estimate for a non-integer number can be too small.
+                if out.len() > crate::heap::MAX_STRING_BYTES {
+                    return Err(JsError::range_error("Invalid string length"));
+                }
 
                 return Ok(JsValue::from_str_id(
                     heap.alloc_string_with_ascii(out, all_ascii),
@@ -2852,18 +2880,26 @@ fn array_join(
         }
     }
 
-    let sep_owned = match sep {
-        JoinSep::Comma => ",".to_owned(),
-        JoinSep::Str(sid) => heap.get_str(sid).to_owned(),
+    let sep_sid = match sep {
+        JoinSep::Comma => None,
+        JoinSep::Str(sid) => Some(sid),
     };
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(this_val);
+    if let Some(sid) = sep_sid {
+        // A converted separator is reachable only through this local, so an
+        // element getter or `toString()` that collects garbage must not free it.
+        heap.push_temp_root(JsValue::from_str_id(sid));
+    }
     heap.active_array_joins.push(this_val);
-    let res = (|| -> JsResult<String> {
-        let mut out = String::new();
+    let res = (|| -> JsResult<array_proto::JoinBuf> {
+        let mut out = array_proto::JoinBuf::default();
         for idx in 0..len {
             if idx > 0 {
-                out.push_str(&sep_owned);
+                out.push_sep(heap, sep_sid);
+            }
+            if out.len() > crate::heap::MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
             }
             let el =
                 heap.get_element_invoker(invoker, this_val, JsValue::from_number(idx as f64))?;
@@ -2873,14 +2909,18 @@ fn array_join(
                 let sid_res = heap.to_string_checked(invoker, el);
                 heap.truncate_temp_roots(el_mark);
                 let sid = sid_res?;
-                out.push_str(heap.get_str(sid));
+                out.push(heap, sid);
             }
+        }
+        if out.len() > crate::heap::MAX_STRING_BYTES {
+            return Err(JsError::range_error("Invalid string length"));
         }
         Ok(out)
     })();
     heap.active_array_joins.pop();
     heap.truncate_temp_roots(root_mark);
-    Ok(JsValue::from_str_id(heap.alloc_string(res?)))
+    let out = res?.finish(heap);
+    Ok(JsValue::from_str_id(out))
 }
 
 fn array_reverse(

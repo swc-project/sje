@@ -350,6 +350,21 @@ mod tests {
     }
 
     #[test]
+    fn join_separator_survives_gc() {
+        let churn = "for (let i = 0; i < 64; i++) globalThis.sink = { i, s: 's' + i };";
+        let el = format!("{{ toString() {{ {churn} return 'e'; }} }}");
+        let sep = "{ toString() { return 'a-' + 'b'.repeat(2); } }";
+
+        let out = run_js_with_temp_root_gc(&format!("[{el}, {el}, {el}].join({sep});"));
+        assert_eq!(out, "ea-bbea-bbe");
+
+        let out = run_js_with_temp_root_gc(&format!(
+            "Array.prototype.join.call({{ length: 3, 0: {el}, 1: {el}, 2: {el} }}, {sep});"
+        ));
+        assert_eq!(out, "ea-bbea-bbe");
+    }
+
+    #[test]
     fn container_growth_triggers_collection() {
         let (out, gcs) = run_js_gc_after_setup(
             "function f() { const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, 1); return m.size; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
@@ -14827,6 +14842,106 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
 
         let out = run_js_err_name("String.raw({ raw: { length: Symbol() } })");
         assert_eq!(out, "TypeError");
+    }
+
+    #[test]
+    fn string_from_code_point_surrogates() {
+        let out = run_js(
+            "var s = String.fromCodePoint(0xD83D, 0xDE00); s.length + ' ' + (s === String.fromCodePoint(0x1F600))",
+        );
+        assert_eq!(out, "2 true");
+
+        let out = run_js("var s = String.fromCodePoint(0xD800); s.length + ' ' + s.charCodeAt(0)");
+        assert_eq!(out, "1 55296");
+
+        let out = run_js(
+            "var s = String.fromCodePoint(0x41, 0xDC00, 0x42); s.length + ' ' + s.charCodeAt(1)",
+        );
+        assert_eq!(out, "3 56320");
+
+        let out = run_js("String.fromCodePoint(0xDBFF, 0xDFFF) === '\\u{10FFFF}'");
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var e = 'a\\u{1F600}b'; var u = []; for (var i = 0; i < e.length; i++) u.push(e.charCodeAt(i)); String.fromCodePoint.apply(null, u) === e",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js_err_name("String.fromCodePoint(0x110000)");
+        assert_eq!(out, "RangeError");
+    }
+
+    #[test]
+    fn string_split_empty_separator_code_units() {
+        let out = run_js("'aé😀'.split('').length");
+        assert_eq!(out, "4");
+
+        let out = run_js("'aé😀'.split('', 3).length");
+        assert_eq!(out, "3");
+
+        let out = run_js("'😀'.split('').map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("'a\\uD800b'.split('').map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "97,55296,98");
+
+        let out = run_js("'abc'.split('').length");
+        assert_eq!(out, "3");
+    }
+
+    #[test]
+    fn string_split_join_round_trip() {
+        let out = run_js("'\\u{1F600}'.split('').join('') === '\\u{1F600}'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'a\\uD800b'.split('').join('') === 'a\\uD800b'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'a\\uD800b'.split('').join('-').length");
+        assert_eq!(out, "5");
+
+        let out = run_js("['\\uD800', 'x'].join('\\uDC00').charCodeAt(1)");
+        assert_eq!(out, "56320");
+
+        let out = run_js("['a', 'b'].join('\\uD800').charCodeAt(1)");
+        assert_eq!(out, "55296");
+
+        let out = run_js("var a = '\\uD83D\\uDE00'.split(''); a.push(1); a.join('').length");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "Array.prototype.join.call({ length: 2, 0: '\\uD83D', 1: '\\uDE00' }, '') === '\\u{1F600}'",
+        );
+        assert_eq!(out, "true");
+    }
+
+    #[test]
+    fn string_length_limit() {
+        let setup = "var s = 'x'.repeat(2 ** 29); var n = s.length; function name(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }";
+
+        let out = run_js(&format!("{setup} name(() => s + s)"));
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(&format!(
+            "{setup} name(() => {{ s += s; }}) + ' ' + (s.length === n)"
+        ));
+        assert_eq!(out, "RangeError true");
+
+        let out = run_js(&format!("{setup} name(() => `${{s}}${{s}}`)"));
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(&format!("{setup} name(() => [s, s].join(''))"));
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(&format!("{setup} name(() => [s, {{}}, s].join(''))"));
+        assert_eq!(out, "RangeError");
+
+        let out =
+            run_js("var s = 'x'.repeat(2 ** 30 - 35); [s, 0.5].join('').length === s.length + 3");
+        assert_eq!(out, "true");
+
+        let out = run_js("'ab' + 'cd' + 1 + ['x', 'y'].join('-')");
+        assert_eq!(out, "abcd1x-y");
     }
 
     #[test]
