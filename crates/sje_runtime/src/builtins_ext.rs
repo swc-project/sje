@@ -3164,21 +3164,10 @@ fn json_raw_json(
             "JSON.rawJSON text must represent a JSON primitive value",
         ));
     }
-    let obj = heap.alloc_object_with_proto(None);
+    let obj = heap.alloc_exotic_object(None, ExoticObject::RawJson);
     let k_raw = heap.intern("rawJSON");
-    let k_marker = heap.intern("__is_raw_json__");
     let text_v = JsValue::from_str_id(heap.alloc_string(text));
     heap.set_object_prop(obj, k_raw, text_v);
-    let _ = heap.object_define_own_property(
-        obj,
-        crate::heap::PropKey::Str(k_marker),
-        Some(JsValue::TRUE),
-        Some(false),
-        None,
-        None,
-        Some(false),
-        Some(false),
-    );
     heap.object_freeze(obj);
     Ok(JsValue::from_obj_id(obj))
 }
@@ -3190,10 +3179,9 @@ fn json_is_raw_json(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ok = val.as_obj_id().is_some_and(|oid| {
-        let k = heap.intern("__is_raw_json__");
-        heap.get_object_prop(oid, k).as_bool() == Some(true)
-    });
+    let ok = val
+        .as_obj_id()
+        .is_some_and(|oid| matches!(heap.get_object(oid).exotic(), Some(ExoticObject::RawJson)));
     Ok(JsValue::from_bool(ok))
 }
 
@@ -3517,13 +3505,12 @@ fn serialize_json_prop(
         }
 
         // Check JSON.rawJSON
-        if let Some(oid) = val.as_obj_id() {
-            let k_marker = heap.intern("__is_raw_json__");
-            if heap.get_object_prop(oid, k_marker).as_bool() == Some(true) {
-                let k_raw = heap.intern("rawJSON");
-                if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
-                    return Ok(Some(heap.get_str(rsid).to_owned()));
-                }
+        if let Some(oid) = val.as_obj_id()
+            && matches!(heap.get_object(oid).exotic(), Some(ExoticObject::RawJson))
+        {
+            let k_raw = heap.intern("rawJSON");
+            if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
+                return Ok(Some(heap.get_str(rsid).to_owned()));
             }
         }
 
@@ -3574,31 +3561,35 @@ fn serialize_json_prop(
                     )))
                 }
             }
-        } else if let Some(oid) = val.as_obj_id() {
+        } else {
             let keys = match replacer {
                 JsonReplacer::AllowList(list) => list.clone(),
-                _ => {
-                    heap.module_namespace_evaluate(invoker, oid, None)?;
-                    if heap.is_proxy_obj(oid) {
-                        // EnumerableOwnProperties(val, key)
-                        let mut ks = Vec::new();
-                        for k in heap.proxy_own_keys(invoker, oid)? {
-                            let PropKey::Str(s) = k else {
-                                continue;
-                            };
-                            heap.push_gc_root(JsValue::from_str_id(s));
-                            if heap
-                                .get_own_prop_attrs_invoker(invoker, val, k)?
-                                .is_some_and(|a| a.enumerable)
-                            {
-                                ks.push(s);
+                _ => match val.as_obj_id() {
+                    Some(oid) => {
+                        heap.module_namespace_evaluate(invoker, oid, None)?;
+                        if heap.is_proxy_obj(oid) {
+                            // EnumerableOwnProperties(val, key)
+                            let mut ks = Vec::new();
+                            for k in heap.proxy_own_keys(invoker, oid)? {
+                                let PropKey::Str(s) = k else {
+                                    continue;
+                                };
+                                heap.push_gc_root(JsValue::from_str_id(s));
+                                if heap
+                                    .get_own_prop_attrs_invoker(invoker, val, k)?
+                                    .is_some_and(|a| a.enumerable)
+                                {
+                                    ks.push(s);
+                                }
                             }
+                            ks
+                        } else {
+                            heap.object_own_keys_mut(oid)
                         }
-                        ks
-                    } else {
-                        heap.object_own_keys_mut(oid)
                     }
-                }
+                    // A `Map` or `Set` is an ordinary object whose entries are not serialized.
+                    None => heap.extra_props_enumerable_keys(val)?,
+                },
             };
             let mut pairs = Vec::new();
             for k in keys {
@@ -3631,8 +3622,6 @@ fn serialize_json_prop(
                     pairs.join(&sep)
                 )))
             }
-        } else {
-            Ok(Some("{}".to_owned()))
         };
 
         stack.pop();

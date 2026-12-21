@@ -1,13 +1,15 @@
 //! Key enumeration of `for-in` statements (ECMA-262 14.7.5.9
 //! `EnumerateObjectProperties`).
 
+use std::borrow::Cow;
+
 use rustc_hash::FxHashSet;
 use sje_value::{ArrId, JsValue, ObjId, StrId};
 
 use crate::{
     error::JsResult,
     exotic::ExoticObject,
-    heap::{Heap, JsInvoker, PropKey},
+    heap::{Heap, JsInvoker, ObjectRareData, PropKey},
     proxy_reflect::parse_canonical_array_index,
 };
 
@@ -200,62 +202,45 @@ impl Heap {
     fn for_in_state_is_current(&self, state: JsValue, target: JsValue, idx: JsValue) -> bool {
         match state.as_i32() {
             Some(FOR_IN_DENSE_ARRAY) => target.as_arr_id().is_some_and(|aid| {
-                idx.as_i32()
-                    .and_then(|i| usize::try_from(i).ok())
-                    .and_then(|i| self.get_array(aid).elements.get(i))
-                    .is_some_and(|v| !v.is_empty())
+                let arr = self.get_array(aid);
+                // A non-enumerable element is an own property of `extra_props`.
+                arr.extra_props.is_none()
+                    && idx
+                        .as_i32()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| arr.elements.get(i))
+                        .is_some_and(|v| !v.is_empty())
             }),
             Some(version) => u64::try_from(version) == Ok(self.proto_set_version),
             None => false,
         }
     }
 
-    /// Returns `false` if `target` no longer has the property `key`, or `None` when
-    /// the check reaches a `Proxy`.
+    /// Returns `false` if the first object on the prototype chain of `target` that has
+    /// the own property `key` no longer has it, or has made it non-enumerable, or `None`
+    /// when the check reaches a `Proxy`.
     fn for_in_has_key(&mut self, target: JsValue, key: JsValue) -> Option<bool> {
-        let Some(sid) = key.as_str_id() else {
+        if key.as_str_id().is_none() || !target.is_object_like() {
             return Some(true);
-        };
-        if let Some(oid) = target.as_obj_id() {
-            let key = self.to_property_key(key);
-            let mut cur = Some(oid);
-            while let Some(oid) = cur {
-                let obj = self.get_object(oid);
-                match obj.exotic() {
+        }
+        let key = PropKey::Str(self.to_property_key(key));
+        let mut cur = target;
+        while cur.is_object_like() {
+            if let Some(oid) = cur.as_obj_id() {
+                match self.get_object(oid).exotic() {
                     Some(ExoticObject::Proxy(_)) => return None,
                     Some(ExoticObject::PrimitiveWrapper(_) | ExoticObject::TypedArray(_))
                     | None => {}
                     // Other exotic objects can have keys that are not in their shape.
                     Some(_) => return Some(true),
                 }
-                if self.has_own_object_prop(oid, key) {
-                    return Some(true);
-                }
-                let proto = self.get_object(oid).prototype;
-                cur = proto.as_obj_id();
-                if cur.is_none() && !proto.is_null() {
-                    return None;
-                }
             }
-            return Some(false);
+            if let Some(attrs) = self.get_own_prop_attrs_val(cur, key) {
+                return Some(attrs.enumerable);
+            }
+            cur = self.ordinary_prototype_of(cur);
         }
-        if let Some(aid) = target.as_arr_id()
-            && let Some(i) = parse_canonical_array_index(self.get_str(sid))
-            && self
-                .get_array(aid)
-                .elements
-                .get(i)
-                .is_some_and(|v| !v.is_empty())
-        {
-            return Some(true);
-        }
-        if self.for_in_target_chain_has_proxy(target) {
-            return None;
-        }
-        if !target.is_object_like() {
-            return Some(true);
-        }
-        Some(self.has_property(target, key).unwrap_or(true))
+        Some(false)
     }
 
     /// Returns the `for-in` keys of a plain object or array `target` when no object
@@ -374,9 +359,9 @@ impl Heap {
                 return false;
             }
         }
-        let keys = match obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            Some(order) => order.as_slice(),
-            None => self.shapes.get(obj.shape_id).keys.as_slice(),
+        let keys = match obj.rare().and_then(ObjectRareData::dict_keys_in_order) {
+            Some(order) => order,
+            None => Cow::Borrowed(self.shapes.get(obj.shape_id).keys.as_slice()),
         };
         if keys.is_empty() {
             return true;
@@ -485,15 +470,15 @@ impl Heap {
     /// order.
     fn ordinary_enumerable_keys(&self, oid: ObjId) -> Vec<JsValue> {
         let obj = self.get_object(oid);
-        let keys = match obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            Some(order) => order.as_slice(),
-            None => self.shapes.get(obj.shape_id).keys.as_slice(),
+        let keys = match obj.rare().and_then(ObjectRareData::dict_keys_in_order) {
+            Some(order) => order,
+            None => Cow::Borrowed(self.shapes.get(obj.shape_id).keys.as_slice()),
         };
         let mut out = Vec::with_capacity(keys.len());
         match obj.attrs() {
             None => out.extend(keys.iter().map(|&k| JsValue::from_str_id(k))),
             Some(attrs) => {
-                for &k in keys {
+                for &k in keys.iter() {
                     if attrs.get(&PropKey::Str(k)).is_none_or(|a| a.enumerable) {
                         out.push(JsValue::from_str_id(k));
                     }

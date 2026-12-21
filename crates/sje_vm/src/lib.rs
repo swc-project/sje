@@ -1415,6 +1415,23 @@ mod tests {
             "function f() {}\nObject.defineProperty(f, 'a', { enumerable: true, get() { delete f.b; return 1; } });\nf.b = 2;\nJSON.stringify([Object.values(f), Object.entries(f)]);",
         );
         assert_eq!(out, "[[1],[[\"a\",1]]]");
+
+        let out = run_js("JSON.stringify(Object.keys(/(a)/.exec('xa')));");
+        assert_eq!(out, "[\"0\",\"1\",\"index\",\"input\",\"groups\"]");
+
+        let out = run_js("const a = [1]; a.x = 2; JSON.stringify(Object.keys(a));");
+        assert_eq!(out, "[\"0\",\"x\"]");
+
+        let out = run_js("const a = [1]; a.x = 2; JSON.stringify(Object.values(a));");
+        assert_eq!(out, "[1,2]");
+
+        let out = run_js("const a = [1]; a.x = 2; JSON.stringify(Object.entries(a));");
+        assert_eq!(out, "[[\"0\",1],[\"x\",2]]");
+
+        let out = run_js(
+            "const a = [1, 2]; a.x = 3; Object.defineProperty(a, 'y', { value: 4 }); JSON.stringify([Object.keys(a), Object.values(a)]);",
+        );
+        assert_eq!(out, "[[\"0\",\"1\",\"x\"],[1,2,3]]");
     }
 
     #[test]
@@ -2210,6 +2227,51 @@ mod tests {
 
         let out = keys("for (const k in null) ks.push(k); for (const k in 1) ks.push(k);");
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn for_in_properties_hidden_during_loop() {
+        let keys = |src: &str| run_js(&format!("const ks = []; {src}\nks.join();"));
+
+        let out = keys(
+            "const o = { a: 1, b: 2 }; for (const k in o) { ks.push(k); Object.defineProperty(o, 'b', { enumerable: false }); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const p = { p: 1 }; const o = Object.create(p); o.a = 1; for (const k in o) { ks.push(k); Object.defineProperty(p, 'p', { enumerable: false }); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const a = [1, 2]; for (const k in a) { ks.push(k); Object.defineProperty(a, '1', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0");
+
+        let out = keys(
+            "const a = [1, , 3]; for (const k in a) { ks.push(k); Object.defineProperty(a, '2', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0");
+
+        let out = keys(
+            "const a = [1, 2]; a.z = 3; for (const k in a) { ks.push(k); Object.defineProperty(a, 'z', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0,1");
+
+        let out = keys(
+            "const f = function () {}; f.a = 1; f.b = 2; for (const k in f) { ks.push(k); Object.defineProperty(f, 'b', { enumerable: false }); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const w = new String('x'); w.a = 1; w.b = 2; for (const k in w) { ks.push(k); Object.defineProperty(w, 'b', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0,a");
+
+        let out = keys(
+            "const p = { p2: 2 }; const o = Object.create(p, { p1: { value: 1, enumerable: true }, p2: { value: 2, enumerable: false } }); for (const k in o) ks.push(k);",
+        );
+        assert_eq!(out, "p1");
     }
 
     #[test]
@@ -7728,6 +7790,70 @@ mod tests {
     }
 
     #[test]
+    fn json_raw_json_objects() {
+        let out = run_js("JSON.stringify({ a: JSON.rawJSON('42') });");
+        assert_eq!(out, "{\"a\":42}");
+
+        let out = run_js("JSON.stringify({ a: { __is_raw_json__: true, rawJSON: '42' } });");
+        assert_eq!(out, "{\"a\":{\"__is_raw_json__\":true,\"rawJSON\":\"42\"}}");
+
+        let out = run_js(
+            "JSON.stringify({ u: JSON.parse('{\"__is_raw_json__\":true,\"rawJSON\":\"1,2\"}') });",
+        );
+        assert_eq!(
+            out,
+            "{\"u\":{\"__is_raw_json__\":true,\"rawJSON\":\"1,2\"}}"
+        );
+
+        let out = run_js("JSON.isRawJSON({ __is_raw_json__: true, rawJSON: '1' });");
+        assert_eq!(out, "false");
+
+        let out = run_js("JSON.isRawJSON(Object.create(JSON.rawJSON('1')));");
+        assert_eq!(out, "false");
+
+        let out = run_js("JSON.stringify({ c: Object.create(JSON.rawJSON('1')) });");
+        assert_eq!(out, "{\"c\":{}}");
+
+        let out = run_js("Reflect.ownKeys(JSON.rawJSON('1')).join();");
+        assert_eq!(out, "rawJSON");
+    }
+
+    #[test]
+    fn json_stringify_map_and_set_properties() {
+        let out = run_js("JSON.stringify(new Map([[1, 2]]));");
+        assert_eq!(out, "{}");
+
+        let out = run_js("JSON.stringify(Object.assign(new Set([1]), { y: 2 }));");
+        assert_eq!(out, "{\"y\":2}");
+
+        let out = run_js("class M extends Map { x = 1; } JSON.stringify(new M());");
+        assert_eq!(out, "{\"x\":1}");
+
+        let out =
+            run_js("JSON.stringify({ m: Object.assign(new Map(), { y: 2, z: 3 }) }, ['m', 'y']);");
+        assert_eq!(out, "{\"m\":{\"y\":2}}");
+
+        let out = run_js(
+            "JSON.stringify(Object.assign(new Map(), { y: 2 }), (k, v) => k === 'y' ? 9 : v);",
+        );
+        assert_eq!(out, "{\"y\":9}");
+
+        let out = run_js("JSON.stringify(Object.assign(new Map(), { q: 1 }), null, 2);");
+        assert_eq!(out, "{\n  \"q\": 1\n}");
+
+        let out = run_js(
+            "const s = new Set(); Object.defineProperty(s, 'g', { get() { return 7; }, enumerable: true }); JSON.stringify(s);",
+        );
+        assert_eq!(out, "{\"g\":7}");
+
+        let out = run_js_err_name("const m = new Map(); m.self = m; JSON.stringify(m);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("const m = new Map(); m.toJSON = () => 5; JSON.stringify(m);");
+        assert_eq!(out, "5");
+    }
+
+    #[test]
     fn json_unicode_escapes() {
         let result = run_js(r"JSON.stringify('😀'.charAt(0))");
         assert_eq!(result, r#""\ud83d""#);
@@ -10669,6 +10795,49 @@ mod tests {
             "'use strict'; let v; Object.defineProperty(Number.prototype, 'x', { set(n) { v = typeof this; } }); (1).x = 2; v",
         );
         assert_eq!(out, "number");
+    }
+
+    #[test]
+    fn delete_keeps_property_order() {
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 40; i++) o['k' + i] = i; for (let i = 0; i < 40; i += 2) delete o['k' + i]; Object.keys(o).join();",
+        );
+        let odd: Vec<String> = (0..40)
+            .filter(|i| i % 2 == 1)
+            .map(|i| format!("k{i}"))
+            .collect();
+        assert_eq!(out, odd.join(","));
+
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 40; i++) o['k' + i] = i; for (let i = 0; i < 40; i += 2) delete o['k' + i]; o.k0 = 1; o.k4 = 1; Object.keys(o).slice(-3).join();",
+        );
+        assert_eq!(out, "k39,k0,k4");
+
+        let out = run_js(
+            "const o = {}; for (let i = 0; i < 40; i++) o['k' + i] = i; for (let i = 0; i < 40; i += 2) delete o['k' + i]; o.k0 = 1; let s = ''; for (const k in o) s = k; s;",
+        );
+        assert_eq!(out, "k0");
+
+        let out =
+            run_js("const o = { a: 1, b: 2, c: 3 }; delete o.c; o.c = 4; Object.keys(o).join();");
+        assert_eq!(out, "a,b,c");
+
+        let out =
+            run_js("const o = { a: 1, b: 2, c: 3 }; delete o.a; o.a = 4; Object.keys(o).join();");
+        assert_eq!(out, "b,c,a");
+    }
+
+    #[test]
+    fn delete_many_properties() {
+        let out = run_js(
+            "const o = {}; const n = 200000; for (let i = 0; i < n; i++) o['k' + i] = i; for (let i = 0; i < n; i++) delete o['k' + i]; Object.keys(o).length;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "const o = {}; const n = 200000; for (let i = 0; i < n; i++) o['k' + i] = i; for (let i = n - 1; i >= 0; i--) delete o['k' + i]; Object.keys(o).length;",
+        );
+        assert_eq!(out, "0");
     }
 
     #[test]
