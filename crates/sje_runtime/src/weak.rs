@@ -78,9 +78,11 @@ pub fn install_weak_builtins(heap: &mut Heap) {
     );
     crate::temporal::define_to_string_tag(heap, wm_proto, "WeakMap");
     let wm_ctor = heap.alloc_object();
+    let wm_construct = heap.register_native_fn("WeakMap", 0, weak_map_ctor);
+    heap.collection_construct_fns[2] = Some(wm_construct);
     let wm_slots = NativeCallSlots {
         call: heap.register_native_fn("WeakMap", 0, throw_ctor_requires_new),
-        construct: Some(heap.register_native_fn("WeakMap", 0, weak_map_ctor)),
+        construct: Some(wm_construct),
         is_constructor: true,
     };
     heap.init_builtin_function(wm_ctor, wm_slots, Some(wm_proto));
@@ -98,9 +100,11 @@ pub fn install_weak_builtins(heap: &mut Heap) {
     );
     crate::temporal::define_to_string_tag(heap, ws_proto, "WeakSet");
     let ws_ctor = heap.alloc_object();
+    let ws_construct = heap.register_native_fn("WeakSet", 0, weak_set_ctor);
+    heap.collection_construct_fns[3] = Some(ws_construct);
     let ws_slots = NativeCallSlots {
         call: heap.register_native_fn("WeakSet", 0, throw_ctor_requires_new),
-        construct: Some(heap.register_native_fn("WeakSet", 0, weak_set_ctor)),
+        construct: Some(ws_construct),
         is_constructor: true,
     };
     heap.init_builtin_function(ws_ctor, ws_slots, Some(ws_proto));
@@ -156,8 +160,23 @@ fn weak_map_ctor(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let proto = heap.protos.weak_map_proto;
-    let oid = heap.alloc_exotic_object(Some(proto), ExoticObject::WeakMap(Box::default()));
+    construct_weak_map(heap, invoker, args, None)
+}
+
+/// Constructs a `WeakMap` for `new_target`, whose `prototype` is the prototype of the
+/// new object when `new_target` is given, before `set` is read.
+pub(crate) fn construct_weak_map(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    new_target: Option<JsValue>,
+) -> JsResult<JsValue> {
+    let intrinsic = heap.protos.weak_map_proto;
+    let proto = crate::builtins::collection_prototype(heap, invoker, new_target, intrinsic)?;
+    let oid = heap.alloc_exotic_object(Some(intrinsic), ExoticObject::WeakMap(Box::default()));
+    if proto != JsValue::from_obj_id(intrinsic) {
+        heap.set_object_prototype_value(oid, proto);
+    }
     initialize_weak_collection(heap, invoker, oid, args, "set")
 }
 
@@ -375,8 +394,23 @@ fn weak_set_ctor(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let proto = heap.protos.weak_set_proto;
-    let oid = heap.alloc_exotic_object(Some(proto), ExoticObject::WeakSet(Box::default()));
+    construct_weak_set(heap, invoker, args, None)
+}
+
+/// Constructs a `WeakSet` for `new_target`, whose `prototype` is the prototype of the
+/// new object when `new_target` is given, before `add` is read.
+pub(crate) fn construct_weak_set(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    new_target: Option<JsValue>,
+) -> JsResult<JsValue> {
+    let intrinsic = heap.protos.weak_set_proto;
+    let proto = crate::builtins::collection_prototype(heap, invoker, new_target, intrinsic)?;
+    let oid = heap.alloc_exotic_object(Some(intrinsic), ExoticObject::WeakSet(Box::default()));
+    if proto != JsValue::from_obj_id(intrinsic) {
+        heap.set_object_prototype_value(oid, proto);
+    }
     initialize_weak_collection(heap, invoker, oid, args, "add")
 }
 
