@@ -13590,6 +13590,10 @@ mod tests {
         let out = run_js(&format!("{setup} name(() => [s, {{}}, s].join(''))"));
         assert_eq!(out, "RangeError");
 
+        let out =
+            run_js("var s = 'x'.repeat(2 ** 30 - 35); [s, 0.5].join('').length === s.length + 3");
+        assert_eq!(out, "true");
+
         let out = run_js("'ab' + 'cd' + 1 + ['x', 'y'].join('-')");
         assert_eq!(out, "abcd1x-y");
     }

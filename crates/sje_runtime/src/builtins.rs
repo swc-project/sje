@@ -2659,6 +2659,9 @@ fn array_join(
         if elems.len() >= len {
             let slice = &elems[..len];
             let (mut total_len, mut len_overflow) = sep_str.len().overflowing_mul(len - 1);
+            // `total_len` estimates 16 bytes for a number or a BigInt that is not an
+            // `Int32`, which only gives a capacity: its text has one byte at least.
+            let mut estimated = 0usize;
             let mut ascii_flags = if sep_is_ascii {
                 crate::heap::STR_FLAG_ASCII
             } else {
@@ -2695,6 +2698,7 @@ fn array_join(
                         len_overflow |= ovf;
                     } else if el.as_f64_only().is_some() || el.is_bigint() {
                         has_other = true;
+                        estimated += 1;
                         let (next, ovf) = total_len.overflowing_add(16);
                         total_len = next;
                         len_overflow |= ovf;
@@ -2704,7 +2708,9 @@ fn array_join(
                     }
                 }
             }
-            if fast_ok && (len_overflow || total_len > crate::heap::MAX_STRING_BYTES) {
+            if fast_ok
+                && (len_overflow || total_len - 15 * estimated > crate::heap::MAX_STRING_BYTES)
+            {
                 return Err(JsError::range_error("Invalid string length"));
             }
             if fast_ok {
@@ -2809,7 +2815,7 @@ fn array_join(
                     ));
                 }
 
-                let mut out = String::with_capacity(total_len);
+                let mut out = String::with_capacity(total_len.min(crate::heap::MAX_STRING_BYTES));
                 let mut i32_buf = [0u8; 12];
                 let push_elem = |out: &mut String, i32_buf: &mut [u8; 12], el: JsValue| {
                     if let Some(sid) = el.as_str_id() {
