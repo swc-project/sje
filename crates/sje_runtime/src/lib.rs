@@ -1317,6 +1317,27 @@ mod tests {
     }
 
     #[test]
+    fn gc_threshold_scales_with_live_heap() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 100_000);
+
+        let live: Vec<JsValue> = (0..300_000)
+            .map(|_| JsValue::from_obj_id(heap.alloc_object()))
+            .collect();
+        let holder = JsValue::from_arr_id(heap.alloc_array(live));
+        heap.collect_garbage(&[holder]);
+        assert!(heap.gc_threshold >= 300_000);
+
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 100_000);
+
+        heap.set_gc_threshold(8);
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 8);
+    }
+
+    #[test]
     fn object_slot_pool_delete_and_gc_recycling() {
         let mut heap = Heap::new();
         let keys: Vec<StrId> = ["a", "b", "c", "d", "e"]
@@ -1760,7 +1781,7 @@ mod tests {
         }
         let mut gc_heap = Heap::new();
         builtins::install_builtins(&mut gc_heap);
-        gc_heap.gc_threshold = 1;
+        gc_heap.set_gc_threshold(1);
         let gc_input = gc_heap.alloc_string(format!("é{}", "ab".repeat(10)));
         let gc_re = gc_heap.alloc_regexp("b", "g").unwrap();
         let li_obj = gc_heap.alloc_object();

@@ -783,7 +783,7 @@ mod tests {
         let engine = AotEngine::compile(&module).unwrap();
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -794,7 +794,7 @@ mod tests {
         assert_eq!(engine.compiled_count, engine.total_count);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = threshold;
+        heap.set_gc_threshold(threshold);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -1342,7 +1342,7 @@ mod tests {
         assert_all_native(&module, &engine);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = usize::MAX;
+        heap.set_gc_threshold(usize::MAX);
         let capacity = heap.fast_objects.capacity();
         // Leave one slot for the object literal. Boxing the string then grows the slab.
         while heap.fast_objects.len() + 1 < capacity {

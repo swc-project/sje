@@ -37,7 +37,7 @@ fn eager(mode: &str) -> ExitCode {
     let module = compile_source(&source, "main.js").unwrap();
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
-    heap.gc_threshold = 1;
+    heap.set_gc_threshold(1);
     let result = match mode {
         "vm" => vm.run(&mut heap),
         #[cfg(feature = "jit")]

@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(cx.display(&n)?, "1");
 
         let start = cx.eval("() => { queueMicrotask(() => { n++ }); return () => n }")?;
-        cx.heap.gc_threshold = 1;
+        cx.heap.set_gc_threshold(1);
         let read = cx.call(&start, &[])?;
         let n = cx.call(&read, &[])?;
         assert_eq!(cx.display(&n)?, "2");
@@ -458,7 +458,7 @@ mod tests {
         let object = cx.eval("({ n: 42 })")?;
         let copy = object.clone();
         drop(object);
-        cx.heap.gc_threshold = 1;
+        cx.heap.set_gc_threshold(1);
         let read = cx.eval("o => { for (let i = 0; i < 64; ++i) ({}); return o.n }")?;
         let result = cx.call(&read, std::slice::from_ref(&copy))?;
         assert!(cx.heap.gc_collections > 0);

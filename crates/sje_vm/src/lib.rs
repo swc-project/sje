@@ -66,7 +66,7 @@ mod tests {
     fn run_js_with_temp_root_gc(src: &str) -> String {
         let module = compile_source(src, "test.js").unwrap();
         let mut heap = Heap::new();
-        heap.gc_threshold = 8;
+        heap.set_gc_threshold(8);
         let mut vm = Vm::new(module, &mut heap);
         let val = vm.run(&mut heap).unwrap();
         assert!(heap.gc_collections > 0);
@@ -93,7 +93,7 @@ mod tests {
     fn run_js_gc(src: &str, gc_threshold: usize) -> (String, usize) {
         let module = compile_source(src, "test_gc.js").unwrap();
         let mut heap = Heap::new();
-        heap.gc_threshold = gc_threshold;
+        heap.set_gc_threshold(gc_threshold);
         heap.enable_output_capture();
         let mut vm = Vm::new(module, &mut heap);
         let val = vm.run(&mut heap).unwrap();
@@ -268,7 +268,7 @@ mod tests {
         let stop = |src| terminated(src, limits.clone());
         let src = "for (let i = 0; i < 1000; i++) { ({ i }) }";
         let (mut vm, mut heap) = limited_vm(src, limits.clone());
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         assert!(vm.run(&mut heap).is_err());
         assert!(heap.gc_collections > 0);
         assert_eq!(
@@ -7643,7 +7643,7 @@ mod tests {
         let compiled = sje_compiler::compile_module_source(entry_src, "entry.mjs").unwrap();
         let mut heap = Heap::new();
         if let Some(threshold) = gc_threshold {
-            heap.gc_threshold = threshold;
+            heap.set_gc_threshold(threshold);
         }
         heap.enable_output_capture();
         let mut vm = Vm::new(compiled, &mut heap);
@@ -7667,7 +7667,7 @@ mod tests {
     fn loaded_entry(src: &str, loader: impl ModuleLoader + 'static) -> (Vm, Heap) {
         let entry = sje_compiler::compile_module_source(src, "app/main.js").unwrap();
         let mut heap = Heap::new();
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         let vm = Vm::with_module_loader(entry, &mut heap, loader);
         (vm, heap)
     }
@@ -9789,7 +9789,7 @@ mod tests {
         heap.enable_output_capture();
         let mut vm = Vm::new(module, &mut heap);
         heap.alloc_since_gc = 0;
-        heap.gc_threshold = 24;
+        heap.set_gc_threshold(24);
         let val = vm.run(&mut heap).unwrap();
         assert!(heap.gc_collections >= 2);
         if !heap.captured_output().is_empty() {
@@ -12839,7 +12839,7 @@ mod tests {
             )
             .unwrap();
             let mut heap = Heap::new();
-            heap.gc_threshold = 2;
+            heap.set_gc_threshold(2);
             let mut vm = Vm::new(module, &mut heap);
             let first = vm.run(&mut heap).unwrap();
             heap.collect_garbage(&[]);
