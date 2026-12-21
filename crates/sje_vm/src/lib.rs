@@ -3771,6 +3771,23 @@ log.join(',');",
             "const log = []; (async () => { for (await using a of [{ [Symbol.asyncDispose]() { log.push('d1'); } }, { [Symbol.asyncDispose]() { log.push('d2'); } }]) log.push('body'); console.log(log.join(',')); })();",
         );
         assert_eq!(out, "body,d1,body,d2");
+
+        let out = run_js_err_name("for (using a of [5]) {}");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err_name("for (using a of [{ [Symbol.dispose]: 1 }]) {}");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const log = []; try { for (using a of [{ [Symbol.dispose]() { log.push('d'); } }, {}]) log.push('body'); } catch (e) { log.push(e.name); }
+log.join(',');",
+        );
+        assert_eq!(out, "body,d,TypeError");
+
+        let out = run_js(
+            "const log = []; (async () => { try { for (await using a of [{}]) log.push('body'); } catch (e) { log.push(e.name); } console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "TypeError");
     }
 
     #[test]
