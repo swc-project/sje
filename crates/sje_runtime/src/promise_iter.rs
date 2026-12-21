@@ -81,6 +81,16 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
         JsValue::from_native_fn_id(async_self_fn),
     );
 
+    let sym_async_dispose = heap.well_known_symbols.async_dispose;
+    define_builtin_symbol_method(
+        heap,
+        async_iter_proto,
+        sym_async_dispose,
+        "[Symbol.asyncDispose]",
+        0,
+        async_iterator_proto_async_dispose,
+    );
+
     // %AsyncFromSyncIteratorPrototype% (inherits from AsyncIterator.prototype)
     let afs_proto = heap.protos.async_from_sync_iterator_proto;
     install_method(heap, afs_proto, "next", 1, async_from_sync_iterator_next);
@@ -2274,6 +2284,65 @@ fn iterator_proto_dispose(
         }
         invoker.invoke(heap, method, this_val, &[])?;
     }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// `%AsyncIteratorPrototype%[@@asyncDispose]()`: calls `this.return(undefined)` and returns a
+/// promise that settles with the result of the call.
+fn async_iterator_proto_async_dispose(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
+    let pid = heap.alloc_promise();
+    let mark = heap.push_gc_root(JsValue::from_obj_id(pid));
+    if let Err(e) = start_async_dispose(heap, invoker, this_val, pid) {
+        let reason = error_to_js_value(heap, e);
+        heap.reject_promise(pid, reason);
+    }
+    heap.truncate_gc_roots(mark);
+    Ok(JsValue::from_obj_id(pid))
+}
+
+fn start_async_dispose(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    this_val: JsValue,
+    pid: ObjId,
+) -> JsResult<()> {
+    let k_ret = heap.intern("return");
+    let method = heap.get_property_invoker(invoker, this_val, k_ret)?;
+    if method.is_nullish() {
+        return heap.resolve_promise(invoker, pid, JsValue::UNDEFINED);
+    }
+    if !heap.is_callable_val(method) {
+        return Err(JsError::type_error("Iterator return is not a function"));
+    }
+    let result = invoker.invoke(heap, method, this_val, &[JsValue::UNDEFINED])?;
+    let wrapper = heap.promise_resolve_value(invoker, result)?;
+    let mark = heap.push_gc_root(JsValue::from_obj_id(wrapper));
+    let on_fulfilled = alloc_closure(heap, async_dispose_unwrap, pid, 1);
+    heap.attach_promise_reaction(
+        wrapper,
+        PromiseReaction::Then {
+            on_fulfilled: Some(on_fulfilled),
+            on_rejected: None,
+            target_promise: pid,
+        },
+    );
+    heap.truncate_gc_roots(mark);
+    Ok(())
+}
+
+/// Fulfillment step of `%AsyncIteratorPrototype%[@@asyncDispose]`: the promise of the
+/// method fulfills with `undefined`, whatever `return()` resolved with.
+fn async_dispose_unwrap(
+    _: &mut Heap,
+    _: &mut dyn JsInvoker,
+    _: JsValue,
+    _: &[JsValue],
+) -> JsResult<JsValue> {
     Ok(JsValue::UNDEFINED)
 }
 
