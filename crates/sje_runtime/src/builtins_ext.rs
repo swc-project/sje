@@ -190,6 +190,18 @@ fn parse_iso_date_string(s: &str) -> f64 {
         Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
         None => (s, None),
     };
+    // A space separates the zone from the clock in `2021-06-15 10:00:00 +0900`; join them.
+    let joined_time;
+    let time_part = match time_part {
+        Some(tp) if s.as_bytes()[date_part.len()] == b' ' => match tp.rsplit_once(' ') {
+            Some((clock, zone)) if zone.starts_with(['Z', 'z', '+', '-']) => {
+                joined_time = format!("{}{zone}", clock.trim_end());
+                Some(joined_time.as_str())
+            }
+            _ => Some(tp),
+        },
+        other => other,
+    };
     let mut sign = 1i64;
     let dp = if let Some(rest) = date_part.strip_prefix('-') {
         sign = -1;
@@ -507,6 +519,22 @@ fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
     Some(())
 }
 
+/// Splits a hyphenated date token with a month name, such as `15-Jun-2021`, `Jun-15-2021`, or the
+/// `06-Nov-94` of an RFC 850 date, into its three fields. Other tokens stay whole, so that a zone
+/// such as `GMT-0500` is not split.
+fn split_hyphenated_date(token: &str) -> Vec<&str> {
+    let fields: Vec<&str> = token.split('-').collect();
+    let is_month =
+        |field: &str| !field.is_empty() && field.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_number = |field: &str| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit());
+    let hyphenated_date = fields.len() == 3
+        && fields.iter().filter(|field| is_month(field)).count() == 1
+        && fields
+            .iter()
+            .all(|field| is_month(field) || is_number(field));
+    if hyphenated_date { fields } else { vec![token] }
+}
+
 /// Parses the date layouts that ECMA-262 leaves implementation-defined and that other engines
 /// accept: the output of `Date.prototype.toString` and `toUTCString`, month names in either
 /// order (`Jun 15, 2021`, `15 June 2021`), slash dates (`6/15/2021`, `2021/06/15`), an optional
@@ -533,7 +561,8 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
     let (mut time, mut offset_ms, mut pm) = (None, None, None);
     let tokens = text
         .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|token| !token.is_empty());
+        .filter(|token| !token.is_empty())
+        .flat_map(split_hyphenated_date);
     for token in tokens {
         let first = token.as_bytes()[0];
         if token.contains('/') {
@@ -561,9 +590,19 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
             let (word, rest) = token.split_at(end);
             let word = word.to_ascii_lowercase();
             let named = |names: &[&str]| {
-                names
-                    .iter()
-                    .position(|name| word == *name || (word.len() == 3 && name.starts_with(&word)))
+                names.iter().position(|name| {
+                    word == *name
+                        || (word.len() == 3 && name.starts_with(&word))
+                        || (word == "sept" && *name == "september")
+                })
+            };
+            // An abbreviation may end with a period (`Sep.`, `Jun.`).
+            let rest = if rest == "."
+                && (named(&MONTH_FULL_NAMES).is_some() || named(&WEEKDAY_FULL_NAMES).is_some())
+            {
+                ""
+            } else {
+                rest
             };
             if !rest.is_empty() {
                 if !matches!(word.as_str(), "gmt" | "utc" | "ut") {
@@ -3155,19 +3194,9 @@ fn function_bind(
     heap.push_gc_roots(&bound_args);
     let result = (|| -> JsResult<JsValue> {
         // BoundFunctionCreate: the bound function inherits from the prototype of its
-        // target. A bound function object cannot inherit from a function value, so
-        // that case keeps `%Function.prototype%`.
-        let target_proto = heap.get_prototype_of_val(invoker, this_val)?;
-        heap.push_gc_root(target_proto);
-        let bound_proto = if target_proto.is_null() {
-            None
-        } else {
-            Some(
-                target_proto
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.function_proto),
-            )
-        };
+        // target, which can be any object-like value, including a function.
+        let bound_proto = heap.get_prototype_of_val(invoker, this_val)?;
+        heap.push_gc_root(bound_proto);
         let len_key = heap.well_known.length;
         let bound_len = if heap.has_own_property_invoker(invoker, this_val, len_key)? {
             let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
@@ -3196,7 +3225,7 @@ fn function_bind(
             .unwrap_or_default();
         let bound_name = format!("bound {target_name}");
 
-        let bound_obj = heap.alloc_exotic_object(
+        let bound_obj = heap.alloc_exotic_object_with_proto_value(
             bound_proto,
             ExoticObject::BoundFunction(Box::new(BoundFunctionState {
                 target: this_val,

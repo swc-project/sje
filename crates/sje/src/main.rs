@@ -304,7 +304,7 @@ fn execute_vm(
         Ok(val) => {
             let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
             if print_eval && !val.is_undefined() {
-                println!("{}", heap.format_console_value(val, 0));
+                println!("{}", heap.format_console_value_invoking(&mut vm, val));
             }
             if profile {
                 eprintln!(
@@ -316,7 +316,7 @@ fn execute_vm(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", heap.format_uncaught(&err));
+            eprintln!("{}", heap.format_uncaught_invoking(&mut vm, &err));
             ExitCode::FAILURE
         }
     }
@@ -350,7 +350,7 @@ fn execute_jit(
         Ok(val) => {
             let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
             if print_eval && !val.is_undefined() {
-                println!("{}", heap.format_console_value(val, 0));
+                println!("{}", heap.format_console_value_invoking(&mut vm, val));
             }
             if profile {
                 eprintln!(
@@ -364,7 +364,7 @@ fn execute_jit(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{}", heap.format_uncaught(&err));
+            eprintln!("{}", heap.format_uncaught_invoking(&mut vm, &err));
             ExitCode::FAILURE
         }
     }
@@ -406,7 +406,7 @@ fn run_source(
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("{}", heap.format_uncaught(&err));
+                eprintln!("{}", heap.format_uncaught_invoking(&mut vm, &err));
                 ExitCode::FAILURE
             }
         };

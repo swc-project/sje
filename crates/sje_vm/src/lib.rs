@@ -581,6 +581,26 @@ mod tests {
     }
 
     #[test]
+    fn console_error_accessors() {
+        let out = run_js(
+            "class V extends Error { get name() { return 'V'; } }; console.log(new V('bad'))",
+        );
+        assert_eq!(out, "V: bad");
+
+        let out =
+            run_js("class M extends Error { get message() { return 'G'; } }; console.log(new M())");
+        assert_eq!(out, "Error: G");
+
+        let out = run_js(
+            "class E extends Error { constructor(m) { super(m); this.name = 'E'; } }; console.log(new E('x'))",
+        );
+        assert_eq!(out, "E: x");
+
+        let out = run_js("console.log(new Error('plain'))");
+        assert_eq!(out, "Error: plain");
+    }
+
+    #[test]
     fn console_group_indentation() {
         let out = run_js(
             "console.group('G'); console.log('a\\nb'); console.error('c\\nd'); console.groupEnd()",
@@ -2083,6 +2103,25 @@ mod tests {
         let out = run_js(
             "const p = {};\nfunction f() {}\nObject.setPrototypeOf(f, p); Object.getPrototypeOf(Function.prototype.bind.call(f)) === p;",
         );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "class A { static hi() { return 1; } }\nclass B extends A {}\n[Object.getPrototypeOf(B.bind(null)) === A, B.bind(null).hi()].join();",
+        );
+        assert_eq!(out, "true,1");
+
+        let out = run_js(
+            "function P() {}\nP.k = 1;\nfunction f() {}\nObject.setPrototypeOf(f, P); f.bind(null).k;",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f() {}\nconst a = [7];\nObject.setPrototypeOf(f, a); Object.getPrototypeOf(Function.prototype.bind.call(f, null)) === a;",
+        );
+        assert_eq!(out, "true");
+
+        let out =
+            run_js("function f() {}\nObject.getPrototypeOf(f.bind(null)) === Function.prototype;");
         assert_eq!(out, "true");
 
         let out = run_js(
@@ -3607,6 +3646,25 @@ mod tests {
 
         let out = run_js_err("function f(a = b, b) {}\nf()");
         assert_eq!(out, "ReferenceError");
+
+        let out = run_js("function f(q = 5) { var q; return () => q; }\nf()();");
+        assert_eq!(out, "5");
+
+        let out = run_js("function f(q = 5) { var q = 9; return () => q; }\nf()();");
+        assert_eq!(out, "9");
+
+        let out = run_js("function f(p, q = 5) { var q = 2; return () => q; }\nf(0, 5)();");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(p = 1, q) { function q() {} return () => q; }\ntypeof f()();");
+        assert_eq!(out, "function");
+
+        let out = run_js("function f({ q } = { q: 5 }) { var q; return () => q; }\nf()();");
+        assert_eq!(out, "5");
+
+        let out =
+            run_js("function f(q = 5) { var q; const a = () => q++; a(); return a(); }\nf();");
+        assert_eq!(out, "6");
 
         let out = run_js_err("var x = 0; function f(x = x) {}\nf()");
         assert_eq!(out, "ReferenceError");
@@ -7223,6 +7281,78 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn date_parsing_space_before_zone() {
+        let result = run_js("Date.parse('2021-06-15 10:00:00 +0900')");
+        assert_eq!(result, "1623718800000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00 Z')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00 +0900')");
+        assert_eq!(result, "1623718800000");
+
+        let result = run_js("new Date('2021-06-15 10:00:00 +0900').getTime()");
+        assert_eq!(result, "1623718800000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00+09:00')");
+        assert_eq!(result, "1623718800000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00 foo')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
+    fn date_parsing_hyphenated_layouts() {
+        let result = run_js("Date.parse('15-Jun-2021') === new Date(2021, 5, 15).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('Jun-15-2021') === new Date(2021, 5, 15).getTime()");
+        assert_eq!(result, "true");
+
+        let result = run_js("Date.parse('15-Jun-2021 10:00:00 GMT')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('Sunday, 06-Nov-1994 08:49:37 GMT')");
+        assert_eq!(result, "784111777000");
+
+        let result = run_js("Date.parse('Sunday, 06-Nov-94 08:49:37 GMT')");
+        assert_eq!(result, "784111777000");
+
+        let result = run_js("Date.parse('15-06-2021')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('15-Jun-Jul')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
+    fn date_parsing_month_abbreviations() {
+        let result = run_js("Date.parse('Sept 15 2021 GMT')");
+        assert_eq!(result, "1631664000000");
+
+        let result = run_js("Date.parse('15 Sept. 2021 GMT')");
+        assert_eq!(result, "1631664000000");
+
+        let result = run_js("Date.parse('Sep. 15, 2021 GMT')");
+        assert_eq!(result, "1631664000000");
+
+        let result = run_js("Date.parse('Jun. 15 2021 GMT')");
+        assert_eq!(result, "1623715200000");
+
+        let result = run_js("Date.parse('Tuesday, Sept 14, 2021 GMT')");
+        assert_eq!(result, "1631577600000");
+
+        let result = run_js("Date.parse('Sept 15, 2021 10:00:00 GMT')");
+        assert_eq!(result, "1631700000000");
+
+        let result = run_js("Date.parse('Septx 15 2021')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('Jun.. 15 2021')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
     fn date_parsing_non_ascii_offset() {
         let result = run_js("Date.parse('2020-01-01T10:00+aéb')");
         assert_eq!(result, "NaN");
@@ -7652,9 +7782,39 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         assert_eq!(out, "TypeError");
 
         let out = run_js(
-            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(0); r.push(dv.byteLength, dv.byteOffset); r.join()",
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); const r = [dv.buffer === b, dv.byteLength, dv.byteOffset]; b.resize(1); r.push(dv.byteLength, dv.byteOffset); r.join()",
         );
-        assert_eq!(out, "true,3,1,0,0");
+        assert_eq!(out, "true,3,1,0,1");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); b.resize(0); dv.byteLength",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(4, { maxByteLength: 8 }); const dv = new DataView(b, 1); b.resize(0); dv.byteOffset",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8, { maxByteLength: 16 }); const dv = new DataView(b, 2, 4); b.resize(4); dv.byteLength",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8); const dv = new DataView(b, 4); b.transfer(); dv.byteLength",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js_err(
+            "const b = new ArrayBuffer(8); const dv = new DataView(b, 4); b.transfer(); dv.byteOffset",
+        );
+        assert_eq!(out, "TypeError");
+
+        let out = run_js(
+            "const dv = new DataView(new ArrayBuffer(8), 2, 4); [dv.byteLength, dv.byteOffset].join()",
+        );
+        assert_eq!(out, "4,2");
 
         let out = run_js_err("DataView.prototype.byteOffset");
         assert_eq!(out, "TypeError");
@@ -8046,6 +8206,21 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             run_js("Atomics.notify(new Int32Array(new ArrayBuffer(4)), 0)"),
             "0"
         );
+
+        let out = run_js(
+            "const t = Date.now(); const r = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); r + ',' + (Date.now() - t >= 90);",
+        );
+        assert_eq!(out, "timed-out,true");
+
+        let out = run_js(
+            "const t = Date.now(); const r = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 1000); r + ',' + (Date.now() - t < 500);",
+        );
+        assert_eq!(out, "not-equal,true");
+
+        let out = run_js(
+            "const t = Date.now(); const r = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0); r + ',' + (Date.now() - t < 500);",
+        );
+        assert_eq!(out, "timed-out,true");
 
         let out = run_js(
             "const r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 1); [r.async, r.value].join(',');",
@@ -9967,6 +10142,16 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         );
         assert_eq!(out, "1,2");
 
+        let out = run_js(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nvar old = fib;\nglobalThis.fib = function () { return 1; };\nold(5);",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function f(n) { if (n == 0) return 0; globalThis.f = function () { return 100; }; return f(n - 1); }\nf(3);",
+        );
+        assert_eq!(out, "100");
+
         let out = run_js("function add(a, b) { return a + b; }\nadd(1, 2) + ',' + add(3, 4);");
         assert_eq!(out, "3,7");
 
@@ -10018,6 +10203,78 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             run_js("function g() { eval('var x = 1'); return x; } g() + ',' + ('x' in globalThis)"),
             "1,false"
         );
+    }
+
+    /// Runs `src` with a small collection threshold and returns the output and the number of
+    /// function prototypes that the VM keeps afterwards.
+    fn run_js_gc_functions(src: &str) -> (String, usize) {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(module, &mut heap);
+        heap.set_gc_threshold(1000);
+        vm.run(&mut heap).unwrap();
+        let functions = vm.prepared().module().functions.len();
+        (heap.captured_output().join("\n"), functions)
+    }
+
+    #[test]
+    fn eval_code_release() {
+        let (out, functions) = run_js_gc_functions(
+            "var s = 0; for (let i = 0; i < 4000; i++) s += eval('1+1'); console.log(s);",
+        );
+        assert_eq!(out, "8000");
+        assert!(functions < 500);
+
+        let (out, functions) = run_js_gc_functions(
+            "var e = eval, s = 0; for (let i = 0; i < 4000; i++) s += e('1+1'); console.log(s);",
+        );
+        assert_eq!(out, "8000");
+        assert!(functions < 500);
+
+        let (out, functions) = run_js_gc_functions(
+            "var s = 0; for (let i = 0; i < 4000; i++) s += new Function('a', 'return a+1')(i); console.log(s);",
+        );
+        assert_eq!(out, "8002000");
+        assert!(functions < 500);
+
+        let (out, functions) = run_js_gc_functions(
+            "var s = 0; for (let i = 0; i < 2000; i++) s += eval('(function(){})();(function(){})();1+1'); console.log(s);",
+        );
+        assert_eq!(out, "4000");
+        assert!(functions < 500);
+    }
+
+    #[test]
+    fn eval_code_reachable_functions() {
+        let (out, _) = run_js_gc_functions(
+            "var fs = []; for (let i = 0; i < 200; i++) fs.push(new Function('a', 'return a+' + i)); for (let i = 0; i < 4000; i++) ({a: [i]}); var ok = true; for (let k = 0; k < 200; k++) if (fs[k](1) !== 1 + k) ok = false; console.log(ok);",
+        );
+        assert_eq!(out, "true");
+
+        let (out, _) = run_js_gc_functions(
+            "var fs = []; for (let i = 0; i < 200; i++) fs.push(new Function('a', 'return a+' + i)); for (let i = 0; i < 4000; i++) ({a: [i]}); console.log(String(fs[7]));",
+        );
+        assert_eq!(out, "function anonymous(a\n) {\nreturn a+7\n}");
+
+        let (out, _) = run_js_gc_functions(
+            "var t = []; for (let i = 0; i < 3; i++) t.push(eval('(function(){ return ((s) => s)`x${1}y` })')()); for (let i = 0; i < 4000; i++) ({a: [i]}); console.log(t.map(x => x[0] + x[1]).join());",
+        );
+        assert_eq!(out, "xy,xy,xy");
+
+        let (out, _) = run_js_gc_functions(
+            "var f = eval('function g() { return h() } function h() { return 7 } g'); for (let i = 0; i < 4000; i++) eval('1'); console.log(f());",
+        );
+        assert_eq!(out, "7");
+    }
+
+    #[test]
+    fn eval_code_reuse_between_reachable_functions() {
+        let (out, functions) = run_js_gc_functions(
+            "var keep = []; var s = 0; for (let i = 0; i < 3000; i++) { s += eval('(function(){ return 1 })()'); if (i % 100 === 0) keep.push(eval('(function(x){ return x + ' + i + ' })')); } var q = 0; for (let i = 0; i < keep.length; i++) q += keep[i](1) - 1 - i * 100; console.log(s + ',' + q + ',' + String(keep[3]));",
+        );
+        assert_eq!(out, "3000,0,function(x){ return x + 300 }");
+        assert!(functions < 1000);
     }
 
     #[test]

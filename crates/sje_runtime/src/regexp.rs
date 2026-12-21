@@ -4,6 +4,7 @@
 
 use std::{borrow::Cow, cell::Cell, sync::Arc};
 
+use rustc_hash::FxHashSet;
 use sje_value::{JsValue, ObjId, StrId, simd_str};
 
 use crate::{
@@ -266,6 +267,9 @@ pub struct CompiledRegExp {
     pub named_groups: Vec<(String, Vec<usize>)>,
     /// Optional literal ASCII prefix for SIMD fast-forward candidate search.
     ascii_prefix: Option<Vec<u8>>,
+    /// Whether failed quantifier states can be memoized: no backreference lets a capture
+    /// change what the rest of the pattern matches.
+    memoizable: bool,
 }
 
 /// Result of a single RegExp match execution.
@@ -633,6 +637,7 @@ impl CompiledRegExp {
                 pattern.to_owned()
             },
             flags,
+            memoizable: !contains_backref(&root),
             root,
             num_captures: parser.capture_count,
             named_groups: parser.named_groups,
@@ -763,6 +768,9 @@ impl CompiledRegExp {
             named_groups: &self.named_groups,
             steps: 0,
             max_steps: Matcher::BASE_STEPS + Matcher::STEPS_PER_UNIT * u16_len,
+            memo_after: self
+                .memoizable
+                .then_some(Matcher::MEMO_BASE_STEPS + Matcher::MEMO_STEPS_PER_UNIT * u16_len),
         };
         let Some(end_char) = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)
         else {
@@ -1885,6 +1893,26 @@ impl<'a> InputChars<'a> {
     }
 }
 
+/// Returns whether `node` contains a numbered or named backreference.
+fn contains_backref(node: &Node) -> bool {
+    match node {
+        Node::Backref(_) | Node::NamedBackref(_) => true,
+        Node::Seq(items) | Node::Alt(items) => items.iter().any(contains_backref),
+        Node::Group { body, .. } | Node::Lookahead { body, .. } | Node::Lookbehind { body, .. } => {
+            contains_backref(body)
+        }
+        Node::Quant(quant) => contains_backref(&quant.body),
+        Node::Empty
+        | Node::Literal(_)
+        | Node::Dot
+        | Node::Class { .. }
+        | Node::AnchorStart
+        | Node::AnchorEnd
+        | Node::WordBoundary(_)
+        | Node::ClassStrings(_) => false,
+    }
+}
+
 fn is_deterministic(node: &Node) -> bool {
     match node {
         Node::Empty
@@ -2089,7 +2117,13 @@ struct Matcher<'a> {
     named_groups: &'a [(String, Vec<usize>)],
     steps: usize,
     max_steps: usize,
+    /// Step count after which quantifier states are memoized, or `None` when a backreference
+    /// makes the outcome of a state depend on the captures.
+    memo_after: Option<usize>,
 }
+
+/// Quantifier states that failed, keyed by [`Matcher::memo_key`].
+type FailedStates = FxHashSet<Box<[usize]>>;
 
 impl<'a> Matcher<'a> {
     /// Steps that every match attempt may take. The step budget stops catastrophic
@@ -2098,6 +2132,14 @@ impl<'a> Matcher<'a> {
     /// Extra steps per UTF-16 code unit of input, so that a linear scan of a long input
     /// stays inside the budget.
     const STEPS_PER_UNIT: usize = 64;
+    /// Steps of an attempt, plus `MEMO_STEPS_PER_UNIT` per input unit, before nested
+    /// quantifiers remember the states that failed. Without that memory, a nested quantifier
+    /// such as `(a+)+` retries each state once for every way to reach it, which takes
+    /// exponential time. A linear scan of the input stays below this limit.
+    const MEMO_BASE_STEPS: usize = 100_000;
+    const MEMO_STEPS_PER_UNIT: usize = 16;
+    /// Most failed states one quantifier evaluation remembers.
+    const MEMO_MAX_STATES: usize = 1 << 20;
 
     #[inline(always)]
     fn idx_to_u16(&self, ci: usize) -> usize {
@@ -2585,6 +2627,60 @@ impl<'a> Matcher<'a> {
         self.eval_quant_iterative(quant, pos, mods, caps, reverse, cont)
     }
 
+    /// Identifies the state of a quantifier decision for memoization. The rest of the match
+    /// depends only on the quantifier, its count, the position, the modifiers and the pending
+    /// continuation frames, because the pattern has no backreferences. A count past `min`
+    /// of an unbounded quantifier behaves like `min + 1`.
+    fn memo_key(
+        quant: &QuantNode,
+        count: usize,
+        pos: usize,
+        mods: ModFlags,
+        cont_stack: &[ContFrame<'_>],
+    ) -> Box<[usize]> {
+        let count_class = |quant: &QuantNode, count: usize| {
+            if quant.max.is_none() {
+                count.min(quant.min + 1)
+            } else {
+                count
+            }
+        };
+        let mod_bits = |mods: ModFlags| {
+            usize::from(mods.ignore_case)
+                | usize::from(mods.unicode) << 1
+                | usize::from(mods.multiline) << 2
+                | usize::from(mods.dot_all) << 3
+        };
+        let mut key = Vec::with_capacity(4 + cont_stack.len() * 4);
+        key.extend([
+            std::ptr::from_ref(quant) as usize,
+            count_class(quant, count),
+            pos,
+            mod_bits(mods),
+        ]);
+        for frame in cont_stack {
+            match *frame {
+                ContFrame::Seq { items, mods } => {
+                    key.extend([0, items.as_ptr() as usize, items.len(), mod_bits(mods)]);
+                }
+                ContFrame::CloseGroup { .. } => key.push(1),
+                ContFrame::QuantStep {
+                    quant,
+                    count,
+                    prev_pos,
+                    mods,
+                } => key.extend([
+                    2,
+                    std::ptr::from_ref(quant) as usize,
+                    count_class(quant, count),
+                    prev_pos,
+                    mod_bits(mods),
+                ]),
+            }
+        }
+        key.into_boxed_slice()
+    }
+
     fn eval_quant_iterative<'ast>(
         &mut self,
         root_quant: &'ast QuantNode,
@@ -2598,6 +2694,7 @@ impl<'a> Matcher<'a> {
         let mut cont_trail: Vec<ContUndo<'ast>> = Vec::new();
         let mut cap_trail: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
         let mut choices: Vec<Choice<'ast>> = Vec::new();
+        let mut memo: Option<FailedStates> = None;
 
         let mut action = BacktrackAction::QuantDecide {
             quant: root_quant,
@@ -2618,6 +2715,19 @@ impl<'a> Matcher<'a> {
                     if self.steps > self.max_steps {
                         unwind_caps(caps, &mut cap_trail, 0);
                         return None;
+                    }
+                    if self.memo_after.is_some_and(|after| self.steps > after) {
+                        let memo = memo.get_or_insert_with(Default::default);
+                        let key = Self::memo_key(quant, count, pos, mods, &cont_stack);
+                        // A state reached again either failed before or is still being
+                        // tried further up this path. Trying it again finds nothing new.
+                        if memo.contains(&key) {
+                            action = BacktrackAction::Backtrack;
+                            continue;
+                        }
+                        if memo.len() < Self::MEMO_MAX_STATES {
+                            memo.insert(key);
+                        }
                     }
                     let limit = quant.max.unwrap_or(usize::MAX);
                     if count < quant.min {

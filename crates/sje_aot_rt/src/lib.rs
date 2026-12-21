@@ -317,6 +317,9 @@ pub struct AotContext {
     pub native_stack_bytes: u32,
     pub global_cache_ptr: *const GlobalCacheEntry,
     pub globals_version_ptr: *const u64,
+    /// Base pointer to `PreparedModule::known_guard`: for each function, the
+    /// `globals_version` at which the global binding of its name last held the function.
+    pub known_guard_ptr: *const u64,
     /// Pointer to `Heap::proto_set_version`, which the inline fast path of
     /// `ForInHas` reads.
     pub proto_set_version_ptr: *const u64,
@@ -362,6 +365,7 @@ impl AotContext {
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
         self.upvalues_ptr = heap.upvalues.as_mut_ptr() as *mut u64;
         self.global_cache_ptr = vm.prepared().global_cache().as_ptr();
+        self.known_guard_ptr = vm.prepared().known_guard_ptr();
     }
 
     #[inline(always)]
@@ -464,6 +468,8 @@ define_runtime_symbols!(
     sje_rt_call_method,
     sje_rt_call_method_1,
     sje_rt_call_known,
+    sje_rt_call_known_by_name,
+    sje_rt_known_bound,
     sje_rt_call_spread,
     sje_rt_construct_spread,
     sje_rt_construct,
@@ -2912,6 +2918,35 @@ unsafe extern "C" fn sje_rt_call_known(
         let res = vm.call_proto(heap, proto_id, None, JsValue::UNDEFINED, args, None);
         (*ctx).refresh_views();
         (*ctx).finish(res)
+    }
+}
+
+/// Calls the top-level script function `proto_id` by its name, so that a call site whose
+/// guard found the global binding changed runs the current value of the binding.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_call_known_by_name(
+    ctx: *mut AotContext,
+    proto_id: u32,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    unsafe {
+        let args = args_slice(args_ptr, argc);
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = vm.call_known_by_name(heap, proto_id, args);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+/// Returns `1` while the global binding of the name of the top-level function `proto_id`
+/// holds that function, and records the check in the guard that native call sites read.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_known_bound(ctx: *mut AotContext, proto_id: u32) -> u32 {
+    unsafe {
+        let heap = (*ctx).heap();
+        u32::from((*ctx).vm().prepared().known_function_bound(heap, proto_id))
     }
 }
 

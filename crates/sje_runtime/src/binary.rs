@@ -1883,8 +1883,8 @@ fn dv_get_buffer(
     Ok(JsValue::from_obj_id(dv.buffer))
 }
 
-/// ECMA-262 25.3.4.2 `get DataView.prototype.byteLength`, which returns 0 when the
-/// view is out of bounds.
+/// ECMA-262 25.3.4.2 `get DataView.prototype.byteLength`, which throws a `TypeError`
+/// when the view is out of bounds or its buffer is detached.
 fn dv_get_byte_length(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
@@ -1892,12 +1892,16 @@ fn dv_get_byte_length(
     _: &[JsValue],
 ) -> JsResult<JsValue> {
     let oid = require_data_view(h, t)?;
-    let len = h.data_view_byte_len(oid).unwrap_or(0);
+    let Some(len) = h.data_view_byte_len(oid) else {
+        return Err(JsError::type_error(
+            "DataView buffer is detached or out of bounds",
+        ));
+    };
     Ok(JsValue::from_number(len as f64))
 }
 
-/// ECMA-262 25.3.4.3 `get DataView.prototype.byteOffset`, which returns 0 when the
-/// view is out of bounds.
+/// ECMA-262 25.3.4.3 `get DataView.prototype.byteOffset`, which throws a `TypeError`
+/// when the view is out of bounds or its buffer is detached.
 fn dv_get_byte_offset(
     h: &mut Heap,
     _: &mut dyn JsInvoker,
@@ -1906,7 +1910,9 @@ fn dv_get_byte_offset(
 ) -> JsResult<JsValue> {
     let oid = require_data_view(h, t)?;
     if h.data_view_byte_len(oid).is_none() {
-        return Ok(JsValue::from_number(0.0));
+        return Err(JsError::type_error(
+            "DataView buffer is detached or out of bounds",
+        ));
     }
     let Some(ExoticObject::DataView(dv)) = h.get_object(oid).exotic() else {
         unreachable!()
@@ -4575,7 +4581,16 @@ fn atomics_wait(
         f64_to_i32_wrap(heap.to_number_checked(invoker, expected)?) as i64
     };
     let timeout_val = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
-    let _ = heap.to_number_checked(invoker, timeout_val)?;
+    let timeout_ms = if timeout_val.is_undefined() {
+        f64::INFINITY
+    } else {
+        let q = heap.to_number_checked(invoker, timeout_val)?;
+        if q.is_nan() {
+            f64::INFINITY
+        } else {
+            q.max(0.0)
+        }
+    };
     let cur = heap.typed_array_get_elem(oid, idx);
     let equal = if kind == TypedArrayKind::BigInt64 {
         let cur_bi = cur
@@ -4586,8 +4601,21 @@ fn atomics_wait(
     } else {
         f64_to_i32_wrap(heap.to_number(cur)) as i64 == exp_i64
     };
-    let status = if !equal { "not-equal" } else { "timed-out" };
-    Ok(JsValue::from_str_id(heap.intern(status)))
+    if !equal {
+        return Ok(JsValue::from_str_id(heap.intern("not-equal")));
+    }
+    // The runtime has a single agent, so nothing can notify this waiter: it
+    // sleeps for the whole timeout, or forever when there is none.
+    if timeout_ms.is_finite() {
+        if let Ok(timeout) = Duration::try_from_secs_f64(timeout_ms / 1000.0) {
+            std::thread::sleep(timeout);
+        }
+    } else {
+        loop {
+            std::thread::park();
+        }
+    }
+    Ok(JsValue::from_str_id(heap.intern("timed-out")))
 }
 
 fn make_wait_async_result(heap: &mut Heap, is_async: bool, value: JsValue) -> JsValue {

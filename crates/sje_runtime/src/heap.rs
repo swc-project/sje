@@ -3278,6 +3278,20 @@ impl Heap {
         parts
     }
 
+    /// Calls `f` with the function prototype index of every live closure and of every
+    /// suspended generator or async function. A prototype that no call reports cannot start
+    /// running again, unless a running frame uses it.
+    pub fn for_each_live_proto_id(&self, mut f: impl FnMut(u32)) {
+        for closure in self.closures.iter().flatten() {
+            f(closure.proto_id);
+        }
+        for object in self.objects.iter().flatten() {
+            if let Some(ExoticObject::Generator(state)) = object.exotic() {
+                f(state.proto_id);
+            }
+        }
+    }
+
     /// Sets the base number of allocation units between collections.
     ///
     /// Collections of a large live heap start later than this; see
@@ -6348,7 +6362,20 @@ impl Heap {
 
     /// Allocates a new object carrying an [`ExoticObject`] payload.
     pub fn alloc_exotic_object(&mut self, proto: Option<ObjId>, exotic: ExoticObject) -> ObjId {
-        let id = self.alloc_object_with_proto(proto);
+        self.alloc_exotic_object_with_proto_value(
+            proto.map_or(JsValue::NULL, JsValue::from_obj_id),
+            exotic,
+        )
+    }
+
+    /// Allocates an exotic object whose `[[Prototype]]` is `proto`: `null` or an object-like
+    /// value, including an array, `Map`, `Set`, or function.
+    pub fn alloc_exotic_object_with_proto_value(
+        &mut self,
+        proto: JsValue,
+        exotic: ExoticObject,
+    ) -> ObjId {
+        let id = self.alloc_object_with_proto_value(proto);
         self.get_object_mut(id).set_exotic(exotic);
         self.sync_object_view(id);
         self.bump_proto_set_version();

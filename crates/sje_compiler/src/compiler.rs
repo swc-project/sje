@@ -8608,9 +8608,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             if !seen.insert(name) {
                 continue;
             }
-            // A parameter in a register is not visible to a function of the parameter list.
-            let Some(VarStorage::LocalCell(param_slot)) = self.cur().lookup_local(name) else {
-                continue;
+            let param = match self.cur().lookup_local(name) {
+                Some(param @ VarStorage::LocalCell(_)) => param,
+                // A parameter in a register is not visible to a function of the parameter
+                // list, so a body binding that no closure captures can share the register.
+                // A captured one needs a cell that starts with the value of the parameter
+                // after the default initializers ran, not the argument copied at entry.
+                Some(param @ VarStorage::LocalReg(_)) if captured => param,
+                _ => continue,
             };
             let storage = if captured {
                 VarStorage::LocalCell(self.cur_mut().num_local_cells)
@@ -8627,14 +8632,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 scope_depth,
                 kind: BindingKind::Mutable,
             });
-            let save = self.cur().next_reg;
-            let tmp = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::GetLocalCell {
-                dst: tmp,
-                slot: param_slot,
-            });
-            self.emit_store_storage(storage, tmp);
-            self.cur_mut().next_reg = save;
+            match param {
+                VarStorage::LocalCell(slot) => {
+                    let save = self.cur().next_reg;
+                    let tmp = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::GetLocalCell { dst: tmp, slot });
+                    self.emit_store_storage(storage, tmp);
+                    self.cur_mut().next_reg = save;
+                }
+                VarStorage::LocalReg(reg) => self.emit_store_storage(storage, reg),
+                VarStorage::Upvalue(_) => {}
+            }
         }
     }
 
