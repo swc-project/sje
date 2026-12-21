@@ -5,6 +5,7 @@ pub mod ir;
 pub mod liveness;
 pub mod optimizer;
 pub mod serialize;
+mod validate;
 
 pub use compiler::{
     CompileError, SourceLocation, compile_direct_eval_source, compile_eval_utf16,
