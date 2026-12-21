@@ -241,7 +241,7 @@ fn parse_iso_date_string(s: &str) -> f64 {
                     a.parse::<f64>().unwrap_or(f64::NAN),
                     b.parse::<f64>().unwrap_or(f64::NAN),
                 )
-            } else if tz_body.len() == 4 {
+            } else if tz_body.len() == 4 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
                 (
                     tz_body[..2].parse::<f64>().unwrap_or(f64::NAN),
                     tz_body[2..].parse::<f64>().unwrap_or(f64::NAN),

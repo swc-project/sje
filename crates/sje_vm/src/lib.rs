@@ -5130,6 +5130,33 @@ mod tests {
     }
 
     #[test]
+    fn date_parsing_non_ascii_offset() {
+        let result = run_js("Date.parse('2020-01-01T10:00+aéb')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("new Date('2020-01-01T10:00+aéb').getTime()");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00:00.000+aéb')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+日1')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00:00+1日')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+0530')");
+        assert_eq!(result, "1577853000000");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+05:30')");
+        assert_eq!(result, "1577853000000");
+
+        let result = run_js("Date.parse('2020-01-01T10:00+abcd')");
+        assert_eq!(result, "NaN");
+    }
+
+    #[test]
     fn date_formatting() {
         let result = run_js("Date.parse(new Date(0).toString())");
         assert_eq!(result, "0");
