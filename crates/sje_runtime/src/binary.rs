@@ -3257,6 +3257,7 @@ fn ta_to_reversed(
     Ok(JsValue::from_obj_id(dst))
 }
 
+/// Sorts `elems`, which the caller roots because the comparator can run a collection.
 fn ta_sort_elems(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -3264,36 +3265,7 @@ fn ta_sort_elems(
     cmp: Option<JsValue>,
 ) -> JsResult<()> {
     if let Some(cb) = cmp {
-        // Insertion/merge sort propagating JS errors cleanly
-        let mut err = None;
-        for i in 1..elems.len() {
-            let mut j = i;
-            while j > 0 {
-                match inv
-                    .invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])
-                    .and_then(|res| h.to_number_checked(inv, res))
-                {
-                    Ok(d) => {
-                        if d > 0.0 {
-                            elems.swap(j - 1, j);
-                            j -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            if err.is_some() {
-                break;
-            }
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
+        crate::array_proto::merge_sort_with(elems, h, inv, cb)?;
     } else {
         elems.sort_by(|&a, &b| {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
@@ -3323,10 +3295,16 @@ fn ta_sort(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
     let cmp = compare_fn_arg(h, a)?;
     let (oid, _, len) = require_ta_writable(h, t)?;
     let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
-    ta_sort_elems(h, inv, &mut elems, cmp)?;
-    for (i, v) in elems.into_iter().enumerate() {
-        h.typed_array_set_elem(inv, oid, i, v)?;
-    }
+    let root_mark = h.push_gc_roots(&elems);
+    let res = (|| -> JsResult<()> {
+        ta_sort_elems(h, inv, &mut elems, cmp)?;
+        for (i, &v) in elems.iter().enumerate() {
+            h.typed_array_set_elem(inv, oid, i, v)?;
+        }
+        Ok(())
+    })();
+    h.truncate_gc_roots(root_mark);
+    res?;
     Ok(t)
 }
 
@@ -3339,13 +3317,18 @@ fn ta_to_sorted(
     let cmp = compare_fn_arg(h, a)?;
     let (oid, kind, len) = require_ta(h, t)?;
     let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
-    ta_sort_elems(h, inv, &mut elems, cmp)?;
-    let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
-    let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
-    for (i, v) in elems.into_iter().enumerate() {
-        h.typed_array_set_elem(inv, dst, i, v)?;
-    }
-    Ok(JsValue::from_obj_id(dst))
+    let root_mark = h.push_gc_roots(&elems);
+    let res = (|| -> JsResult<ObjId> {
+        ta_sort_elems(h, inv, &mut elems, cmp)?;
+        let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
+        let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
+        for (i, &v) in elems.iter().enumerate() {
+            h.typed_array_set_elem(inv, dst, i, v)?;
+        }
+        Ok(dst)
+    })();
+    h.truncate_gc_roots(root_mark);
+    Ok(JsValue::from_obj_id(res?))
 }
 
 fn ta_with(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {

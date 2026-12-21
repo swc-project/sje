@@ -1813,7 +1813,7 @@ impl SortKey {
 }
 
 /// Stable merge sort with a user comparator (`SortCompare` with `comparefn`).
-fn merge_sort_with(
+pub(crate) fn merge_sort_with(
     items: &mut [JsValue],
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
