@@ -1704,6 +1704,69 @@ mod tests {
             "(function (g = () => arguments) { var arguments = []; return g().length; })(undefined, 1)",
         );
         assert_eq!(result, "2");
+
+        let result = run_js("(function () { var arguments; return arguments.length; })(1, 2)");
+        assert_eq!(result, "2");
+
+        let result =
+            run_js("(function () { var arguments = arguments; return arguments.length; })(1, 2)");
+        assert_eq!(result, "2");
+
+        let result = run_js("(function () { var arguments = []; return arguments.length; })(1, 2)");
+        assert_eq!(result, "0");
+
+        let result =
+            run_js("(function () { var arguments; return () => arguments; })(1, 2, 3)().length");
+        assert_eq!(result, "3");
+
+        let result =
+            run_js("(function (a, b) { var arguments; arguments[0] = 99; return a; })(1, 2)");
+        assert_eq!(result, "99");
+
+        let result =
+            run_js("(function (a, ...r) { var arguments; arguments[0] = 99; return a; })(1, 2)");
+        assert_eq!(result, "1");
+
+        let result = run_js("(function (a = 0) { var arguments; return arguments.length; })(1, 2)");
+        assert_eq!(result, "2");
+
+        let result = run_js("(function (arguments) { var arguments; return arguments; })(7)");
+        assert_eq!(result, "7");
+
+        let result = run_js("(function (arguments = 7) { var arguments; return arguments; })()");
+        assert_eq!(result, "7");
+
+        let result = run_js(
+            "(function (arguments = 7, a = () => 0) { var arguments; return arguments; })()",
+        );
+        assert_eq!(result, "7");
+
+        let result = run_js(
+            "(function () { return (() => { var arguments = 3; return arguments; })(); })(1)",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js("(function () { arguments = 5; return arguments; })(1, 2)");
+        assert_eq!(result, "5");
+
+        let result =
+            run_js("(function () { arguments = 5; return typeof globalThis.arguments; })(1, 2)");
+        assert_eq!(result, "undefined");
+
+        let result = run_js("(function () { arguments++; return arguments; })(1, 2)");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("(function () { arguments += 2; return arguments; })(1, 2)");
+        assert_eq!(result, "[object Arguments]2");
+
+        let result = run_js("(function (a) { a = 9; arguments = 5; return arguments; })(1, 2)");
+        assert_eq!(result, "5");
+
+        let result = run_js("(function () { { arguments = 5; } return arguments; })(1, 2)");
+        assert_eq!(result, "5");
+
+        let result = run_js("(function () { arguments = 5; return () => arguments; })(1, 2)()");
+        assert_eq!(result, "5");
     }
 
     #[test]
@@ -3467,6 +3530,83 @@ mod tests {
         let out =
             run_js("function f() { var a = 1; with ({ a: [2] }) { return a.join(); } }\nf();");
         assert_eq!(out, "2");
+
+        let out = run_js("function f(a, b = () => a) { var a = 2; return b(); }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(a, b = () => a) { var a; return [a, b()].join(); }\nf(1);");
+        assert_eq!(out, "1,1");
+
+        let out =
+            run_js("function f(a, b = () => a) { var a; a = 5; return [a, b()].join(); }\nf(1);");
+        assert_eq!(out, "5,1");
+
+        let out = run_js("function f(a, b = () => (a = 4)) { var a; b(); return a; }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f({ a }, b = () => a) { var a = 9; return [a, b()].join(); }\nf({ a: 1 });",
+        );
+        assert_eq!(out, "9,1");
+
+        let out =
+            run_js("function f(a, b = () => a) { function a() {} return typeof b(); }\nf(1);");
+        assert_eq!(out, "number");
+
+        let out = run_js("function f(a, b = () => a) { { var a = 7; } return b(); }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f(a, b = () => a) { for (var a = 0; a < 3; a++); return b(); }\nf(1);",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(a, b) { var a = 2; return [a, (() => a)()].join(); }\nf(1);");
+        assert_eq!(out, "2,2");
+
+        let out = run_js("function f(a = () => b, b = 2) { return a(); }\nf();");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(a = () => b, b) { return a(); }\nf(undefined, 9);");
+        assert_eq!(out, "9");
+
+        let out = run_js("function f(a = () => b, b = 4) { b = 7; return a(); }\nf();");
+        assert_eq!(out, "7");
+
+        let out = run_js("const f = (a = () => b, b = 3) => a();\nf();");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f({ x } = { x: () => y }, y = 8) { return x(); }\nf();");
+        assert_eq!(out, "8");
+
+        let out =
+            run_js("function f(a = () => b, ...b) { return a().join(); }\nf(undefined, 1, 2);");
+        assert_eq!(out, "1,2");
+
+        let out =
+            run_js("globalThis.b = 'G'; function f(a = () => b, b = 2) { return a(); }\nf();");
+        assert_eq!(out, "2");
+
+        let out = run_js_err("function f(a = (() => b)(), b = 2) { return a; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = (() => b)(), b) { return a; }\nf(undefined, 1)");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = (() => b)(), { b } = { b: 2 }) { return a; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = (() => a)()) { return a; }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("function f(a = () => b, { b } = { b: 2 }) { return a(); }\nf();");
+        assert_eq!(out, "2");
+
+        let out = run_js_err("function f(a = () => c, b = 2) { var c = 1; return a(); }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = b, b) {}\nf()");
+        assert_eq!(out, "ReferenceError");
 
         let out = run_js_err("var x = 0; function f(x = x) {}\nf()");
         assert_eq!(out, "ReferenceError");
