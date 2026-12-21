@@ -1146,6 +1146,20 @@ mod tests {
             "function* g() {}\nconst G = Object.getPrototypeOf((function* () {}).prototype); g.prototype = 5; Object.getPrototypeOf(g()) === G;",
         );
         assert_eq!(out, "true");
+
+        let out = run_js(
+            "async function* ag() {}\nag.prototype.foo = 1; [ag().foo, Object.getPrototypeOf(ag()) === ag.prototype].join();",
+        );
+        assert_eq!(out, "1,true");
+
+        let out = run_js("async function* ag() {}\nObject.prototype.toString.call(ag());");
+        assert_eq!(out, "[object AsyncGenerator]");
+
+        let out = run_js("async function* ag() {}\nag.prototype[Symbol.toStringTag];");
+        assert_eq!(out, "AsyncGenerator");
+
+        let out = run_js("async function f() {}\nf.hasOwnProperty('prototype');");
+        assert_eq!(out, "false");
     }
 
     #[test]
