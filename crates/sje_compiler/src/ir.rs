@@ -867,8 +867,26 @@ pub struct FunctionProto {
     pub handlers: Vec<ExceptionHandler>,
     /// Return cleanup handler table for generator `.return()` unwinding.
     pub return_handlers: Vec<ReturnHandler>,
+    /// Byte range of the source text of this function in [`CompiledModule::source`], for
+    /// `Function.prototype.toString`. An empty range means that the function has no source
+    /// text, which is the case for the top-level code and for compiler-generated functions.
+    pub source: SourceRange,
     /// Flat instruction stream.
     pub code: Vec<Instr>,
+}
+
+/// Half-open byte range into [`CompiledModule::source`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl SourceRange {
+    /// Returns whether the range holds no source text.
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
 }
 
 /// Static ES module dependency specifier (`import`, `export ... from`, `export * from`).
@@ -957,6 +975,10 @@ impl ModuleRecord {
 /// codegen, or `.sjec` serialization.
 #[derive(Clone, Debug)]
 pub struct CompiledModule {
+    /// Source text of the module. The [`FunctionProto::source`] ranges index into it. It is
+    /// empty when the module keeps no source text, for example for TypeScript modules, whose
+    /// source differs from the code that runs.
+    pub source: String,
     /// Interned string table referenced by string indices in constants and instructions.
     pub strings: Vec<String>,
     /// Constant pool referenced by `LoadConst`.
