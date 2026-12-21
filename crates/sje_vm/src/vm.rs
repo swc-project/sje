@@ -1449,7 +1449,7 @@ impl Vm {
                     .insert(key.to_owned(), ModuleEvalState::Evaluated);
                 return Ok(ns);
             }
-            ModuleSource::Compiled(module) => module,
+            ModuleSource::Compiled(module) => *module,
             ModuleSource::Host(init) => {
                 let mut names = Vec::new();
                 for (name, value) in init(heap)? {

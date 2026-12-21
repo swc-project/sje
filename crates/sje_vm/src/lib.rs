@@ -8694,7 +8694,7 @@ mod tests {
         let compiled = sje_compiler::compile_module_source(src, "app/lib.js").unwrap();
         let bytes = sje_compiler::encode_module(&compiled);
         let decoded = sje_compiler::decode_module(&bytes).unwrap();
-        modules.insert("app/lib.js", ModuleSource::Compiled(decoded));
+        modules.insert("app/lib.js", ModuleSource::Compiled(Box::new(decoded)));
         modules.insert(
             "host",
             ModuleSource::Host(|heap| {
