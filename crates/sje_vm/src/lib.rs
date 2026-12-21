@@ -12454,6 +12454,24 @@ mod tests {
     }
 
     #[test]
+    fn string_split_empty_separator_code_units() {
+        let out = run_js("'aé😀'.split('').length");
+        assert_eq!(out, "4");
+
+        let out = run_js("'aé😀'.split('', 3).length");
+        assert_eq!(out, "3");
+
+        let out = run_js("'😀'.split('').map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "55357,56832");
+
+        let out = run_js("'a\\uD800b'.split('').map(c => c.charCodeAt(0)).join()");
+        assert_eq!(out, "97,55296,98");
+
+        let out = run_js("'abc'.split('').length");
+        assert_eq!(out, "3");
+    }
+
+    #[test]
     fn string_prototype_coercion() {
         let out = run_js("'lego'.charAt({ valueOf() { return 1; } })");
         assert_eq!(out, "e");

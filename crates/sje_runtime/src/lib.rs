@@ -786,7 +786,10 @@ mod tests {
 
         let utf8_sample = JsValue::from_str_id(heap.alloc_string("aé😀".to_owned()));
         let utf8_chars = call_string_split(&mut heap, utf8_sample, &[empty_str]).unwrap();
-        assert_eq!(strs_of(&heap, &utf8_chars), vec!["a", "é", "😀"]);
+        assert_eq!(utf8_chars.len(), 4);
+        assert_eq!(strs_of(&heap, &utf8_chars[..2]), vec!["a", "é"]);
+        assert_eq!(heap.string_units(utf8_chars[2]), [0xd83d]);
+        assert_eq!(heap.string_units(utf8_chars[3]), [0xde00]);
 
         assert!(call_string_split(&mut heap, JsValue::NULL, &[comma]).is_err());
 

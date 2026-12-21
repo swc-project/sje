@@ -3034,12 +3034,30 @@ impl Heap {
             }
             parts
         } else {
+            // Elements are UTF-16 code units, so a supplementary character gives two.
             let mut parts = Vec::new();
-            let mut buf = [0u8; 4];
-            for ch in hay.chars().take(limit) {
-                let s = ch.encode_utf8(&mut buf);
-                let id = self.alloc_str_with_ascii(s, ch.is_ascii());
-                parts.push(JsValue::from_str_id(id));
+            if let Some(units) = self.unpaired_strings.get(&hay_id).cloned() {
+                for &unit in units.iter().take(limit) {
+                    let id = self.alloc_utf16(&[unit]);
+                    parts.push(JsValue::from_str_id(id));
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                for ch in hay.chars() {
+                    if ch.len_utf16() == 1 {
+                        let s = ch.encode_utf8(&mut buf);
+                        let id = self.alloc_str_with_ascii(s, ch.is_ascii());
+                        parts.push(JsValue::from_str_id(id));
+                    } else {
+                        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                            parts.push(JsValue::from_str_id(self.alloc_utf16(&[unit])));
+                        }
+                    }
+                    if parts.len() >= limit {
+                        parts.truncate(limit);
+                        break;
+                    }
+                }
             }
             parts
         };
