@@ -6400,6 +6400,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             depth
         };
         self.bind_for_left_per_iteration(fof.left(self.ast), item_reg, head_end)?;
+        // The binding of a `using` head is a resource of its iteration.
+        if let ForStatementLeftData::VariableDeclaration(vd) =
+            self.ast.for_statement_left_data(fof.left(self.ast))
+            && matches!(
+                vd.kind(self.ast),
+                VariableKind::Using | VariableKind::AwaitUsing
+            )
+        {
+            self.register_using_resource(item_reg, vd.kind(self.ast) == VariableKind::AwaitUsing);
+        }
 
         self.cur_mut().loops.push(LoopContext {
             label,
@@ -6415,6 +6425,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }),
         });
         self.compile_stmt(fof.body(self.ast))?;
+        // The resource of the iteration is disposed inside the range of the body handler, so
+        // that an error from its disposal closes the iterator.
+        self.emit_using_scope_exit(outer_scope_depth + 1);
         let body_try_end = self.cur().current_pc();
         let body_exclusions = self.cur_mut().cold_mut().try_exclusions.pop().unwrap();
 
