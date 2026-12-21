@@ -1812,29 +1812,28 @@ impl SortKey {
     }
 }
 
-/// Stable merge sort with a user comparator (`SortCompare` with `comparefn`).
-pub(crate) fn merge_sort_with(
+/// Reports whether the second value must precede the first in a sort.
+type SortAfter<'a> =
+    dyn FnMut(&mut Heap, &mut dyn JsInvoker, JsValue, JsValue) -> JsResult<bool> + 'a;
+
+/// Stable merge sort. `after(a, b)` reports whether `b` must precede `a`.
+fn merge_sort_by(
     items: &mut [JsValue],
     heap: &mut Heap,
     inv: &mut dyn JsInvoker,
-    cmp: JsValue,
+    after: &mut SortAfter<'_>,
 ) -> JsResult<()> {
     let n = items.len();
     if n <= 1 {
         return Ok(());
     }
     let mid = n / 2;
-    merge_sort_with(&mut items[..mid], heap, inv, cmp)?;
-    merge_sort_with(&mut items[mid..], heap, inv, cmp)?;
+    merge_sort_by(&mut items[..mid], heap, inv, after)?;
+    merge_sort_by(&mut items[mid..], heap, inv, after)?;
     let mut merged = Vec::with_capacity(n);
     let (mut i, mut j) = (0, mid);
     while i < mid && j < n {
-        let res = inv.invoke(heap, cmp, JsValue::UNDEFINED, &[items[i], items[j]])?;
-        let order = match res.as_i32() {
-            Some(v) => v as f64,
-            None => heap.to_number_checked(inv, res)?,
-        };
-        if order > 0.0 {
+        if after(heap, inv, items[i], items[j])? {
             merged.push(items[j]);
             j += 1;
         } else {
@@ -1846,6 +1845,35 @@ pub(crate) fn merge_sort_with(
     merged.extend_from_slice(&items[j..n]);
     items.copy_from_slice(&merged);
     Ok(())
+}
+
+/// Stable merge sort with a user comparator (`SortCompare` with `comparefn`).
+pub(crate) fn merge_sort_with(
+    items: &mut [JsValue],
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    cmp: JsValue,
+) -> JsResult<()> {
+    merge_sort_by(items, heap, inv, &mut |heap, inv, a, b| {
+        let res = inv.invoke(heap, cmp, JsValue::UNDEFINED, &[a, b])?;
+        let order = match res.as_i32() {
+            Some(v) => v as f64,
+            None => heap.to_number_checked(inv, res)?,
+        };
+        Ok(order > 0.0)
+    })
+}
+
+/// Converts `v` for the default `SortCompare`. The caller roots `v`.
+fn sort_key(heap: &mut Heap, inv: &mut dyn JsInvoker, v: JsValue) -> JsResult<SortKey> {
+    Ok(if let Some(sid) = v.as_str_id() {
+        SortKey::Heap(sid)
+    } else if v.is_object_like() || v.is_symbol() {
+        let sid = heap.to_string_checked(inv, v)?;
+        SortKey::Owned(heap.get_str(sid).to_owned())
+    } else {
+        SortKey::Owned(heap.value_to_string(v))
+    })
 }
 
 /// Sorts `items` with `SortCompare`: `undefined` values go last, the rest are
@@ -1862,24 +1890,28 @@ fn sort_values(
         merge_sort_with(items, heap, inv, cmp)?;
     } else if items.len() > 1 {
         // A single value is never compared, so it is never converted to a string.
-        let mut keyed = Vec::with_capacity(items.len());
-        for &v in items.iter() {
-            let key = if let Some(sid) = v.as_str_id() {
-                SortKey::Heap(sid)
-            } else if v.is_object_like() || v.is_symbol() {
-                let sid = heap.to_string_checked(inv, v)?;
-                SortKey::Owned(heap.get_str(sid).to_owned())
-            } else {
-                SortKey::Owned(heap.value_to_string(v))
-            };
-            keyed.push((key, v));
+        if items.iter().any(|v| v.is_object_like() || v.is_symbol()) {
+            // Converting an object or symbol can run user code, so each
+            // comparison converts both operands, as `CompareArrayElements` does.
+            merge_sort_by(items, heap, inv, &mut |heap, inv, a, b| {
+                let x = sort_key(heap, inv, a)?;
+                let y = sort_key(heap, inv, b)?;
+                let h: &Heap = heap;
+                Ok(cmp_utf16(x.as_str(h), y.as_str(h)).is_gt())
+            })?;
+        } else {
+            // Primitive conversions are unobservable, so convert each value once.
+            let mut keyed = Vec::with_capacity(items.len());
+            for &v in items.iter() {
+                keyed.push((sort_key(heap, inv, v)?, v));
+            }
+            let h: &Heap = heap;
+            let mut resolved: Vec<(&str, JsValue)> =
+                keyed.iter().map(|(k, v)| (k.as_str(h), *v)).collect();
+            resolved.sort_by(|a, b| cmp_utf16(a.0, b.0));
+            items.clear();
+            items.extend(resolved.into_iter().map(|(_, v)| v));
         }
-        let h: &Heap = heap;
-        let mut resolved: Vec<(&str, JsValue)> =
-            keyed.iter().map(|(k, v)| (k.as_str(h), *v)).collect();
-        resolved.sort_by(|a, b| cmp_utf16(a.0, b.0));
-        items.clear();
-        items.extend(resolved.into_iter().map(|(_, v)| v));
     }
     items.resize(total, JsValue::UNDEFINED);
     Ok(())
