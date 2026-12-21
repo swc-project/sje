@@ -7835,6 +7835,20 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         );
 
         assert_eq!(
+            run_js(
+                "const u = new Uint8Array(4); const r = u.setFromBase64('QUJDQUJ', { lastChunkHandling: 'strict' }); [r.read, r.written, u.join()].join('|')"
+            ),
+            "4|3|65,66,67,0"
+        );
+
+        assert_eq!(
+            run_js(
+                "const u = new Uint8Array(5); const r = u.setFromBase64('QUJDQUJD'); [r.read, r.written, u.join()].join('|')"
+            ),
+            "4|3|65,66,67,0,0"
+        );
+
+        assert_eq!(
             run_js_err("Uint8Array.fromBase64('QQ==', { lastChunkHandling: 'bogus' })"),
             "TypeError"
         );

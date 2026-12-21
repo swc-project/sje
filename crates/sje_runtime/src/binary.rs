@@ -3941,6 +3941,11 @@ fn decode_base64(
         let Some(v) = decode_b64_char(b, url_safe) else {
             return Err(JsError::syntax_error("Invalid base64 character"));
         };
+        // A chunk whose decoded bytes cannot fit is left unread before it grows further.
+        let remaining = max - out.len();
+        if (remaining == 1 && clen == 2) || (remaining == 2 && clen == 3) {
+            return Ok((out, read));
+        }
         chunk[clen] = v;
         clen += 1;
         if clen == 4 {
