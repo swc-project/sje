@@ -8078,6 +8078,21 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         );
 
         let out = run_js(
+            "const t = Date.now(); const r = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); r + ',' + (Date.now() - t >= 90);",
+        );
+        assert_eq!(out, "timed-out,true");
+
+        let out = run_js(
+            "const t = Date.now(); const r = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 1000); r + ',' + (Date.now() - t < 500);",
+        );
+        assert_eq!(out, "not-equal,true");
+
+        let out = run_js(
+            "const t = Date.now(); const r = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0); r + ',' + (Date.now() - t < 500);",
+        );
+        assert_eq!(out, "timed-out,true");
+
+        let out = run_js(
             "const r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 1); [r.async, r.value].join(',');",
         );
         assert_eq!(out, "false,not-equal");
