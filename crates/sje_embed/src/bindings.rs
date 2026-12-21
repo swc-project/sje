@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use sje_runtime::{ExoticObject, Heap, JsError, JsInvoker, JsResult};
+use sje_runtime::{ExoticObject, Heap, JsError, JsInvoker, JsResult, heap::PropKey};
 use sje_value::JsValue;
 
 use crate::{Context, Error, FromJs, IntoJs, Result, Scope, Value};
@@ -167,8 +167,25 @@ impl Context {
             },
         );
         let name = JsValue::from_str_id(heap.intern(name));
-        heap.set_object_prop(id, heap.well_known.name, name);
-        heap.set_object_prop(id, heap.well_known.length, JsValue::from_i32(arity.into()));
+        // Like built-in functions, `length` and `name` are read-only, non-enumerable and
+        // configurable.
+        let length = JsValue::from_i32(arity.into());
+        for (key, value) in [
+            (heap.well_known.length, length),
+            (heap.well_known.name, name),
+        ] {
+            heap.object_define_own_property(
+                id,
+                PropKey::Str(key),
+                Some(value),
+                Some(false),
+                None,
+                None,
+                Some(false),
+                Some(true),
+            )
+            .expect("a new function accepts its name and length");
+        }
         Value(heap.persist(JsValue::from_obj_id(id)))
     }
 

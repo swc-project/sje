@@ -148,6 +148,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         Instr::Move { src, .. }
         | Instr::CheckTdz { src, .. }
         | Instr::SetGlobal { src, .. }
+        | Instr::InitGlobal { src, .. }
         | Instr::SetUpval { src, .. }
         | Instr::SetLocalCell { src, .. }
         | Instr::AddIntImm { lhs: src, .. }
@@ -177,6 +178,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Return { val: src }
         | Instr::Throw { val: src }
         | Instr::GetIterator { src, .. }
+        | Instr::AddDisposable { src, .. }
         | Instr::IterStep { iter: src, .. }
         | Instr::IterClose { iter: src }
         | Instr::Yield { val: src, .. }
@@ -472,6 +474,7 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
         | Instr::Construct { dst, .. }
         | Instr::ConstructSpread { dst, .. }
         | Instr::GetIterator { dst, .. }
+        | Instr::AddDisposable { dst, .. }
         | Instr::Yield { dst, .. }
         | Instr::Await { dst, .. }
         | Instr::NewRegExp { dst, .. }

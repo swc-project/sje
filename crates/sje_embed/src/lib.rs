@@ -175,10 +175,12 @@ impl Context {
         self.eval_named(source, "<eval>")
     }
 
-    /// Evaluates a script with a file name for compiler diagnostics.
+    /// Evaluates a script with a file name for compiler diagnostics. A compile error
+    /// returns [`Error::Syntax`] whose text ends with the position as `(filename:line:column)`.
+    /// The file name does not appear in thrown errors or `Error.prototype.stack`.
     pub fn eval_named(&mut self, source: &str, filename: &str) -> Result<Value> {
         self.check_execution()?;
-        let module = compile_source(source, filename).map_err(|e| Error::Syntax(e.message))?;
+        let module = compile_source(source, filename).map_err(|e| Error::Syntax(e.to_string()))?;
         self.run_script(module)
     }
 
@@ -361,7 +363,7 @@ mod tests {
         assert_eq!(cx.display(&n)?, "1");
 
         let start = cx.eval("() => { queueMicrotask(() => { n++ }); return () => n }")?;
-        cx.heap.gc_threshold = 1;
+        cx.heap.set_gc_threshold(1);
         let read = cx.call(&start, &[])?;
         let n = cx.call(&read, &[])?;
         assert_eq!(cx.display(&n)?, "2");
@@ -458,7 +460,7 @@ mod tests {
         let object = cx.eval("({ n: 42 })")?;
         let copy = object.clone();
         drop(object);
-        cx.heap.gc_threshold = 1;
+        cx.heap.set_gc_threshold(1);
         let read = cx.eval("o => { for (let i = 0; i < 64; ++i) ({}); return o.n }")?;
         let result = cx.call(&read, std::slice::from_ref(&copy))?;
         assert!(cx.heap.gc_collections > 0);
@@ -857,6 +859,78 @@ mod tests {
         drop(cx);
         assert!(weak.upgrade().is_none());
         drop(pending);
+        Ok(())
+    }
+
+    #[test]
+    fn host_function_properties() -> Result<()> {
+        fn show(cx: &mut Context, source: &str) -> Result<String> {
+            let value = cx.eval(source)?;
+            cx.display(&value)
+        }
+
+        let mut cx = context();
+        cx.register("double", |n: i32| n * 2)?;
+        cx.register("add", |a: i32, b: i32| a + b)?;
+        cx.register_async("doubleAsync", |n: i32| async move { n * 2 })?;
+
+        for (name, length) in [("double", 1), ("add", 2), ("doubleAsync", 1)] {
+            let source = format!(
+                "JSON.stringify([Object.getOwnPropertyDescriptor({name}, 'name'), Object.getOwnPropertyDescriptor({name}, 'length')])"
+            );
+            let expected = format!(
+                r#"[{{"value":"{name}","writable":false,"enumerable":false,"configurable":true}},{{"value":{length},"writable":false,"enumerable":false,"configurable":true}}]"#
+            );
+            assert_eq!(show(&mut cx, &source)?, expected);
+        }
+
+        assert_eq!(show(&mut cx, "Object.keys(double).length")?, "0");
+        assert_eq!(show(&mut cx, "Object.keys({...double}).length")?, "0");
+        assert_eq!(
+            show(
+                &mut cx,
+                "var keys = []; for (var k in add) keys.push(k); keys.length"
+            )?,
+            "0"
+        );
+        assert_eq!(show(&mut cx, "double.length = 99; double.length")?, "1");
+        assert_eq!(
+            show(&mut cx, "double.name = 'other'; double.name")?,
+            "double"
+        );
+        let strict =
+            "'use strict'; try { double.length = 99; 'no throw' } catch (e) { e.constructor.name }";
+        assert_eq!(show(&mut cx, strict)?, "TypeError");
+
+        let source = "Object.defineProperty(double, 'name', { value: 'renamed' }); delete double.length; double.name + double.hasOwnProperty('length')";
+        assert_eq!(show(&mut cx, source)?, "renamedfalse");
+        assert_eq!(show(&mut cx, "add(20, 22)")?, "42");
+        Ok(())
+    }
+
+    #[test]
+    fn named_diagnostics() -> Result<()> {
+        fn syntax_error(cx: &mut Context, source: &str, filename: &str) -> String {
+            match cx.eval_named(source, filename) {
+                Err(Error::Syntax(text)) => text,
+                _ => panic!("expected a syntax error"),
+            }
+        }
+
+        let mut cx = context();
+        let a = syntax_error(&mut cx, "let = ;", "a.js");
+        let b = syntax_error(&mut cx, "let = ;", "b.js");
+        assert!(a.contains("a.js") && b.contains("b.js") && a != b);
+
+        let text = syntax_error(&mut cx, "\n\nlet = ;", "bad.js");
+        assert!(text.ends_with("(bad.js:3:7)"));
+
+        let text = syntax_error(&mut cx, "\r\n'é😀'; let = ;", "bad.js");
+        assert!(text.ends_with("(bad.js:2:14)"));
+
+        assert!(matches!(cx.eval("let = ;"), Err(Error::Syntax(text)) if text.contains("<eval>")));
+        let sum = cx.eval("1 + 1")?;
+        assert_eq!(cx.display(&sum)?, "2");
         Ok(())
     }
 

@@ -373,7 +373,7 @@ mod tests {
         let ops = pending(&mut run);
         assert_eq!(ops.len(), 2);
         assert_eq!(pending(&mut run), ops);
-        run.heap.gc_threshold = 1;
+        run.heap.set_gc_threshold(1);
         run.vm.maybe_gc(&mut run.heap);
         run.complete(ops[1].id, Ok(json!(2))).unwrap();
         assert_eq!(pending(&mut run), ops[..1]);
