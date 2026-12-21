@@ -11,7 +11,7 @@ use sje_compiler::{
     compile_direct_eval_source, compile_module_source, compile_source,
 };
 use sje_runtime::{
-    AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
+    AsyncGenRequest, DynamicImport, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
     GeneratorStatus, GlobalDeclarationNames, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker,
     JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction, PropKey,
     PropKind, ShapeIc, UpvalueId,
@@ -1922,7 +1922,9 @@ impl Vm {
     /// Repeated imports share the module cache. The caller drives microtasks.
     pub fn import_module(&mut self, heap: &mut Heap, spec: &str) -> JsResult<ObjId> {
         heap.check_execution()?;
-        self.load_module(heap, spec, false).map(|(_, ns)| ns)
+        let referrer = self.current_module_key().map(str::to_owned);
+        self.load_module(heap, spec, referrer.as_deref(), false)
+            .map(|(_, ns)| ns)
     }
 
     /// Loads, links, and starts to evaluate the module that `spec` names. Returns its key and
@@ -1931,9 +1933,10 @@ impl Vm {
         &mut self,
         heap: &mut Heap,
         spec: &str,
+        referrer: Option<&str>,
         is_json: bool,
     ) -> JsResult<(String, ObjId)> {
-        let (key, ns) = self.load_and_link_module(heap, spec, is_json)?;
+        let (key, ns) = self.load_and_link_module(heap, spec, referrer, is_json)?;
         self.evaluate_module_by_key(heap, &key)?;
         Ok((key, ns))
     }
@@ -1985,9 +1988,10 @@ impl Vm {
         &mut self,
         heap: &mut Heap,
         spec: &str,
+        referrer: Option<&str>,
         is_json: bool,
     ) -> JsResult<(ObjId, Vec<String>)> {
-        let (key, _) = self.load_and_link_module(heap, spec, is_json)?;
+        let (key, _) = self.load_and_link_module(heap, spec, referrer, is_json)?;
         let mut gathered = Vec::new();
         self.gather_async_deps(&key, &mut Vec::new(), &mut gathered);
         for module in &gathered {
@@ -2005,9 +2009,10 @@ impl Vm {
         &mut self,
         heap: &mut Heap,
         spec: &str,
+        referrer: Option<&str>,
         is_json: bool,
     ) -> JsResult<(String, ObjId)> {
-        let key = self.resolve_module_key(spec, self.current_module_key())?;
+        let key = self.resolve_module_key(spec, referrer)?;
         if let Some(&ns) = self.module_cache.get(&key) {
             return Ok((key, ns));
         }
@@ -6551,15 +6556,20 @@ impl Vm {
                     .map(|spec_sid| heap.get_str(spec_sid).to_owned());
                 let pid = heap.alloc_promise();
                 self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
-                let outcome = spec_res.and_then(|spec| {
-                    if is_defer {
-                        self.load_module_deferred(heap, &spec, is_json)
-                    } else {
-                        let (key, ns) = self.load_module(heap, &spec, is_json)?;
-                        Ok((ns, vec![key]))
+                // The host loads the module later, relative to the module that called `import()`.
+                match spec_res {
+                    Ok(specifier) => heap.enqueue_dynamic_import(DynamicImport {
+                        promise: pid,
+                        specifier,
+                        referrer: self.current_module_key().map(str::to_owned),
+                        is_json,
+                        is_defer,
+                    }),
+                    Err(err) => {
+                        let reason = error_to_js_value(heap, err);
+                        heap.reject_promise(pid, reason);
                     }
-                });
-                self.settle_import(heap, pid, outcome);
+                }
                 Ok(None)
             }
             Instr::DynamicImportSource { dst, spec, .. } => {
@@ -7347,6 +7357,18 @@ impl JsInvoker for Vm {
         } else {
             self.drive_async_frame(heap, gen_obj, promise_id, Some((val, is_throw)))
         }
+    }
+
+    fn run_dynamic_import(&mut self, heap: &mut Heap, import: DynamicImport) -> JsResult<()> {
+        let referrer = import.referrer.as_deref();
+        let outcome = if import.is_defer {
+            self.load_module_deferred(heap, &import.specifier, referrer, import.is_json)
+        } else {
+            self.load_module(heap, &import.specifier, referrer, import.is_json)
+                .map(|(key, ns)| (ns, vec![key]))
+        };
+        self.settle_import(heap, import.promise, outcome);
+        Ok(())
     }
 
     fn finish_async_module(

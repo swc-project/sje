@@ -8509,6 +8509,58 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_import_timing() {
+        let a = ("a.mjs", "console.log('a body');");
+
+        let out = run_esm(
+            "console.log('start'); const p = import('./a.mjs'); console.log('after'); Promise.resolve().then(() => console.log('microtask')); p.then(() => console.log('resolved')); console.log('end');",
+            &[a],
+        );
+        assert_eq!(out, "start\nafter\nend\nmicrotask\na body\nresolved");
+
+        let out = run_esm(
+            "import('./b.mjs'); globalThis.flag = 'set'; console.log('end');",
+            &[("b.mjs", "console.log('b sees', globalThis.flag);")],
+        );
+        assert_eq!(out, "end\nb sees set");
+
+        let out = run_esm(
+            "console.log('start'); import('./t.mjs').catch(e => console.log('caught', e.message)); console.log('end');",
+            &[("t.mjs", "console.log('body'); throw new Error('boom');")],
+        );
+        assert_eq!(out, "start\nend\nbody\ncaught boom");
+
+        let out = run_esm(
+            "import('./missing.mjs').catch(() => console.log('rejected')); console.log('sync');",
+            &[],
+        );
+        assert_eq!(out, "sync\nrejected");
+
+        let out = run_esm(
+            "import './d.mjs'; import('./d.mjs').then(ns => console.log(ns.x));",
+            &[("d.mjs", "console.log('d'); export const x = 1;")],
+        );
+        assert_eq!(out, "d\n1");
+
+        let out = run_esm(
+            "const p = import.defer('./d.mjs'); console.log('sync'); p.then(ns => console.log(ns.x));",
+            &[("d.mjs", "console.log('d'); export const x = 1;")],
+        );
+        assert_eq!(out, "sync\nd\n1");
+
+        let src = "console.log('start'); const p = import('./a.mjs'); console.log('after'); Promise.resolve().then(() => console.log('microtask')); p.then(() => console.log('resolved'));";
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(compile_source(src, "script.js").unwrap(), &mut heap);
+        vm.register_virtual_module("./a.mjs", "console.log('a body');");
+        vm.run(&mut heap).unwrap();
+        assert_eq!(
+            heap.captured_output().join("\n"),
+            "start\nafter\nmicrotask\na body\nresolved"
+        );
+    }
+
+    #[test]
     fn es_modules() {
         let out = run_esm(
             "import def, { a, b as renamed } from './math.mjs'; import * as ns from './math.mjs'; export default [def, a, renamed, ns.a, Object.prototype.toString.call(ns)].join(',');",

@@ -436,6 +436,21 @@ pub enum ExoticObject {
     MappedArguments(Box<crate::arguments::MappedArgumentsState>),
 }
 
+/// A dynamic `import()` whose module the host loads, links, and evaluates once the
+/// microtask queue is empty, as the completion of an asynchronous host load does.
+#[derive(Clone, Debug)]
+pub struct DynamicImport {
+    /// The promise that `import()` returned.
+    pub promise: ObjId,
+    pub specifier: String,
+    /// The key of the module or script that called `import()`, which resolves `specifier`.
+    pub referrer: Option<String>,
+    /// Whether the import has the attribute `type: "json"`.
+    pub is_json: bool,
+    /// Whether the import is `import.defer()`.
+    pub is_defer: bool,
+}
+
 /// FIFO microtask job executed during `Heap::drain_microtasks`.
 #[derive(Clone, Debug)]
 pub enum Microtask {
