@@ -246,6 +246,34 @@ mod tests {
     }
 
     #[test]
+    fn microtask_exceptions() {
+        fn run(src: &str) -> (bool, Vec<String>) {
+            let module = compile_source(src, "test.js").unwrap();
+            let mut heap = Heap::new();
+            heap.enable_output_capture();
+            let mut vm = Vm::new(module, &mut heap);
+            let failed = vm.run(&mut heap).is_err();
+            (failed, heap.captured_output().to_vec())
+        }
+
+        let (failed, output) = run(
+            "queueMicrotask(() => { throw new Error('boom') }); queueMicrotask(() => console.log('later'))",
+        );
+        assert!(failed);
+        assert!(output.is_empty());
+
+        let (failed, output) =
+            run("queueMicrotask(() => { try { throw 1 } catch (e) { console.log('caught') } })");
+        assert!(!failed);
+        assert_eq!(output, ["caught"]);
+
+        let (failed, output) =
+            run("Promise.resolve({ then() { throw 1 } }).catch(() => console.log('rejected'))");
+        assert!(!failed);
+        assert_eq!(output, ["rejected"]);
+    }
+
+    #[test]
     fn heap_budget() {
         let limits = ExecutionLimits {
             heap_bytes: Some(4096),

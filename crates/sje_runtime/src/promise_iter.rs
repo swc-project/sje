@@ -486,12 +486,14 @@ impl Heap {
                 args,
             } => {
                 // For thenable calls (`then(resolve, reject)`), synchronous throw rejects via args[1].
-                if let Err(e) = invoker.invoke(self, callee, this_val, &args)
-                    && args.len() >= 2
-                    && self.is_callable_val(args[1])
-                {
-                    let ev = error_to_js_value(self, e);
-                    let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
+                // Any other throw, such as that of a `queueMicrotask` callback, is uncaught.
+                match invoker.invoke(self, callee, this_val, &args) {
+                    Err(e) if args.len() >= 2 && self.is_callable_val(args[1]) => {
+                        let ev = error_to_js_value(self, e);
+                        let _ = invoker.invoke(self, args[1], JsValue::UNDEFINED, &[ev]);
+                    }
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
                 }
             }
             Microtask::ResolveThenable {
