@@ -492,16 +492,6 @@ impl JsString {
         debug_assert!(chunk_id <= STR_CHUNK_MASK);
         self.meta = (self.meta & !STR_CHUNK_MASK) | chunk_id;
     }
-
-    /// Length in UTF-16 code units per ECMAScript semantics.
-    #[inline]
-    pub fn utf16_len(&self) -> usize {
-        if self.is_ascii() {
-            self.len as usize
-        } else {
-            self.as_str().encode_utf16().count()
-        }
-    }
 }
 
 /// Copies `len` bytes from `src` to `dst` inline without calling libc `memcpy`
@@ -1760,6 +1750,8 @@ pub struct Heap {
     pub(crate) strings: Vec<Option<JsString>>,
     string_arena: StringArena,
     shared_strings: crate::shared_string::SharedStringBufs,
+    /// Position tables for the UTF-16 indices of long non-ASCII strings.
+    pub(crate) utf16_index: crate::utf16_index::Utf16IndexCache,
     intern_map: FxHashMap<String, StrId>,
     free_strings: Vec<u32>,
     /// Exact code units for strings with unpaired surrogates. Their UTF-8
@@ -2100,6 +2092,7 @@ impl Heap {
             strings,
             string_arena: StringArena::new(),
             shared_strings: crate::shared_string::SharedStringBufs::default(),
+            utf16_index: crate::utf16_index::Utf16IndexCache::default(),
             intern_map,
             free_strings: Vec::new(),
             unpaired_strings: FxHashMap::default(),
@@ -6837,6 +6830,7 @@ impl Heap {
             self.string_arena.reclaim_and_compact(&mut self.strings);
         }
         self.regexp_input_cache.invalidate_dead(&self.strings);
+        self.utf16_index.retain_live(&self.strings);
         for (i, slot) in self.bigints.iter_mut().enumerate() {
             if slot.is_some() && !marked.bigints.contains(&(i as u32)) {
                 *slot = None;

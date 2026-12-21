@@ -26,6 +26,7 @@ pub mod shape;
 mod shared_string;
 mod string_proto;
 pub mod temporal;
+mod utf16_index;
 pub mod weak;
 pub mod wrapper;
 
@@ -2172,5 +2173,48 @@ mod tests {
 
         heap.collect_garbage(&[]);
         assert_eq!(heap.shared_string_buffers(), 0);
+    }
+
+    #[test]
+    fn utf16_index_lookups() {
+        let mut heap = Heap::new();
+        let text = format!("é{}😀{}", "a".repeat(500), "한".repeat(500));
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let sid = heap.alloc_string(text);
+        assert_eq!(heap.string_utf16_len(sid), units.len());
+        assert_eq!(heap.string_code_unit_at(sid, 128), Some(units[128]));
+        assert_eq!(heap.string_code_unit_at(sid, 501), Some(units[501]));
+        assert_eq!(heap.string_code_unit_at(sid, 502), Some(units[502]));
+        assert_eq!(heap.string_code_unit_at(sid, units.len()), None);
+        assert_eq!(heap.string_utf16_to_byte(sid, 501), (502, false));
+        assert_eq!(heap.string_utf16_to_byte(sid, 502), (502, true));
+        assert_eq!(heap.string_utf16_to_byte(sid, 503), (506, false));
+        assert_eq!(
+            heap.string_utf16_to_byte(sid, units.len() + 9),
+            (heap.get_string(sid).len(), false)
+        );
+        assert_eq!(heap.string_byte_to_utf16(sid, 506), 503);
+        assert_eq!(
+            heap.string_byte_to_utf16(sid, heap.get_string(sid).len()),
+            units.len()
+        );
+    }
+
+    #[test]
+    fn utf16_index_cache_replacement() {
+        let mut heap = Heap::new();
+        let ids: Vec<_> = (0..12)
+            .map(|i| heap.alloc_string(format!("é{}", "a".repeat(400 + i))))
+            .collect();
+        for (i, &sid) in ids.iter().enumerate() {
+            assert_eq!(heap.string_utf16_len(sid), 401 + i);
+        }
+        assert_eq!(heap.string_utf16_len(ids[0]), 401);
+
+        let first = heap.alloc_string(format!("é{}", "a".repeat(400)));
+        assert_eq!(heap.string_utf16_len(first), 401);
+        heap.collect_garbage(&[]);
+        let second = heap.alloc_string(format!("éé{}", "a".repeat(398)));
+        assert_eq!(heap.string_utf16_len(second), 400);
     }
 }

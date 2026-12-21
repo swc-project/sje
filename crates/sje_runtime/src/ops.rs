@@ -1815,7 +1815,7 @@ impl Heap {
 
         if let Some(sid) = target.as_str_id() {
             if key == self.well_known.length {
-                let len = self.get_string(sid).utf16_len();
+                let len = self.string_utf16_len(sid);
                 return Ok(from_usize_len(len));
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
@@ -2462,7 +2462,7 @@ impl Heap {
             if let PropKey::Str(key) = pkey
                 && (key == self.well_known.length
                     || crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
-                        .is_some_and(|idx| idx < self.get_string(sid).utf16_len()))
+                        .is_some_and(|idx| idx < self.string_utf16_len(sid)))
             {
                 // The `length` and index properties of a string are not writable.
                 return Ok(false);
@@ -3179,7 +3179,7 @@ impl Heap {
             // The `length` and index properties of a string are not configurable.
             return key_id != self.well_known.length
                 && !crate::proxy_reflect::parse_canonical_array_index(self.get_str(key_id))
-                    .is_some_and(|idx| idx < self.get_string(sid).utf16_len());
+                    .is_some_and(|idx| idx < self.string_utf16_len(sid));
         }
         true
     }
@@ -3364,7 +3364,7 @@ impl Heap {
         }
         let unit = match self.unpaired_units(sid) {
             Some(units) => units.get(idx).copied(),
-            None => s.as_str().encode_utf16().nth(idx),
+            None => self.string_code_unit_at(sid, idx),
         };
         match unit {
             Some(u) => JsValue::from_str_id(self.alloc_utf16(&[u])),

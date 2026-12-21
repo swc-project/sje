@@ -12604,6 +12604,72 @@ mod tests {
     }
 
     #[test]
+    fn string_non_ascii_index_loops() {
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(100000); var x = 0; for (var i = 0; i < s.length; i++) x += s.charCodeAt(i); x",
+        );
+        assert_eq!(out, "9700233");
+
+        let out = run_js(
+            "var s = '한국어 '.repeat(50000); var c = 0; for (var i = 0; i < s.length; i++) if (s[i] === ' ') c++; c + ',' + s.length",
+        );
+        assert_eq!(out, "50000,200000");
+
+        let out = run_js(
+            "var s = '😀a'.repeat(20000); var x = 0; for (var i = 0; i < s.length; i++) x += s.charCodeAt(i) + s.codePointAt(i); x",
+        );
+        assert_eq!(out, "5954540000");
+
+        let out = run_js(
+            "var s = 'é' + 'abcdefghij'.repeat(10000); var x = 0; for (var i = 0; i < s.length; i++) x += s.slice(i, i + 1).length + s.substring(i, i + 1).length + s.charAt(i).length + s.at(i).length; x",
+        );
+        assert_eq!(out, "400004");
+
+        let out = run_js(
+            "var s = 'é' + 'abcdefghij'.repeat(10000); var x = 0; for (var i = 0; i < s.length; i++) x += s.indexOf('a', i); x",
+        );
+        assert_eq!(out, "4999599983");
+
+        let out = run_js(
+            "var s = 'é' + 'abcdefghij'.repeat(10000); var x = 0; for (var i = 0; i < s.length; i++) if (s.startsWith('a', i)) x++; x",
+        );
+        assert_eq!(out, "10000");
+    }
+
+    #[test]
+    fn string_non_ascii_index_positions() {
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.length + ',' + s.indexOf('😀') + ',' + s.lastIndexOf('b') + ',' + s.indexOf('b', 1002)",
+        );
+        assert_eq!(out, "2003,1001,2002,1003");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.charCodeAt(1001) + ',' + s.charCodeAt(1002) + ',' + s.codePointAt(1001) + ',' + s.codePointAt(1002)",
+        );
+        assert_eq!(out, "55357,56832,128512,56832");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.slice(1001, 1003) === '😀' && s.slice(1002, 1004).length === 2 && s.slice(1000, 1002).length === 2",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000) + '😀' + 'b'.repeat(1000); s.startsWith('😀', 1001) + ',' + s.startsWith('b', 1003) + ',' + s.endsWith('😀', 1003) + ',' + s.includes('😀b')",
+        );
+        assert_eq!(out, "true,true,true,true");
+
+        let out = run_js(
+            "var s = 'é' + 'a'.repeat(1000); s.charCodeAt(1001) + ',' + s[1001] + ',' + s.at(-1)",
+        );
+        assert_eq!(out, "NaN,undefined,a");
+
+        let out = run_js(
+            "var s = '한'.repeat(5000); var t = s + 'x'; s.length + ',' + t.length + ',' + s.charCodeAt(4999) + ',' + t.charAt(5000)",
+        );
+        assert_eq!(out, "5000,5001,54620,x");
+    }
+
+    #[test]
     fn string_prototype_whitespace_and_locale() {
         let out = run_js("'\\uFEFF a \\u3000'.trim()");
         assert_eq!(out, "a");

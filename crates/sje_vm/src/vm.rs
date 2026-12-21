@@ -3879,7 +3879,7 @@ impl Vm {
                                     from_usize_len(heap.get_array(aid).elements.len());
                             } else if let Some(sid) = target.as_str_id() {
                                 regs[instr.a() as usize] =
-                                    from_usize_len(heap.get_string(sid).utf16_len());
+                                    from_usize_len(heap.string_utf16_len(sid));
                             } else if let Some(oid) = target.as_obj_id() {
                                 debug_assert!(
                                     (instr.d() as usize) < prepared.vm_ics[proto_id].len()
