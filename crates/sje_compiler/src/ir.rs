@@ -596,6 +596,18 @@ pub enum Instr {
         objs: u16,
         count: u16,
     } = 94,
+    /// `dst` = the record of the resource of a `using` (or `await using`) declaration whose
+    /// value is `src`: checks the value, reads its dispose method once
+    /// (ECMA-262 `AddDisposableResource`), and throws a `TypeError` when the value is not
+    /// disposable. `dst` is `undefined` for a `null` or `undefined` value.
+    AddDisposable {
+        dst: u16,
+        src: u16,
+        is_async: bool,
+    } = 122,
+    /// Disposes the resource of the record in `reg`. It calls the dispose method that
+    /// `AddDisposable` read. When `is_async` is true, it also awaits the result like `Await`,
+    /// which writes the result to `reg`.
     Dispose {
         reg: u16,
         is_async: bool,

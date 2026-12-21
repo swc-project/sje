@@ -3912,12 +3912,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().scope_depth += 1;
     }
 
-    fn register_using_resource(&mut self, reg: u16, is_async: bool) {
+    /// Registers the value in `value_reg` as a resource of the `using` scope. The
+    /// declaration checks the value and reads its dispose method at this point, and the
+    /// disposal of the scope calls that method.
+    fn register_using_resource(&mut self, value_reg: u16, is_async: bool) {
         if is_async && self.is_module && self.cur().is_top_level {
             // An `await using` declaration in the module body is a top-level `await`, also
             // when the module scope emits no disposal for it.
             self.cold_mut().module_record.has_top_level_await = true;
         }
+        let reg = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::AddDisposable {
+            dst: reg,
+            src: value_reg,
+            is_async,
+        });
         let depth = self.cur().scope_depth;
         let start_pc = self.cur().current_pc();
         let cold = self.cur_mut().cold_mut();

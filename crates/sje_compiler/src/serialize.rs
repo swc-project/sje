@@ -15,7 +15,7 @@ use crate::ir::{
 };
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -855,7 +855,7 @@ fn decode_function_tables_and_code_len(
 }
 
 /// Number of dense wire opcodes (`0..OPCODE_COUNT`).
-const OPCODE_COUNT: usize = 122;
+const OPCODE_COUNT: usize = 123;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
@@ -950,7 +950,7 @@ macro_rules! dispatch_op_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 122 | 240 => $rare,
             _ => $invalid,
         }
     };
@@ -997,7 +997,7 @@ macro_rules! dispatch_le_decode_shape {
             58 => $get_prop,
             59 => $set_prop,
             67 => $call_method,
-            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 240 => $rare,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 122 | 240 => $rare,
             _ => $invalid,
         }
     }};
@@ -1446,6 +1446,7 @@ const _: () = {
                 count,
             } => check_u16_u32_u16x2(&instr, 94, dst, name, objs, count),
             Instr::Dispose { .. } => check_rare(instr, 95),
+            Instr::AddDisposable { .. } => check_rare(instr, 122),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
             Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
@@ -1894,6 +1895,11 @@ const _: () = {
         },
         Instr::CoerceThis,
         Instr::ToNumeric { dst: 0, src: 0 },
+        Instr::AddDisposable {
+            dst: 0,
+            src: 0,
+            is_async: false,
+        },
     ];
     const HIGH_SAMPLES: [Instr; HIGH_OPCODES.len()] = [
         Instr::DeclareGlobals { decls: 0 },
@@ -2300,6 +2306,18 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
                 );
                 6
             }
+            Instr::AddDisposable {
+                dst: a,
+                src,
+                is_async,
+            } => {
+                write_le_u64(
+                    dst,
+                    0,
+                    122u64 | ((a as u64) << 8) | ((src as u64) << 24) | (u64::from(is_async) << 40),
+                );
+                6
+            }
             Instr::NewRegExp {
                 dst: a,
                 pattern,
@@ -2588,6 +2606,14 @@ unsafe fn decode_rare_instr_into(
         ),
         98 => (
             Instr::GetIterator {
+                dst: read_u16_at(buf, 1),
+                src: read_u16_at(buf, 3),
+                is_async: buf[5] != 0,
+            },
+            nz!(6),
+        ),
+        122 => (
+            Instr::AddDisposable {
                 dst: read_u16_at(buf, 1),
                 src: read_u16_at(buf, 3),
                 is_async: buf[5] != 0,
@@ -5467,8 +5493,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x04\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(4)), true));
+        let res = decode_rejection(b"SJEC\x05\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(5)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
@@ -5508,17 +5534,17 @@ mod tests {
         assert_eq!(res, (Err(DecodeErr::Eof), true));
 
         // Unknown opcodes in tail (<8B, 8..16B), fast path (>=17B), and mid-stream
-        let res = decode_rejection(&module_with_single_function_code(1, &[122]));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(122)), true));
+        let res = decode_rejection(&module_with_single_function_code(1, &[123]));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(123)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[254]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(254)), true));
 
         let res = decode_rejection(&module_with_single_function_code(
             1,
-            &[123, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[124, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         ));
-        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(123)), true));
+        assert_eq!(res, (Err(DecodeErr::UnknownOpcode(124)), true));
 
         let res = decode_rejection(&module_with_single_function_code(1, &[255; 20]));
         assert_eq!(res, (Err(DecodeErr::UnknownOpcode(255)), true));
@@ -6549,9 +6575,9 @@ mod tests {
         let mut empty_cur = Reader { rest: &[] };
         assert_eq!(decode_code(&mut empty_cur, 1), Err(DecodeErr::Eof));
 
-        assert_unknown_opcode_boundaries(122);
-
         assert_unknown_opcode_boundaries(123);
+
+        assert_unknown_opcode_boundaries(124);
 
         assert_unknown_opcode_boundaries(201);
 

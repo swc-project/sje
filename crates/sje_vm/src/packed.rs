@@ -1528,6 +1528,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Return { val: src }
         | Instr::Throw { val: src }
         | Instr::GetIterator { src, .. }
+        | Instr::AddDisposable { src, .. }
         | Instr::IterStep { iter: src, .. }
         | Instr::IterClose { iter: src }
         | Instr::Yield { val: src, .. }
@@ -1837,6 +1838,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::Construct { dst, .. }
         | Instr::ConstructSpread { dst, .. }
         | Instr::GetIterator { dst, .. }
+        | Instr::AddDisposable { dst, .. }
         | Instr::Yield { dst, .. }
         | Instr::Await { dst, .. }
         | Instr::NewRegExp { dst, .. }
