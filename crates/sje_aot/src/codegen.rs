@@ -129,6 +129,8 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::In { .. }
             | Instr::InstanceOf { .. }
             | Instr::ArraySpread { .. }
+            // Copying the source properties runs its getters and `Proxy` traps.
+            | Instr::ObjectSpread { .. }
             | Instr::GetProp { .. }
             | Instr::SetProp { .. }
             | Instr::GetElem { .. }
@@ -10378,6 +10380,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::ObjectSpread)?;
                 let o = b.use_var(vars[obj as usize]);
                 let s = b.use_var(vars[src as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, o, s]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
