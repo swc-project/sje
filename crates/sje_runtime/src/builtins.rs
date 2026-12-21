@@ -2650,6 +2650,10 @@ fn array_join(
                 (js_str.as_str(), js_str.is_ascii())
             }
         };
+        // A string with an unpaired surrogate needs its exact UTF-16 units, which only
+        // the general path keeps.
+        let sep_unpaired =
+            matches!(sep, JoinSep::Str(sid) if !sep_is_ascii && heap.unpaired_units(sid).is_some());
         let strings = &heap.strings;
         let elems = &heap.get_array(aid).elements;
         if elems.len() >= len {
@@ -2662,10 +2666,17 @@ fn array_join(
             };
             let mut all_strings = true;
             let mut has_other = false;
-            let mut fast_ok = true;
+            let mut fast_ok = !sep_unpaired;
             for &el in slice {
+                if !fast_ok {
+                    break;
+                }
                 if let Some(sid) = el.as_str_id() {
                     let js_str = strings[sid.index()].as_ref().expect("valid StrId");
+                    if !js_str.is_ascii() && heap.unpaired_units(sid).is_some() {
+                        fast_ok = false;
+                        break;
+                    }
                     let (next, ovf) = total_len.overflowing_add(js_str.len());
                     total_len = next;
                     len_overflow |= ovf;
@@ -2838,18 +2849,18 @@ fn array_join(
         }
     }
 
-    let sep_owned = match sep {
-        JoinSep::Comma => ",".to_owned(),
-        JoinSep::Str(sid) => heap.get_str(sid).to_owned(),
+    let sep_sid = match sep {
+        JoinSep::Comma => None,
+        JoinSep::Str(sid) => Some(sid),
     };
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(this_val);
     heap.active_array_joins.push(this_val);
-    let res = (|| -> JsResult<String> {
-        let mut out = String::new();
+    let res = (|| -> JsResult<array_proto::JoinBuf> {
+        let mut out = array_proto::JoinBuf::default();
         for idx in 0..len {
             if idx > 0 {
-                out.push_str(&sep_owned);
+                out.push_sep(heap, sep_sid);
             }
             if out.len() > crate::heap::MAX_STRING_BYTES {
                 return Err(JsError::range_error("Invalid string length"));
@@ -2862,7 +2873,7 @@ fn array_join(
                 let sid_res = heap.to_string_checked(invoker, el);
                 heap.truncate_temp_roots(el_mark);
                 let sid = sid_res?;
-                out.push_str(heap.get_str(sid));
+                out.push(heap, sid);
             }
         }
         if out.len() > crate::heap::MAX_STRING_BYTES {
@@ -2872,7 +2883,8 @@ fn array_join(
     })();
     heap.active_array_joins.pop();
     heap.truncate_temp_roots(root_mark);
-    Ok(JsValue::from_str_id(heap.alloc_string(res?)))
+    let out = res?.finish(heap);
+    Ok(JsValue::from_str_id(out))
 }
 
 fn array_reverse(

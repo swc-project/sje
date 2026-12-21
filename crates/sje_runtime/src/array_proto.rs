@@ -2007,6 +2007,60 @@ pub(crate) fn to_sorted(
 // String conversion
 // ============================================================================
 
+/// The result of a `join`, which keeps the exact UTF-16 units when a piece has
+/// an unpaired surrogate, because the UTF-8 form of such a piece is lossy.
+#[derive(Default)]
+pub(crate) struct JoinBuf {
+    out: String,
+    units: Option<Vec<u16>>,
+}
+
+impl JoinBuf {
+    pub(crate) fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Appends the string `sid`.
+    pub(crate) fn push(&mut self, heap: &Heap, sid: StrId) {
+        let unpaired = if heap.get_string(sid).is_ascii() {
+            None
+        } else {
+            heap.unpaired_units(sid)
+        };
+        if unpaired.is_some() && self.units.is_none() {
+            self.units = Some(self.out.encode_utf16().collect());
+        }
+        let s = heap.get_str(sid);
+        if let Some(units) = &mut self.units {
+            match unpaired {
+                Some(exact) => units.extend_from_slice(exact),
+                None => units.extend(s.encode_utf16()),
+            }
+        }
+        self.out.push_str(s);
+    }
+
+    /// Appends the separator `sep`, or a comma when it is `None`.
+    pub(crate) fn push_sep(&mut self, heap: &Heap, sep: Option<StrId>) {
+        match sep {
+            Some(sid) => self.push(heap, sid),
+            None => {
+                self.out.push(',');
+                if let Some(units) = &mut self.units {
+                    units.push(u16::from(b','));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(self, heap: &mut Heap) -> StrId {
+        match self.units {
+            Some(units) => heap.alloc_utf16(&units),
+            None => heap.alloc_string(self.out),
+        }
+    }
+}
+
 /// `Array.prototype.join`.
 pub(crate) fn join(
     heap: &mut Heap,
@@ -2017,17 +2071,16 @@ pub(crate) fn join(
     with_object(heap, inv, this, |heap, inv, o| {
         let len = length_of_array_like(heap, inv, o)?;
         let sep_val = arg(args, 0);
-        let sep = if sep_val.is_undefined() {
-            ",".to_owned()
+        let sep_sid = if sep_val.is_undefined() {
+            None
         } else {
-            let sid = heap.to_string_checked(inv, sep_val)?;
-            heap.get_str(sid).to_owned()
+            Some(heap.to_string_checked(inv, sep_val)?)
         };
         let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
-            let mut out = String::new();
+            let mut out = JoinBuf::default();
             for k in 0..len {
                 if k > 0 {
-                    out.push_str(&sep);
+                    out.push_sep(heap, sep_sid);
                 }
                 if out.len() > crate::heap::MAX_STRING_BYTES {
                     return Err(JsError::range_error("Invalid string length"));
@@ -2035,18 +2088,18 @@ pub(crate) fn join(
                 let v = get_index(heap, inv, o, k)?;
                 if !v.is_nullish() {
                     let sid = heap.to_string_checked(inv, v)?;
-                    out.push_str(heap.get_str(sid));
+                    out.push(heap, sid);
                 }
             }
             if out.len() > crate::heap::MAX_STRING_BYTES {
                 return Err(JsError::range_error("Invalid string length"));
             }
-            Ok(out)
+            Ok(out.finish(heap))
         })?
         else {
             return Ok(JsValue::from_str_id(heap.well_known.empty));
         };
-        Ok(JsValue::from_str_id(heap.alloc_string(out)))
+        Ok(JsValue::from_str_id(out))
     })
 }
 

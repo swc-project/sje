@@ -13544,6 +13544,32 @@ mod tests {
     }
 
     #[test]
+    fn string_split_join_round_trip() {
+        let out = run_js("'\\u{1F600}'.split('').join('') === '\\u{1F600}'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'a\\uD800b'.split('').join('') === 'a\\uD800b'");
+        assert_eq!(out, "true");
+
+        let out = run_js("'a\\uD800b'.split('').join('-').length");
+        assert_eq!(out, "5");
+
+        let out = run_js("['\\uD800', 'x'].join('\\uDC00').charCodeAt(1)");
+        assert_eq!(out, "56320");
+
+        let out = run_js("['a', 'b'].join('\\uD800').charCodeAt(1)");
+        assert_eq!(out, "55296");
+
+        let out = run_js("var a = '\\uD83D\\uDE00'.split(''); a.push(1); a.join('').length");
+        assert_eq!(out, "3");
+
+        let out = run_js(
+            "Array.prototype.join.call({ length: 2, 0: '\\uD83D', 1: '\\uDE00' }, '') === '\\u{1F600}'",
+        );
+        assert_eq!(out, "true");
+    }
+
+    #[test]
     fn string_length_limit() {
         let setup = "var s = 'x'.repeat(2 ** 29); var n = s.length; function name(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }";
 
