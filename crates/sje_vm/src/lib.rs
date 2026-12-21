@@ -9221,6 +9221,16 @@ mod tests {
         assert_eq!(out, "set");
 
         let out = run_esm(
+            "import './a.mjs'; import './c.mjs';",
+            &[
+                ("a.mjs", "import './b.mjs'; await null; export const x = 1;"),
+                ("b.mjs", "import './a.mjs'; export { x } from './a.mjs';"),
+                ("c.mjs", "import { x } from './b.mjs'; console.log(x);"),
+            ],
+        );
+        assert_eq!(out, "1");
+
+        let out = run_esm(
             "import './a.mjs'; import './b.mjs'; log.push('main'); console.log(log.join());",
             &[
                 (

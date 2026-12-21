@@ -1762,16 +1762,23 @@ impl Vm {
                     }
                 }
             }
-            // A module waits for the dependencies that are still evaluating asynchronously
+            // A module waits for the dependencies that are still evaluating asynchronously,
+            // and for the cycle roots of the dependencies that are evaluated or in a cycle
             // (ECMA-262 InnerModuleEvaluation step 11.d).
-            let pending: Vec<&String> = deps
-                .iter()
-                .filter(|dep| self.async_modules.contains_key(*dep))
-                .collect();
+            let mut pending: Vec<String> = Vec::new();
+            for dep in &deps {
+                for module in std::iter::once(dep.as_str()).chain(self.cycle_root_chain(dep)) {
+                    if self.async_modules.contains_key(module)
+                        && !pending.iter().any(|k| k == module)
+                    {
+                        pending.push(module.to_owned());
+                    }
+                }
+            }
             if has_tla || !pending.is_empty() {
                 self.async_order += 1;
                 for dep in &pending {
-                    if let Some(dep) = self.async_modules.get_mut(*dep) {
+                    if let Some(dep) = self.async_modules.get_mut(dep) {
                         dep.parents.push(key.to_owned());
                     }
                 }
