@@ -7291,6 +7291,41 @@ mod tests {
     }
 
     #[test]
+    fn json_stringify_map_and_set_properties() {
+        let out = run_js("JSON.stringify(new Map([[1, 2]]));");
+        assert_eq!(out, "{}");
+
+        let out = run_js("JSON.stringify(Object.assign(new Set([1]), { y: 2 }));");
+        assert_eq!(out, "{\"y\":2}");
+
+        let out = run_js("class M extends Map { x = 1; } JSON.stringify(new M());");
+        assert_eq!(out, "{\"x\":1}");
+
+        let out =
+            run_js("JSON.stringify({ m: Object.assign(new Map(), { y: 2, z: 3 }) }, ['m', 'y']);");
+        assert_eq!(out, "{\"m\":{\"y\":2}}");
+
+        let out = run_js(
+            "JSON.stringify(Object.assign(new Map(), { y: 2 }), (k, v) => k === 'y' ? 9 : v);",
+        );
+        assert_eq!(out, "{\"y\":9}");
+
+        let out = run_js("JSON.stringify(Object.assign(new Map(), { q: 1 }), null, 2);");
+        assert_eq!(out, "{\n  \"q\": 1\n}");
+
+        let out = run_js(
+            "const s = new Set(); Object.defineProperty(s, 'g', { get() { return 7; }, enumerable: true }); JSON.stringify(s);",
+        );
+        assert_eq!(out, "{\"g\":7}");
+
+        let out = run_js_err_name("const m = new Map(); m.self = m; JSON.stringify(m);");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("const m = new Map(); m.toJSON = () => 5; JSON.stringify(m);");
+        assert_eq!(out, "5");
+    }
+
+    #[test]
     fn json_unicode_escapes() {
         let result = run_js(r"JSON.stringify('😀'.charAt(0))");
         assert_eq!(result, r#""\ud83d""#);

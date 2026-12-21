@@ -839,7 +839,7 @@ impl Heap {
         self.get_closure_mut(fid).name = name;
     }
 
-    fn aux_extra_props(&self, target: JsValue) -> Option<ObjId> {
+    pub(crate) fn aux_extra_props(&self, target: JsValue) -> Option<ObjId> {
         if let Some(mid) = target.as_map_id() {
             return self.get_map(mid).extra_props;
         }
