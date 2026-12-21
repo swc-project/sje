@@ -1314,10 +1314,16 @@ impl Vm {
             return Err(err);
         }
         self.init_module_namespaces(heap, &newly_cached);
-        self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
-        if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(self)?;
-        }
+        // The jobs that the modules queued before the failure still run, as in an ES module
+        // entry point of Node.js, whose evaluation failure is a promise rejection.
+        let evaluated = self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key);
+        let drained = if heap.has_pending_microtask_work() {
+            heap.drain_microtasks(self)
+        } else {
+            Ok(())
+        };
+        evaluated?;
+        drained?;
         // The module stays unevaluated when an `await` in its graph never settles.
         match self.module_states.get(&key) {
             Some(ModuleEvalState::Failed(err)) => Err(err.clone()),

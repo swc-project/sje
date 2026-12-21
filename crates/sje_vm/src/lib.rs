@@ -9809,6 +9809,10 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         let (failed, output) = run_esm_failed("try { await Promise.reject(1); } catch { console.log('caught'); }", &[]);
         assert!(!failed);
         assert_eq!(output, "caught");
+
+        let (failed, output) = run_esm_failed("import './a.mjs'; import './b.mjs';", &[("a.mjs", "await null; console.log('a');"), ("b.mjs", "throw new Error('x');")]);
+        assert!(failed);
+        assert_eq!(output, "a");
     }
 
     #[rustfmt::skip]
