@@ -6787,6 +6787,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.reset_completion();
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
+                // The bindings of the parameter exist before its initializers run, so
+                // a reference in an initializer can use a binding that is not initialized.
+                let init_end = self.ast.span(param.node_id()).end;
+                let mut names = Vec::new();
+                self.collect_pat_idents(param, &mut names);
+                for var in names {
+                    self.predeclare_tdz_binding(var, false, init_end, &[], false);
+                }
                 self.bind_pattern(param, catch_reg, false, true)?;
             }
             self.compile_block_body(catch.body(self.ast).body(self.ast))?;

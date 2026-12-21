@@ -2515,6 +2515,29 @@ mod tests {
         let out = run_js_err("function f() { for (let i = i; ;) break; }\nf()");
         assert_eq!(out, "ReferenceError");
 
+        let out = run_js_err("var a = 42; try { throw {}; } catch ({ a = a }) { a; }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var b = 42; try { throw []; } catch ([a = b, b = 1]) { a; }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err(
+            "function f() { let a = 42; try { throw {}; } catch ({ a = a }) { return a; } }\nf()",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("let a = 42; try { throw { a: 7 }; } catch ({ a = a }) { a; }");
+        assert_eq!(out, "7");
+
+        let out = run_js("var x = 10; try { throw {}; } catch ({ p = x }) { p; }");
+        assert_eq!(out, "10");
+
+        let out = run_js("try { throw [1]; } catch ([a, b = a]) { b; }");
+        assert_eq!(out, "1");
+
+        let out = run_js("try { throw {}; } catch ({ f = () => g, g = 2 }) { f(); }");
+        assert_eq!(out, "2");
+
         let out =
             run_js("function f() { function g() { return x; } let x = 5; return g(); }\nf();");
         assert_eq!(out, "5");
