@@ -1043,6 +1043,61 @@ mod tests {
             "(function (g = () => arguments) { var arguments = []; return g().length; })(undefined, 1)",
         );
         assert_eq!(result, "2");
+
+        let result = run_js("(function () { var arguments; return arguments.length; })(1, 2)");
+        assert_eq!(result, "2");
+
+        let result =
+            run_js("(function () { var arguments = arguments; return arguments.length; })(1, 2)");
+        assert_eq!(result, "2");
+
+        let result = run_js("(function () { var arguments = []; return arguments.length; })(1, 2)");
+        assert_eq!(result, "0");
+
+        let result =
+            run_js("(function () { var arguments; return () => arguments; })(1, 2, 3)().length");
+        assert_eq!(result, "3");
+
+        let result =
+            run_js("(function (a, b) { var arguments; arguments[0] = 99; return a; })(1, 2)");
+        assert_eq!(result, "99");
+
+        let result =
+            run_js("(function (a, ...r) { var arguments; arguments[0] = 99; return a; })(1, 2)");
+        assert_eq!(result, "1");
+
+        let result = run_js("(function (a = 0) { var arguments; return arguments.length; })(1, 2)");
+        assert_eq!(result, "2");
+
+        let result = run_js("(function (arguments) { var arguments; return arguments; })(7)");
+        assert_eq!(result, "7");
+
+        let result = run_js(
+            "(function () { return (() => { var arguments = 3; return arguments; })(); })(1)",
+        );
+        assert_eq!(result, "3");
+
+        let result = run_js("(function () { arguments = 5; return arguments; })(1, 2)");
+        assert_eq!(result, "5");
+
+        let result =
+            run_js("(function () { arguments = 5; return typeof globalThis.arguments; })(1, 2)");
+        assert_eq!(result, "undefined");
+
+        let result = run_js("(function () { arguments++; return arguments; })(1, 2)");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("(function () { arguments += 2; return arguments; })(1, 2)");
+        assert_eq!(result, "[object Arguments]2");
+
+        let result = run_js("(function (a) { a = 9; arguments = 5; return arguments; })(1, 2)");
+        assert_eq!(result, "5");
+
+        let result = run_js("(function () { { arguments = 5; } return arguments; })(1, 2)");
+        assert_eq!(result, "5");
+
+        let result = run_js("(function () { arguments = 5; return () => arguments; })(1, 2)()");
+        assert_eq!(result, "5");
     }
 
     #[test]

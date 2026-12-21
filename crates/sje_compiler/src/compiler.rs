@@ -265,12 +265,15 @@ fn fast_prefilter_script<B>(ast: &Ast<'_, B>) -> Option<usize> {
 }
 
 /// How the code of a function references its implicit `arguments` object.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ArgumentsUse {
-    /// Only the code of the function itself references it.
-    Direct,
+#[derive(Clone, Copy, Default)]
+struct ArgumentsUse {
     /// An arrow function in the function references it.
-    InArrow,
+    in_arrow: bool,
+    /// The code of the function, or an arrow function in it, assigns to the binding.
+    assigned: bool,
+    /// The body declares a `var arguments`, which redeclares the binding without a new
+    /// value.
+    body_var: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -3345,6 +3348,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && !self.known_functions.is_empty()
             && self.known_functions.get_by_name(name).is_some()
         {
+            return Err(CompileFailure::Bail);
+        }
+
+        if self.is_fast() && name == "arguments" && fn_idx > 0 {
+            // An assignment to the arguments binding of a function needs the full path,
+            // which keeps the binding in a local.
             return Err(CompileFailure::Bail);
         }
 
@@ -7048,11 +7057,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().mapped_arguments = true;
             self.cur_mut().param_cells_for_arguments = arguments_use.is_some();
         }
-        let arguments_cell = arguments_use == Some(ArgumentsUse::InArrow);
+        let arguments_cell = arguments_use.is_some_and(|u| u.in_arrow || u.assigned);
         if arguments_cell {
-            // An arrow function uses the arguments object of its enclosing function, so
-            // the function keeps the object in a local cell named `arguments`, which the
-            // arrow function captures. The parameters can contain such an arrow function.
+            // An arrow function uses the arguments object of its enclosing function, and
+            // an assignment to `arguments` replaces the binding, so the function keeps the
+            // object in a local cell named `arguments`, which the arrow function captures.
+            // The parameters can contain such an arrow function.
             let storage = self
                 .cur_mut()
                 .declare_local(Cow::Borrowed("arguments"), true);
@@ -7065,10 +7075,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // environment (ECMA-262 FunctionDeclarationInstantiation step 28). If the body
         // declares `arguments`, hide the binding of the parameters, so that the body
         // declarations create their own binding.
-        let body_arguments = arguments_cell
+        let hide_arguments = arguments_cell
             && (has_rest || !self.has_simple_params(items))
             && self.body_declares_arguments(body.body(self.ast));
-        if body_arguments
+        if hide_arguments
             && let Some(binding) = self
                 .cur_mut()
                 .locals
@@ -7096,7 +7106,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let stmts = body.body(self.ast);
 
         self.hoist_var_declarations(stmts);
-        if body_arguments && let Some(storage) = self.cur().lookup_local("arguments") {
+        if (hide_arguments || arguments_use.is_some_and(|u| u.body_var))
+            && let Some(storage) = self.cur().lookup_local("arguments")
+        {
             // A `var arguments` binding of the body starts with the arguments object.
             self.emit_load_arguments_into(storage);
         }
@@ -7245,27 +7257,34 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         let scope = semantic.scope_of(fn_node)?.index();
         let scopes = self.cold_mut().arguments_fn_scopes.get_or_insert_with(|| {
-            let mut scopes = FxHashMap::default();
+            let mut scopes: FxHashMap<usize, ArgumentsUse> = FxHashMap::default();
             for entry in semantic.iter_references() {
                 let reference = entry.reference;
-                if reference.symbol.is_some() || raw_ast.get_utf8(reference.name) != "arguments" {
+                if raw_ast.get_utf8(reference.name) != "arguments" {
                     continue;
                 }
+                // A reference that resolves to a `var arguments` of a function body uses the
+                // arguments object only as the initial value of that variable.
+                let (start, body_var) = match reference.symbol {
+                    None => (reference.scope, false),
+                    Some(symbol) if semantic.symbol(symbol).flags.is_hoisting_var() => {
+                        (semantic.scope_of_symbol(symbol), true)
+                    }
+                    Some(_) => continue,
+                };
                 // Find the nearest function that has an arguments object. The functions
                 // between the reference and it are arrow functions.
-                let mut cur = reference.scope;
+                let mut cur = start;
                 let mut in_arrow = false;
                 loop {
                     let s = semantic.scope(cur);
                     if s.flags.arguments_barrier {
-                        let use_kind = if in_arrow {
-                            ArgumentsUse::InArrow
-                        } else {
-                            ArgumentsUse::Direct
-                        };
-                        let entry = scopes.entry(cur.index()).or_insert(use_kind);
-                        if in_arrow {
-                            *entry = ArgumentsUse::InArrow;
+                        // The `var arguments` of an arrow function is its own variable.
+                        if !(body_var && in_arrow) {
+                            let entry = scopes.entry(cur.index()).or_default();
+                            entry.in_arrow |= !body_var && in_arrow;
+                            entry.assigned |= !body_var && reference.flags.is_write();
+                            entry.body_var |= body_var;
                         }
                         break;
                     }
