@@ -7480,6 +7480,42 @@ mod tests {
     }
 
     #[test]
+    fn global_lexical_assignment_before_declaration() {
+        let out =
+            run_js("try { y = 5; } catch (e) { console.log(e.name); }\nlet y; console.log(y);");
+        assert_eq!(out, "ReferenceError\nundefined");
+
+        let out = run_js(
+            "try { c = 5; } catch (e) { console.log(e.name); }\nconst c = 1; console.log(c);",
+        );
+        assert_eq!(out, "ReferenceError\n1");
+
+        let out = run_js(
+            "try { K = 5; } catch (e) { console.log(e.name); }\nclass K {} console.log(typeof K);",
+        );
+        assert_eq!(out, "ReferenceError\nfunction");
+
+        let out = run_js(
+            "function set() { l = 7; }\ntry { set(); } catch (e) { console.log(e.name); }\nlet l = 1; console.log(l);",
+        );
+        assert_eq!(out, "ReferenceError\n1");
+
+        let out = run_js(
+            "try { [a] = [1]; } catch (e) { console.log(e.name); }\nlet a = 2; console.log(a);",
+        );
+        assert_eq!(out, "ReferenceError\n2");
+
+        let out = run_js("let a = 1; a = 2; a;");
+        assert_eq!(out, "2");
+
+        let out = run_js("const b = 1; try { b = 2; } catch (e) { console.log(e.name); }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("let { p, q = 3 } = { p: 1 }; console.log(p, q);");
+        assert_eq!(out, "1 3");
+    }
+
+    #[test]
     fn global_object_bindings() {
         fn strict_err(src: &str) -> String {
             run_js(&format!(

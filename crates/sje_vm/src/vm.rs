@@ -4786,6 +4786,13 @@ impl Vm {
                 heap.set_global_binding(self, key, val, strict)?;
                 Ok(None)
             }
+            Instr::InitGlobal { name, src } => {
+                let key = self.prepared.str_ids[name as usize];
+                let val = self.regs[base + src as usize];
+                let strict = self.prepared.module.functions[proto_id].strict;
+                heap.init_global_binding(self, key, val, strict)?;
+                Ok(None)
+            }
             Instr::GetLocalCell { dst, slot } => {
                 let uid = self
                     .frame_rare(frame_idx)
@@ -6890,6 +6897,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         Instr::GetGlobal { name, .. }
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }
+        | Instr::InitGlobal { name, .. }
         | Instr::DeleteGlobal { name, .. }
         | Instr::GetWithBinding { name, .. }
         | Instr::SetWithBinding { name, .. }

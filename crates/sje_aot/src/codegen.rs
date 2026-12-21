@@ -144,6 +144,7 @@ fn may_run_js(instr: Instr) -> bool {
             // A global binding can be an accessor property of the global object.
             | Instr::GetGlobal { .. }
             | Instr::SetGlobal { .. }
+            | Instr::InitGlobal { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
             | Instr::DirectEval { .. }
@@ -2333,6 +2334,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::InstanceOf { dst, .. }
         | Instr::ForInHas { state: dst, .. } => set(state, dst, KnownVal::OtherPrim),
         Instr::SetGlobal { .. }
+        | Instr::InitGlobal { .. }
         | Instr::SetUpval { .. }
         | Instr::Jump { .. }
         | Instr::JumpIfFalse { .. }
@@ -2433,7 +2435,7 @@ fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetProp { dst, obj: src, .. }
         | Instr::ObjectKeys { dst, obj: src } => dst == reg || src == reg,
 
-        Instr::SetGlobal { src, .. } => src == reg,
+        Instr::SetGlobal { src, .. } | Instr::InitGlobal { src, .. } => src == reg,
 
         Instr::Add { dst, lhs, rhs }
         | Instr::Sub { dst, lhs, rhs }
@@ -2695,6 +2697,7 @@ enum Helper {
     InstanceOf,
     GetGlobal,
     SetGlobal,
+    InitGlobal,
     NewObject,
     NewObjectLit1,
     NewObjectLit2,
@@ -2739,7 +2742,7 @@ enum Helper {
     DeclareGlobals,
 }
 
-const HELPER_COUNT: usize = 74;
+const HELPER_COUNT: usize = 75;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2889,6 +2892,11 @@ impl HelperTable {
             Helper::CoerceThis => ("sje_rt_coerce_this", &[ptr_ty, i64t], Some(i64t)),
             Helper::DeclareGlobals => ("sje_rt_declare_globals", &[ptr_ty, i32t], Some(i64t)),
             Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t, i32t], Some(i64t)),
+            Helper::InitGlobal => (
+                "sje_rt_init_global",
+                &[ptr_ty, i32t, i64t, i32t],
+                Some(i64t),
+            ),
             Helper::NewObject => ("sje_rt_new_object", &[ptr_ty, i32t], Some(i64t)),
             Helper::NewObjectLit1 => ("sje_rt_new_object_lit_1", &[ptr_ty, i32t, i64t], Some(i64t)),
             Helper::NewObjectLit2 => (
@@ -9307,6 +9315,16 @@ fn lower_function(
                 let val = b.use_var(vars[src as usize]);
                 let strict = b.ins().iconst(types::I32, i64::from(proto.strict));
                 // Assigning to an accessor property of the global object runs its setter.
+                roots.spill(&mut b);
+                let call = b.ins().call(h, &[ctx_val, name_v, val, strict]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+            }
+            Instr::InitGlobal { name, src } => {
+                let h = refs.helper(b.func, Helper::InitGlobal)?;
+                let name_v = b.ins().iconst(types::I32, name as i64);
+                let val = b.use_var(vars[src as usize]);
+                let strict = b.ins().iconst(types::I32, i64::from(proto.strict));
                 roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, name_v, val, strict]);
                 let res = b.inst_results(call)[0];

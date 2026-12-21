@@ -5527,10 +5527,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
-                    self.cur_mut().emit(Instr::SetGlobal {
-                        name: name_id,
-                        src: tmp,
-                    });
+                    // The declaration of a `let` or `const` binding initializes it.
+                    let init = if kind == VariableKind::Var {
+                        Instr::SetGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    } else {
+                        Instr::InitGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    };
+                    self.cur_mut().emit(init);
                     if is_const {
                         self.const_globals.insert(name);
                     }
@@ -5723,10 +5732,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if declare {
                     if is_global_top || (is_var && self.script_var_is_global(name)) {
                         let name_id = self.intern_str(name);
-                        self.cur_mut().emit(Instr::SetGlobal {
-                            name: name_id,
-                            src: val_reg,
-                        });
+                        let init = if is_var {
+                            Instr::SetGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        } else {
+                            Instr::InitGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        };
+                        self.cur_mut().emit(init);
                     } else {
                         let sync_export = self.is_module
                             && self.cur().is_top_level
@@ -8582,7 +8599,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if bind_decl && let Some(cname) = name {
             if outer_is_global {
                 let name_id = self.intern_str(cname);
-                self.cur_mut().emit(Instr::SetGlobal {
+                self.cur_mut().emit(Instr::InitGlobal {
                     name: name_id,
                     src: dst,
                 });

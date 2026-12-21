@@ -136,6 +136,14 @@ pub enum Instr {
         dst: u16,
         name: u32,
     } = 181,
+    /// Evaluates the declaration of the global lexical binding `name` (`let`, `const`, or
+    /// `class` in a script): stores `src` in the binding and so ends its temporal dead zone.
+    /// An assignment to the binding uses `SetGlobal`, which throws a `ReferenceError` while
+    /// the binding is uninitialized.
+    InitGlobal {
+        name: u32,
+        src: u16,
+    } = 182,
     GetUpval {
         dst: u16,
         idx: u16,

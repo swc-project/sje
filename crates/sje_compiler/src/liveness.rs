@@ -148,6 +148,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         Instr::Move { src, .. }
         | Instr::CheckTdz { src, .. }
         | Instr::SetGlobal { src, .. }
+        | Instr::InitGlobal { src, .. }
         | Instr::SetUpval { src, .. }
         | Instr::SetLocalCell { src, .. }
         | Instr::AddIntImm { lhs: src, .. }

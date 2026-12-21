@@ -859,8 +859,9 @@ const OPCODE_COUNT: usize = 122;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 15] = [
+const HIGH_OPCODES: [u8; 16] = [
     180, 181, // Global declarations and `delete` of global bindings.
+    182, // Initialization of global lexical bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
     200, // Property key conversion before evaluating an assigned value.
@@ -942,7 +943,7 @@ macro_rules! dispatch_op_shape {
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 | 193 | 210 | 211 | 250 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            9 | 107 => $u32_u16,
+            9 | 107 | 182 => $u32_u16,
             50 | 51 | 52 | 92 => $u16x2_u32,
             66 | 69 | 70 | 117 | 194 | 220 | 230 => $u16x4,
             93 | 110 => $u16_u32_u16,
@@ -989,7 +990,7 @@ macro_rules! dispatch_le_decode_shape {
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 | 193 | 210 | 211 | 250 => $payload6,
+            | 111 | 115 | 116 | 118 | 182 | 193 | 210 | 211 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 => $payload8,
             93 | 110 => $u16_u32_u16,
@@ -1449,6 +1450,7 @@ const _: () = {
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
             Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
+            Instr::InitGlobal { name, src } => check_u32_u16(&instr, 182, name, src),
             Instr::LoadEmpty { dst } => check_u16(&instr, 190, dst),
             Instr::CheckTdz { src, name } => check_u16_u32(&instr, 191, src, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
@@ -1898,6 +1900,7 @@ const _: () = {
     const HIGH_SAMPLES: [Instr; HIGH_OPCODES.len()] = [
         Instr::DeclareGlobals { decls: 0 },
         Instr::DeleteGlobal { dst: 0, name: 0 },
+        Instr::InitGlobal { name: 0, src: 0 },
         Instr::LoadEmpty { dst: 0 },
         Instr::CheckTdz { src: 0, name: 0 },
         Instr::GetSuperBase { dst: 0 },
@@ -3746,6 +3749,7 @@ mod tests {
             Instr::CheckTdz { src: 2, name: 809 },
             Instr::DeclareGlobals { decls: 810 },
             Instr::DeleteGlobal { dst: 1, name: 811 },
+            Instr::InitGlobal { name: 812, src: 1 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,
