@@ -10122,6 +10122,16 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         );
         assert_eq!(out, "1,2");
 
+        let out = run_js(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nvar old = fib;\nglobalThis.fib = function () { return 1; };\nold(5);",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "function f(n) { if (n == 0) return 0; globalThis.f = function () { return 100; }; return f(n - 1); }\nf(3);",
+        );
+        assert_eq!(out, "100");
+
         let out = run_js("function add(a, b) { return a + b; }\nadd(1, 2) + ',' + add(3, 4);");
         assert_eq!(out, "3,7");
 

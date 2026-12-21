@@ -604,9 +604,17 @@ impl PreparedModule {
     /// still holds that function, so that a `CallKnown` call of it runs the function that a
     /// call by name runs.
     #[inline(always)]
-    fn known_function_bound(&self, heap: &Heap, proto_id: u32) -> bool {
+    pub fn known_function_bound(&self, heap: &Heap, proto_id: u32) -> bool {
         self.known_guard[proto_id as usize].get() == heap.globals_version
             || self.verify_known_function(heap, proto_id)
+    }
+
+    /// Returns the base pointer of the per-function guard versions that
+    /// [`Self::known_function_bound`] compares with [`Heap::globals_version`]. Native code
+    /// reads it to skip the binding check while no global binding changed. The pointer
+    /// changes when [`Vm::append_module`] adds functions.
+    pub fn known_guard_ptr(&self) -> *const u64 {
+        self.known_guard.as_ptr().cast()
     }
 
     #[cold]
@@ -2376,6 +2384,26 @@ impl Vm {
             drained?;
         }
         Ok(res)
+    }
+
+    /// Calls the top-level script function `proto_id` by its name: runs the function when
+    /// its global binding still holds it, and otherwise calls the current value of the
+    /// binding, like a `CallKnown` instruction.
+    pub fn call_known_by_name(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: u32,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        if self.prepared.known_function_bound(heap, proto_id) {
+            return self.call_proto(heap, proto_id, None, JsValue::UNDEFINED, args, None);
+        }
+        let name = self.prepared.module.functions[proto_id as usize].name_str;
+        let Some(callee) = self.load_global(heap, name)? else {
+            let name = heap.get_str(self.prepared.str_ids[name as usize]);
+            return Err(JsError::reference_error(format!("{name} is not defined")));
+        };
+        self.invoke(heap, callee, JsValue::UNDEFINED, args)
     }
 
     /// Executes a specific compiled function prototype directly.
@@ -4469,6 +4497,7 @@ impl Vm {
                             if !HAS_LIMITS
                                 && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
                                 && new_top + REG_WINDOW <= regs_vec.len()
+                                && prepared.known_function_bound(heap, proto_id as u32)
                             {
                                 debug_assert_eq!(regs_top, new_base);
                                 debug_assert_eq!(next_frame, frames.len());
