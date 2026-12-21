@@ -3203,6 +3203,82 @@ log.join(',');",
     }
 
     #[test]
+    fn using_resources_of_suspended_generators() {
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); function* g() { using r = mk('d'); yield 1; log.push('after'); }
+const it = g(); it.next(); log.push(JSON.stringify(it.return(7)));
+log.join(',');",
+        );
+        assert_eq!(out, "d,{\"value\":7,\"done\":true}");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); function* g() { using r = mk('d'); yield 1; }
+for (const x of g()) break;
+log.join(',');",
+        );
+        assert_eq!(out, "d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); function* g() { using a = mk('a'); using b = mk('b'); yield 1; }
+const it = g(); it.next(); it.return(1);
+log.join(',');",
+        );
+        assert_eq!(out, "b,a");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); function* g() { { using r = mk('d'); yield 1; } }
+const it = g(); it.next(); it.return(1);
+log.join(',');",
+        );
+        assert_eq!(out, "d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); function* g() { yield 1; using r = mk('d'); yield 2; }
+const it = g(); it.next(); it.return(1);
+log.join(',');",
+        );
+        assert_eq!(out, "");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); function* g() { using r = mk('d'); try { yield 1; } finally { log.push('fin'); } }
+const it = g(); it.next(); it.return(1);
+log.join(',');",
+        );
+        assert_eq!(out, "fin,d");
+
+        let out = run_js(
+            "const log = []; const mk = n => ({ [Symbol.dispose]() { log.push(n); } }); function* g() { using r = mk('d'); yield 1; }
+const it = g(); it.next(); try { it.throw(new Error('x')); } catch (e) { log.push('caught'); }
+log.join(',');",
+        );
+        assert_eq!(out, "d,caught");
+
+        let out = run_js(
+            "function* g() { using r = { [Symbol.dispose]() { throw new RangeError('d'); } }; yield 1; }
+const it = g(); it.next(); try { it.return(1); } catch (e) { e.name; }",
+        );
+        assert_eq!(out, "RangeError");
+
+        let out = run_js(
+            "function* g() { using a = { [Symbol.dispose]() { throw 'd1'; } }; using b = { [Symbol.dispose]() { throw 'd2'; } }; yield 1; }
+const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e.suppressed].join(','); }",
+        );
+        assert_eq!(out, "SuppressedError,d1,d2");
+
+        let out = run_js(
+            "const log = []; async function* g() { using r = { [Symbol.dispose]() { log.push('d'); } }; yield 1; }
+(async () => { const it = g(); await it.next(); log.push(JSON.stringify(await it.return(7))); console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "d,{\"value\":7,\"done\":true}");
+
+        let out = run_js(
+            "const log = []; async function* g() { await using r = { [Symbol.asyncDispose]() { log.push('d'); } }; yield 1; }
+(async () => { for await (const x of g()) break; console.log(log.join(',')); })();",
+        );
+        assert_eq!(out, "d");
+    }
+
+    #[test]
     fn with_statement_object_environments() {
         let out = run_js(
             "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; }\no.x = 2; f();",

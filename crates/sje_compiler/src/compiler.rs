@@ -1209,6 +1209,34 @@ fn alloc_cold_fn_stacks<B>() -> Box<ColdFnStacks<B>> {
     Box::new(ColdFnStacks::default())
 }
 
+/// Returns the parts of `start..end` that the `exclusions` do not cover.
+fn ranges_excluding(start: u32, end: u32, exclusions: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut excluded: Vec<(u32, u32)> = exclusions
+        .iter()
+        .filter_map(|&(ex_s, ex_e)| {
+            let s = ex_s.max(start);
+            let e = ex_e.min(end);
+            (s < e).then_some((s, e))
+        })
+        .collect();
+    excluded.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut cursor = start;
+    for (ex_s, ex_e) in excluded {
+        if ex_s > cursor {
+            ranges.push((cursor, ex_s));
+        }
+        cursor = cursor.max(ex_e);
+    }
+    if cursor < end {
+        ranges.push((cursor, end));
+    }
+    ranges
+}
+
 struct FunctionBuilder<'a, B> {
     name_str: u32,
     arity: u16,
@@ -1397,56 +1425,31 @@ impl<'a, B> FunctionBuilder<'a, B> {
         catch_reg: u16,
         exclusions: &[(u32, u32)],
     ) {
-        if start >= end {
-            return;
-        }
-        if exclusions.is_empty() {
+        for (try_start, try_end) in ranges_excluding(start, end, exclusions) {
             self.handlers.push(ExceptionHandler {
-                try_start: start,
-                try_end: end,
+                try_start,
+                try_end,
                 catch_pc,
                 catch_reg,
             });
-            return;
         }
-        let mut ranges: Vec<(u32, u32)> = exclusions
-            .iter()
-            .filter_map(|&(ex_s, ex_e)| {
-                let s = ex_s.max(start);
-                let e = ex_e.min(end);
-                (s < e).then_some((s, e))
-            })
-            .collect();
-        if ranges.is_empty() {
-            self.handlers.push(ExceptionHandler {
-                try_start: start,
-                try_end: end,
-                catch_pc,
-                catch_reg,
-            });
-            return;
-        }
-        ranges.sort_unstable();
-        let mut cursor = start;
-        for (ex_s, ex_e) in ranges {
-            if ex_s > cursor {
-                self.handlers.push(ExceptionHandler {
-                    try_start: cursor,
-                    try_end: ex_s,
-                    catch_pc,
-                    catch_reg,
-                });
-            }
-            if ex_e > cursor {
-                cursor = ex_e;
-            }
-        }
-        if cursor < end {
-            self.handlers.push(ExceptionHandler {
-                try_start: cursor,
-                try_end: end,
-                catch_pc,
-                catch_reg,
+    }
+
+    /// Like [`Self::push_handlers_excluding`], for a handler of a return completion.
+    fn push_return_handlers_excluding(
+        &mut self,
+        start: u32,
+        end: u32,
+        handler_pc: u32,
+        ret_reg: u16,
+        exclusions: &[(u32, u32)],
+    ) {
+        for (try_start, try_end) in ranges_excluding(start, end, exclusions) {
+            self.return_handlers.push(ReturnHandler {
+                try_start,
+                try_end,
+                handler_pc,
+                ret_reg,
             });
         }
     }
@@ -4005,6 +4008,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().emit(Instr::Throw { val: exc_reg });
 
+        // Return path of a generator: `return()` resumes a suspended generator with a return
+        // completion, which leaves this scope. Dispose the resources that are initialized at
+        // the suspension point, then continue the return completion outward.
+        let mut return_pcs = vec![0u32; k];
+        let ret_reg = if self.cur().is_generator {
+            let ret_reg = self.cur_mut().alloc_reg();
+            for i in (0..k).rev() {
+                return_pcs[i] = self.cur().current_pc();
+                let res = scope.resources[i];
+                self.cur_mut().emit(Instr::Dispose {
+                    reg: res.reg,
+                    is_async: res.is_async,
+                });
+            }
+            self.emit_generator_return_exit(ret_reg);
+            Some(ret_reg)
+        } else {
+            None
+        };
+
         let done_pc = self.cur().current_pc();
         self.cur_mut().patch_jump(jump_done, done_pc);
 
@@ -4024,6 +4047,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 exc_reg,
                 &scope.exclusions,
             );
+            if let Some(ret_reg) = ret_reg {
+                cur.push_return_handlers_excluding(
+                    seg_start,
+                    seg_end,
+                    return_pcs[i],
+                    ret_reg,
+                    &scope.exclusions,
+                );
+            }
+        }
+
+        // If a disposer throws on the return path, dispose earlier resources with that error
+        // pending.
+        if ret_reg.is_some() {
+            for i in 1..k {
+                cur.handlers.push(ExceptionHandler {
+                    try_start: return_pcs[i],
+                    try_end: return_pcs[i] + 1,
+                    catch_pc: catch_pcs[i - 1],
+                    catch_reg: exc_reg,
+                });
+            }
         }
 
         // If a disposer throws on the normal path, dispose earlier resources with that error pending.
