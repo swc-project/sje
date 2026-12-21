@@ -704,7 +704,13 @@ fn global_parse_int(
     let raw =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let mut radix = match args.get(1).copied() {
-        Some(v) => sje_value::to_int32(heap.to_number_checked(invoker, v)?),
+        Some(v) => {
+            // The radix conversion can run user code and GC; keep `raw` alive across it.
+            let root_mark = heap.push_gc_root(JsValue::from_str_id(raw));
+            let radix = heap.to_number_checked(invoker, v);
+            heap.truncate_gc_roots(root_mark);
+            sje_value::to_int32(radix?)
+        }
         None => 0,
     };
     let mut s = heap

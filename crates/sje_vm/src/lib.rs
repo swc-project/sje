@@ -1981,6 +1981,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_int_gc_during_radix() {
+        assert_eq!(
+            run_js(
+                "parseInt(123, { valueOf() { for (let i = 0; i < 200000; i++) { let a = []; } return 10; } })"
+            ),
+            "123"
+        );
+    }
+
+    #[test]
     fn parse_int_rounding() {
         assert_eq!(
             run_js("parseInt('1234567890123456789')"),
