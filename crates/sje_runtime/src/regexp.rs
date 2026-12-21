@@ -675,7 +675,10 @@ impl CompiledRegExp {
             if actual_u16 != start_u16 {
                 return None;
             }
-            return self.match_from(chars, u16_len, start_char, mods, &mut caps);
+            return self
+                .match_from(chars, u16_len, start_char, mods, &mut caps)
+                .ok()
+                .flatten();
         }
 
         // SIMD ASCII prefix fast-forward when applicable.
@@ -688,7 +691,10 @@ impl CompiledRegExp {
             while bpos <= bytes.len() {
                 let rel = simd_str::find_bytes(&bytes[bpos..], prefix)?;
                 let cand = bpos + rel;
-                if let Some(m) = self.match_from(chars, u16_len, cand, mods, &mut caps) {
+                if let Some(m) = self
+                    .match_from(chars, u16_len, cand, mods, &mut caps)
+                    .ok()?
+                {
                     return Some(m);
                 }
                 bpos = cand + 1;
@@ -697,13 +703,15 @@ impl CompiledRegExp {
         }
 
         for pos in start_char..=char_len {
-            if let Some(m) = self.match_from(chars, u16_len, pos, mods, &mut caps) {
+            if let Some(m) = self.match_from(chars, u16_len, pos, mods, &mut caps).ok()? {
                 return Some(m);
             }
         }
         None
     }
 
+    /// Tries to match at `start_char`. `Err` means the attempt used up its step budget,
+    /// so the caller gives up on the whole search.
     fn match_from(
         &self,
         chars: InputChars<'_>,
@@ -711,21 +719,29 @@ impl CompiledRegExp {
         start_char: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
-    ) -> Option<RegExpMatch> {
+    ) -> Result<Option<RegExpMatch>, StepLimit> {
         caps.fill(None);
         let mut matcher = Matcher {
             chars,
             u16_len,
             named_groups: &self.named_groups,
             steps: 0,
+            max_steps: Matcher::BASE_STEPS + Matcher::STEPS_PER_UNIT * u16_len,
         };
-        let end_char = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)?;
+        let Some(end_char) = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)
+        else {
+            return if matcher.steps > matcher.max_steps {
+                Err(StepLimit)
+            } else {
+                Ok(None)
+            };
+        };
         let start_u = matcher.idx_to_u16(start_char);
         let end_u = matcher.idx_to_u16(end_char);
         caps[0] = Some((start_u, end_u));
-        Some(RegExpMatch {
+        Ok(Some(RegExpMatch {
             captures: std::mem::take(caps),
-        })
+        }))
     }
 }
 
@@ -2027,15 +2043,24 @@ impl Cont<'_, '_> {
     }
 }
 
+/// A match attempt used up its step budget.
+struct StepLimit;
+
 struct Matcher<'a> {
     chars: InputChars<'a>,
     u16_len: usize,
     named_groups: &'a [(String, Vec<usize>)],
     steps: usize,
+    max_steps: usize,
 }
 
 impl<'a> Matcher<'a> {
-    const MAX_STEPS: usize = 2_000_000;
+    /// Steps that every match attempt may take. The step budget stops catastrophic
+    /// backtracking; a search that exhausts it reports no match.
+    const BASE_STEPS: usize = 2_000_000;
+    /// Extra steps per UTF-16 code unit of input, so that a linear scan of a long input
+    /// stays inside the budget.
+    const STEPS_PER_UNIT: usize = 64;
 
     #[inline(always)]
     fn idx_to_u16(&self, ci: usize) -> usize {
@@ -2104,7 +2129,7 @@ impl<'a> Matcher<'a> {
         cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
         self.steps += 1;
-        if self.steps > Self::MAX_STEPS {
+        if self.steps > self.max_steps {
             return None;
         }
         match node {
@@ -2551,7 +2576,7 @@ impl<'a> Matcher<'a> {
                     mods,
                 } => {
                     self.steps += 1;
-                    if self.steps > Self::MAX_STEPS {
+                    if self.steps > self.max_steps {
                         unwind_caps(caps, &mut cap_trail, 0);
                         return None;
                     }
@@ -2621,7 +2646,7 @@ impl<'a> Matcher<'a> {
                 }
                 BacktrackAction::Eval { node, pos, mods } => {
                     self.steps += 1;
-                    if self.steps > Self::MAX_STEPS {
+                    if self.steps > self.max_steps {
                         unwind_caps(caps, &mut cap_trail, 0);
                         return None;
                     }
@@ -2999,7 +3024,7 @@ impl<'a> Matcher<'a> {
                 }
                 BacktrackAction::Backtrack => {
                     self.steps += 1;
-                    if self.steps > Self::MAX_STEPS {
+                    if self.steps > self.max_steps {
                         unwind_caps(caps, &mut cap_trail, 0);
                         return None;
                     }

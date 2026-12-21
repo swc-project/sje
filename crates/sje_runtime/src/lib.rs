@@ -1441,6 +1441,25 @@ mod tests {
     }
 
     #[test]
+    fn regexp_long_input_step_budget() {
+        let long = "a".repeat(3_000_000);
+        assert_eq!(regexp_match_end("\\w+", "", &long), 3_000_000);
+        assert!(regexp_matches("^a*$", "", &long));
+        assert!(regexp_matches("^[\\s\\S]*$", "", &long));
+        assert_eq!(
+            regexp_match_end("[^x]*x", "", &(long.clone() + "x")),
+            3_000_001
+        );
+
+        let pairs = "ab".repeat(300_000);
+        assert_eq!(regexp_match_end("(?:a|b)*", "", &pairs), 600_000);
+        assert!(regexp_matches("^(?:a|b)*$", "", &pairs));
+
+        assert!(!regexp_matches("^(a+)+$", "", &("a".repeat(30) + "b")));
+        assert!(!regexp_matches("(a+)+b", "", &"a".repeat(30)));
+    }
+
+    #[test]
     fn regexp_unicode_property_escapes() {
         assert!(regexp_matches(r"^\p{Script=Greek}$", "u", "α"));
         assert!(!regexp_matches(r"^\p{sc=Grek}$", "u", "a"));
