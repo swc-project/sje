@@ -2676,6 +2676,29 @@ mod tests {
         let out = run_js_err("function f() { for (let i = i; ;) break; }\nf()");
         assert_eq!(out, "ReferenceError");
 
+        let out = run_js_err("var a = 42; try { throw {}; } catch ({ a = a }) { a; }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("var b = 42; try { throw []; } catch ([a = b, b = 1]) { a; }");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err(
+            "function f() { let a = 42; try { throw {}; } catch ({ a = a }) { return a; } }\nf()",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js("let a = 42; try { throw { a: 7 }; } catch ({ a = a }) { a; }");
+        assert_eq!(out, "7");
+
+        let out = run_js("var x = 10; try { throw {}; } catch ({ p = x }) { p; }");
+        assert_eq!(out, "10");
+
+        let out = run_js("try { throw [1]; } catch ([a, b = a]) { b; }");
+        assert_eq!(out, "1");
+
+        let out = run_js("try { throw {}; } catch ({ f = () => g, g = 2 }) { f(); }");
+        assert_eq!(out, "2");
+
         let out =
             run_js("function f() { function g() { return x; } let x = 5; return g(); }\nf();");
         assert_eq!(out, "5");
@@ -2698,6 +2721,49 @@ mod tests {
             "const fns = []; for (let i = 0; i < 2; i++) { fns.push(g); function g() { return y; } let y = i; }\nfns.map(f => f()).join(',');",
         );
         assert_eq!(out, "0,1");
+    }
+
+    /// Runs `src`, which has no `try` statement and so can use the fast compile path, and
+    /// returns the kind of the uncaught error, or `none`.
+    fn run_js_uncaught(src: &str) -> String {
+        let module = compile_source(src, "test.js").unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        match vm.run(&mut heap) {
+            Err(JsError::Runtime { kind, .. }) => kind.to_string(),
+            Err(_) => "other".to_string(),
+            Ok(_) => "none".to_string(),
+        }
+    }
+
+    #[test]
+    fn temporal_dead_zone_fast_path() {
+        let out = run_js_uncaught("function f() { let x = x + 1; return x; }\nf();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught(
+            "let c = 10; function f() { const t = c + 1; let c = 5; return t; }\nf();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught("function g() { x = 1; let x = 2; return x; }\ng();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught(
+            "globalThis.z = 41; function h() { let a = z; let z = 1; return a; }\nh();",
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught("function f() { let a = 1; if (a) { let y = y; } }\nf();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught("function f() { let a = b; let b = 2; return a; }\nf();");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_uncaught(
+            "function ok() { let a = 1; let b = a + 1; { let c = b + 1; return c; } }\nok();",
+        );
+        assert_eq!(out, "none");
     }
 
     #[test]
@@ -7897,6 +7963,42 @@ mod tests {
     }
 
     #[test]
+    fn global_lexical_assignment_before_declaration() {
+        let out =
+            run_js("try { y = 5; } catch (e) { console.log(e.name); }\nlet y; console.log(y);");
+        assert_eq!(out, "ReferenceError\nundefined");
+
+        let out = run_js(
+            "try { c = 5; } catch (e) { console.log(e.name); }\nconst c = 1; console.log(c);",
+        );
+        assert_eq!(out, "ReferenceError\n1");
+
+        let out = run_js(
+            "try { K = 5; } catch (e) { console.log(e.name); }\nclass K {} console.log(typeof K);",
+        );
+        assert_eq!(out, "ReferenceError\nfunction");
+
+        let out = run_js(
+            "function set() { l = 7; }\ntry { set(); } catch (e) { console.log(e.name); }\nlet l = 1; console.log(l);",
+        );
+        assert_eq!(out, "ReferenceError\n1");
+
+        let out = run_js(
+            "try { [a] = [1]; } catch (e) { console.log(e.name); }\nlet a = 2; console.log(a);",
+        );
+        assert_eq!(out, "ReferenceError\n2");
+
+        let out = run_js("let a = 1; a = 2; a;");
+        assert_eq!(out, "2");
+
+        let out = run_js("const b = 1; try { b = 2; } catch (e) { console.log(e.name); }");
+        assert_eq!(out, "TypeError");
+
+        let out = run_js("let { p, q = 3 } = { p: 1 }; console.log(p, q);");
+        assert_eq!(out, "1 3");
+    }
+
+    #[test]
     fn global_object_bindings() {
         fn strict_err(src: &str) -> String {
             run_js(&format!(
@@ -8804,6 +8906,24 @@ mod tests {
             ],
         );
         assert_eq!(out, "default,default,default");
+
+        let out = run_esm(
+            "let r; try { r = typeof C; } catch (e) { r = e.name; }\nconsole.log(r);\nexport default class C {}",
+            &[],
+        );
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_esm(
+            "let r; try { r = typeof C; } catch (e) { r = e.name; }\nconsole.log(r);\nexport default function C() {}",
+            &[],
+        );
+        assert_eq!(out, "function");
+
+        let out = run_esm(
+            "import C from './c.mjs'; export default [typeof C, new C().m() === C].join();",
+            &[("c.mjs", "export default class C { m() { return C; } }")],
+        );
+        assert_eq!(out, "function,true");
 
         let out = run_esm(
             "import f from './f.mjs'; f(); export default f;",

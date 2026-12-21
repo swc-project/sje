@@ -1499,6 +1499,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         Instr::Move { src, .. }
         | Instr::CheckTdz { src, .. }
         | Instr::SetGlobal { src, .. }
+        | Instr::InitGlobal { src, .. }
         | Instr::SetUpval { src, .. }
         | Instr::SetLocalCell { src, .. }
         | Instr::AddIntImm { lhs: src, .. }
@@ -1858,6 +1859,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         } => Some(reg_bit(dst_val, num_regs)? | reg_bit(dst_done, num_regs)?),
 
         Instr::SetGlobal { .. }
+        | Instr::InitGlobal { .. }
         | Instr::SetUpval { .. }
         | Instr::SetLocalCell { .. }
         | Instr::ReboxLocalCell { .. }

@@ -1,7 +1,7 @@
 //! SWC Next AST & semantic analysis lowering to SJE register bytecode IR.
 
 use std::borrow::Cow;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use swc_next_allocator::{Allocator, Idx};
@@ -1320,6 +1320,17 @@ struct FunctionBuilder<'a, B> {
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
+    /// On the fast path, the names of the variables that code of this function resolved to
+    /// a global or an enclosing function. A `let` or `const` declaration of one of these names
+    /// later in the function means that the reference ran in the temporal dead zone.
+    fast_refs: Vec<&'a str>,
+    /// Whether `fast_refs` dropped a name because it was full.
+    fast_refs_overflow: bool,
+    /// On the fast path, the name of the `let` or `const` binding whose initializer is being
+    /// compiled.
+    uninit_name: Option<&'a str>,
+    /// Whether the code of the initializer in `uninit_name` referenced that binding.
+    uninit_hit: Cell<bool>,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1379,6 +1390,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
             in_loop_head: false,
             derived_ctor: false,
             this_initialized: false,
+            fast_refs: Vec::new(),
+            fast_refs_overflow: false,
+            uninit_name: None,
+            uninit_hit: Cell::new(false),
+        }
+    }
+
+    /// Records, on the fast path, that code of this function referenced the variable `name`
+    /// without resolving it to a binding of this function.
+    fn note_fast_ref(&mut self, name: &'a str) {
+        if self.fast_refs.contains(&name) {
+            return;
+        }
+        if self.fast_refs.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+            self.fast_refs_overflow = true;
+        } else {
+            self.fast_refs.push(name);
+        }
+    }
+
+    /// Notes that code looked up the local binding `name`. While the initializer of that
+    /// binding is compiled, the lookup is a reference in its temporal dead zone.
+    #[inline]
+    fn note_local_lookup(&self, name: &str) {
+        if self.uninit_name == Some(name) {
+            self.uninit_hit.set(true);
         }
     }
 
@@ -1586,24 +1623,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
 
     /// Declares a lexical binding on the single-pass fast path, reusing the
     /// same-scope scan to reject duplicates and scopes exceeding the linear limit.
+    ///
+    /// The fast path does not model the temporal dead zone, so it gives up when code that was
+    /// compiled earlier in the function can have referenced the binding before this
+    /// declaration: the code resolved `name` to a global or to an enclosing function, or
+    /// the binding hides another binding of this function.
     fn declare_local_fast(
         &mut self,
         name: Cow<'a, str>,
         captured: bool,
         is_const: bool,
     ) -> CompileResult<VarStorage> {
-        let mut count = 0usize;
-        for b in self.locals.iter().rev() {
-            if b.scope_depth != self.scope_depth {
-                break;
-            }
-            if b.name == name {
-                return Err(CompileFailure::Bail);
-            }
-            count += 1;
-            if count >= FAST_ANALYZE_LINEAR_LIMIT {
-                return Err(CompileFailure::Bail);
-            }
+        if self.fast_refs_overflow || self.fast_refs.contains(&name.as_ref()) {
+            return Err(CompileFailure::Bail);
+        }
+        if self.locals.iter().any(|b| b.name == name) {
+            return Err(CompileFailure::Bail);
+        }
+        if self
+            .locals
+            .iter()
+            .rev()
+            .take_while(|b| b.scope_depth == self.scope_depth)
+            .count()
+            >= FAST_ANALYZE_LINEAR_LIMIT
+        {
+            return Err(CompileFailure::Bail);
         }
         let storage = if captured {
             self.alloc_binding_cell()
@@ -1629,6 +1674,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_depth(&self, name: &str) -> Option<(VarStorage, u32)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth));
@@ -1638,6 +1684,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, BindingKind)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth, b.kind));
@@ -1647,6 +1694,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.kind == BindingKind::Const));
@@ -1665,6 +1713,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some(b.kind == BindingKind::Const);
@@ -2859,7 +2908,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Resolves `name` across the function builder stack, creating upvalue
     /// forwarding links if found in an outer function.
-    fn resolve_variable(&mut self, name: &str) -> Option<VarStorage> {
+    /// Resolves the reference to `name` from the current function. On the fast path, records
+    /// a reference that does not resolve to a binding of the current function, see
+    /// [`FunctionBuilder::declare_local_fast`].
+    fn resolve_variable(&mut self, name: &'a str) -> Option<VarStorage> {
+        let storage = self.resolve_variable_untracked(name);
+        if self.is_fast() && matches!(storage, None | Some(VarStorage::Upvalue(_))) {
+            self.cur_mut().note_fast_ref(name);
+        }
+        storage
+    }
+
+    fn resolve_variable_untracked(&mut self, name: &str) -> Option<VarStorage> {
         let fn_idx = self.fn_stack.len() - 1;
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
@@ -3090,7 +3150,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
         let storage = self
-            .resolve_variable(name)
+            .resolve_variable_untracked(name)
             .expect("synthetic lexical variable must exist");
         match storage {
             VarStorage::LocalReg(r) => {
@@ -3368,6 +3428,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
 
+        if self.is_fast() {
+            self.cur_mut().note_fast_ref(name);
+        }
         let mut outer_match = None;
         for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
             if let Some((_, scope_depth, kind)) = fb.lookup_local_full(name) {
@@ -3484,6 +3547,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             if let Some(id) = c.id(self.ast) {
                                 let name = self.ast.get_utf8(id.name(self.ast));
                                 self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                                let init_end = self.ast.span(stmt.node_id()).end;
+                                self.predeclare_tdz_class(c, false, init_end, false);
                             }
                             None
                         }
@@ -5600,10 +5665,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
-                    self.cur_mut().emit(Instr::SetGlobal {
-                        name: name_id,
-                        src: tmp,
-                    });
+                    // The declaration of a `let` or `const` binding initializes it.
+                    let init = if kind == VariableKind::Var {
+                        Instr::SetGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    } else {
+                        Instr::InitGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    };
+                    self.cur_mut().emit(init);
                     if is_const {
                         self.const_globals.insert(name);
                     }
@@ -5647,6 +5721,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     };
+                    if self.is_fast() {
+                        // The initializer must not reference the new binding.
+                        let cur = self.cur_mut();
+                        cur.uninit_name = Some(name);
+                        cur.uninit_hit.set(false);
+                    }
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init
@@ -5737,6 +5817,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                                     self.cur_mut().next_reg = save;
                                 }
                             }
+                        }
+                    }
+                    if self.is_fast() {
+                        let cur = self.cur_mut();
+                        cur.uninit_name = None;
+                        if cur.uninit_hit.get() {
+                            return Err(CompileFailure::Bail);
                         }
                     }
                 }
@@ -5836,10 +5923,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if declare {
                     if is_global_top || (is_var && self.script_var_is_global(name)) {
                         let name_id = self.intern_str(name);
-                        self.cur_mut().emit(Instr::SetGlobal {
-                            name: name_id,
-                            src: val_reg,
-                        });
+                        let init = if is_var {
+                            Instr::SetGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        } else {
+                            Instr::InitGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        };
+                        self.cur_mut().emit(init);
                     } else {
                         let sync_export = self.is_module
                             && self.cur().is_top_level
@@ -6918,6 +7013,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.reset_completion();
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
+                // The bindings of the parameter exist before its initializers run, so
+                // a reference in an initializer can use a binding that is not initialized.
+                let init_end = self.ast.span(param.node_id()).end;
+                let mut names = Vec::new();
+                self.collect_pat_idents(param, &mut names);
+                for var in names {
+                    self.predeclare_tdz_binding(var, false, init_end, &[], false);
+                }
                 self.bind_pattern(param, catch_reg, false, true)?;
             }
             self.compile_block_body(catch.body(self.ast).body(self.ast))?;
@@ -8732,7 +8835,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if bind_decl && let Some(cname) = name {
             if outer_is_global {
                 let name_id = self.intern_str(cname);
-                self.cur_mut().emit(Instr::SetGlobal {
+                self.cur_mut().emit(Instr::InitGlobal {
                     name: name_id,
                     src: dst,
                 });
@@ -12684,6 +12787,31 @@ mod tests {
         );
 
         assert_parity("{ const g = () => x; let x = 1; g(); }", false);
+
+        assert_parity("function f() { let x = x + 1; return x; }\nf();", false);
+
+        assert_parity("function f() { x = 1; let x = 2; return x; }\nf();", false);
+
+        assert_parity(
+            "function f() { let a = z; let z = 1; return a; }\nf();",
+            false,
+        );
+
+        assert_parity("function f() { let a = 1; { let y = y; } }\nf();", false);
+
+        assert_parity("function f() { let a = 1; { a; let a = 2; } }\nf();", false);
+
+        assert_parity(
+            "function f() { const a = 1; { const b = a; return b; } }\nf();",
+            true,
+        );
+
+        assert_parity(
+            "function f() { let i = 0; { let j = i; i = j + 1; } return i; }\nf();",
+            true,
+        );
+
+        assert_parity("function f() { const g = () => g; return g; }\nf();", true);
 
         assert_parity(
             "function f() { function g() { return 1; } return g(); }\nf();",
