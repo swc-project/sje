@@ -211,9 +211,9 @@ impl<'a> FuncCx<'a> {
             | Instr::GetGlobalOrUndef { dst, name }
             | Instr::DeleteGlobal { dst, name }
             | Instr::GetSuperProp { dst, key: name } => self.reg(dst) && self.str(name),
-            Instr::SetGlobal { name, src } | Instr::CheckTdz { src, name } => {
-                self.reg(src) && self.str(name)
-            }
+            Instr::SetGlobal { name, src }
+            | Instr::InitGlobal { name, src }
+            | Instr::CheckTdz { src, name } => self.reg(src) && self.str(name),
             Instr::DeclareGlobals { decls: msg }
             | Instr::ThrowTypeError { msg }
             | Instr::ThrowReferenceError { msg } => self.str(msg),
@@ -286,6 +286,7 @@ impl<'a> FuncCx<'a> {
             | Instr::Return { val: reg }
             | Instr::Throw { val: reg }
             | Instr::IterClose { iter: reg } => self.reg(reg),
+            Instr::AddDisposable { dst, src, .. } => self.reg(dst) && self.reg(src),
             Instr::Jump { target } => self.pc(target),
             Instr::JumpIfFalse { cond: reg, target }
             | Instr::JumpIfTrue { cond: reg, target }
