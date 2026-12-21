@@ -6423,7 +6423,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 catch_reg: ignored_reg,
             });
         } else {
+            // `IteratorClose` with a throw completion: errors from getting or calling
+            // `return` are ignored in favor of the original exception.
+            let ignored_reg = self.cur_mut().alloc_reg();
+            let close_start = self.cur().current_pc();
             self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+            let close_end = self.cur().current_pc();
+            self.cur_mut().handlers.push(ExceptionHandler {
+                try_start: close_start,
+                try_end: close_end,
+                catch_pc: close_end,
+                catch_reg: ignored_reg,
+            });
         }
         self.cur_mut().emit(Instr::Throw { val: err_reg });
 

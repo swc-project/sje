@@ -2714,6 +2714,51 @@ mod tests {
     }
 
     #[test]
+    fn for_of_body_throw_keeps_original_exception() {
+        let caught = |it: &str, body: &str| {
+            run_js(&format!(
+                "var n = 0; var it = {it};\nvar caught; try {{ for (var x of it) {{ {body} }} }} catch (e) {{ caught = e; }}\ncaught + ':' + n;"
+            ))
+        };
+        let iter = |ret: &str| {
+            format!(
+                "{{ [Symbol.iterator]() {{ return this; }}, next() {{ return {{ value: 1, done: false }}; }}, {ret} }}"
+            )
+        };
+
+        let out = caught(&iter("return() { n++; throw 'RT'; }"), "throw 'body';");
+        assert_eq!(out, "body:1");
+
+        let out = caught(&iter("get return() { throw 'GETRET'; }"), "throw 'body';");
+        assert_eq!(out, "body:0");
+
+        let out = caught(&iter("return: 5"), "throw 'body';");
+        assert_eq!(out, "body:0");
+
+        let out = caught(&iter("return() { n++; return 1; }"), "throw 'body';");
+        assert_eq!(out, "body:1");
+
+        let out = caught(&iter("return() { n++; return {}; }"), "throw 'body';");
+        assert_eq!(out, "body:1");
+
+        let out = caught(&iter("return() { n++; throw 'RT'; }"), "null.x;");
+        assert!(out.starts_with("TypeError"));
+
+        let out = caught(&iter("return() { n++; throw 'RT'; }"), "break;");
+        assert_eq!(out, "RT:1");
+
+        let out = run_js(
+            "function* g() { try { yield 1; yield 2; } finally { throw 'RT'; } }\nvar caught; try { for (var x of g()) { throw 'body'; } } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "body");
+
+        let out = run_js(
+            "var n = 0; var it = { [Symbol.iterator]() { return this; }, next() { throw 'NX'; }, return() { n++; return {}; } };\nvar caught; try { for (var x of it) {} } catch (e) { caught = e; }\ncaught + ':' + n;",
+        );
+        assert_eq!(out, "NX:0");
+    }
+
+    #[test]
     fn destructuring_binding_patterns() {
         let out = run_js("function f([...{ length }]) { return length; }\nf([1, 2, 3]);");
         assert_eq!(out, "3");
