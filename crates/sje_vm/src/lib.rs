@@ -2110,6 +2110,51 @@ mod tests {
     }
 
     #[test]
+    fn for_in_properties_hidden_during_loop() {
+        let keys = |src: &str| run_js(&format!("const ks = []; {src}\nks.join();"));
+
+        let out = keys(
+            "const o = { a: 1, b: 2 }; for (const k in o) { ks.push(k); Object.defineProperty(o, 'b', { enumerable: false }); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const p = { p: 1 }; const o = Object.create(p); o.a = 1; for (const k in o) { ks.push(k); Object.defineProperty(p, 'p', { enumerable: false }); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const a = [1, 2]; for (const k in a) { ks.push(k); Object.defineProperty(a, '1', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0");
+
+        let out = keys(
+            "const a = [1, , 3]; for (const k in a) { ks.push(k); Object.defineProperty(a, '2', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0");
+
+        let out = keys(
+            "const a = [1, 2]; a.z = 3; for (const k in a) { ks.push(k); Object.defineProperty(a, 'z', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0,1");
+
+        let out = keys(
+            "const f = function () {}; f.a = 1; f.b = 2; for (const k in f) { ks.push(k); Object.defineProperty(f, 'b', { enumerable: false }); }",
+        );
+        assert_eq!(out, "a");
+
+        let out = keys(
+            "const w = new String('x'); w.a = 1; w.b = 2; for (const k in w) { ks.push(k); Object.defineProperty(w, 'b', { enumerable: false }); }",
+        );
+        assert_eq!(out, "0,a");
+
+        let out = keys(
+            "const p = { p2: 2 }; const o = Object.create(p, { p1: { value: 1, enumerable: true }, p2: { value: 2, enumerable: false } }); for (const k in o) ks.push(k);",
+        );
+        assert_eq!(out, "p1");
+    }
+
+    #[test]
     fn for_in_deleted_properties() {
         let keys = |src: &str| run_js(&format!("const ks = []; {src}\nks.join();"));
 
