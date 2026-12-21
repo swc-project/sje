@@ -1392,6 +1392,48 @@ mod tests {
     }
 
     #[test]
+    fn member_assignment_evaluation_order() {
+        let log = "var log = [], obj = {}; function o() { log.push('o'); return obj; } function k() { log.push('k'); return 'p'; } function v() { log.push('v'); return 1; }";
+
+        let out = run_js(&format!("{log}\no()[k()] = v(); log.join();"));
+        assert_eq!(out, "o,k,v");
+
+        let out = run_js(&format!("{log}\no().p = v(); log.join();"));
+        assert_eq!(out, "o,v");
+
+        let out = run_js(&format!("{log}\no()[k()] += v(); log.join();"));
+        assert_eq!(out, "o,k,v");
+
+        let out = run_js(&format!(
+            "{log}\ntry {{ var u; u[k()] = v(); }} catch (e) {{}}\nlog.join();"
+        ));
+        assert_eq!(out, "k,v");
+
+        let out = run_js("var a = [], i = 0; a[i++] = i; a[0];");
+        assert_eq!(out, "1");
+
+        let out = run_js("var a = { n: 1 }, b = { n: 2 }; a.x = (a = b, 1); [a.x, b.x].join();");
+        assert_eq!(out, ",");
+
+        let out =
+            run_js("function f() { var a = [0, 0], j = 0; a[j] = j = 1; return a.join(); }\nf();");
+        assert_eq!(out, "1,0");
+
+        let out = run_js(
+            "function f() { var q = {}, key = 'a'; q[key] = (key = 'b', 5); return JSON.stringify(q); }\nf();",
+        );
+        assert_eq!(out, r#"{"a":5}"#);
+
+        let out = run_js(
+            "class C { #x = 1; m() { this.#x = (this, 2); return this.#x; } }\nnew C().m();",
+        );
+        assert_eq!(out, "2");
+
+        let out = run_js("var p = {}; var r = p.a = p.b = 3; [r, p.a, p.b].join();");
+        assert_eq!(out, "3,3,3");
+    }
+
+    #[test]
     fn postfix_update_expressions() {
         assert_eq!(
             run_js("var x = '1'; var y = x++; typeof y + y + x;"),
@@ -12038,7 +12080,7 @@ mod tests {
         let out = run_js(
             "function f() { let o = {}; let v = 10; (v = 20, o).k = v; o[v = 30] = v; return [o.k, o[30]].join(','); }\nf();",
         );
-        assert_eq!(out, "10,20");
+        assert_eq!(out, "20,30");
 
         let out = run_js(
             "function f() { let a = [0, 0, 0]; let i = 1; a[i] = i; a[2] = -i; return a.join(','); }\nf();",

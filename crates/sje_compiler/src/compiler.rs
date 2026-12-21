@@ -10042,6 +10042,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     _ => {}
                 }
             }
+            if let AssignmentTargetData::SimpleAssignmentTarget(simple) =
+                self.ast.assignment_target_data(left)
+                && let SimpleAssignmentTargetData::MemberExpression(mem) =
+                    self.ast.simple_assignment_target_data(simple)
+            {
+                self.compile_member_assignment(mem, right, dst)?;
+                return Ok(());
+            }
             self.compile_named_expr_into(right, dst, fn_name)?;
             self.store_assignment_target(left, dst)?;
             return Ok(());
@@ -10318,6 +10326,52 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             _ => unreachable!(),
         };
         self.cur_mut().emit(instr);
+        Ok(())
+    }
+
+    /// Compiles `obj[key] = right` for a non-`super` member target into `dst`. ECMA-262
+    /// evaluates the object and the key before `right`, so a write in `right` to a local that
+    /// holds the object or the key must not change the target.
+    fn compile_member_assignment(
+        &mut self,
+        mem: MemberExpression<B>,
+        right: Expr<B>,
+        dst: u16,
+    ) -> CompileResult {
+        let save = self.cur().next_reg;
+        let right_writes = self.expr_may_write_local_reg(right);
+        // `right` is compiled into `dst`, which can be the register of a local operand.
+        let obj_start = self.cur().next_reg;
+        let obj_reg = self.compile_operand(mem.object(self.ast))?;
+        let obj_reg = if obj_reg < obj_start
+            && (obj_reg == dst || right_writes || self.member_key_may_write_local_reg(mem))
+        {
+            let copy = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::Move {
+                dst: copy,
+                src: obj_reg,
+            });
+            copy
+        } else {
+            obj_reg
+        };
+        let key_start = self.cur().next_reg;
+        let key = match self.compile_member_target_key_operand(mem)? {
+            MemberTargetKey::Computed(key_reg)
+                if key_reg < key_start && (key_reg == dst || right_writes) =>
+            {
+                let copy = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::Move {
+                    dst: copy,
+                    src: key_reg,
+                });
+                MemberTargetKey::Computed(copy)
+            }
+            key => key,
+        };
+        self.compile_expr_into(right, dst)?;
+        self.emit_member_store(obj_reg, key, dst)?;
+        self.cur_mut().next_reg = save;
         Ok(())
     }
 
