@@ -88,6 +88,10 @@ pub enum PromiseReaction {
     /// Awaits the argument of an external `asyncGen.return(val)` call before
     /// settling the queued request and draining subsequent requests.
     AsyncGenReturn { gen_obj: ObjId, promise_id: ObjId },
+    /// Settles the asynchronous evaluation of the module with namespace object `namespace`
+    /// (ECMA-262 AsyncModuleExecutionFulfilled and AsyncModuleExecutionRejected) when the
+    /// promise of its body settles.
+    ModuleAsync { namespace: ObjId },
 }
 
 impl PromiseReaction {
@@ -125,6 +129,7 @@ impl PromiseReaction {
                 f(JsValue::from_obj_id(gen_obj));
                 f(JsValue::from_obj_id(promise_id));
             }
+            Self::ModuleAsync { namespace } => f(JsValue::from_obj_id(namespace)),
         }
     }
 }

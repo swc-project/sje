@@ -8389,6 +8389,125 @@ mod tests {
         assert_eq!(out, "undefined,Deferred Module,1,d");
     }
 
+    fn run_esm_failed(entry_src: &str, modules: &[(&str, &str)]) -> (bool, String) {
+        let compiled = sje_compiler::compile_module_source(entry_src, "entry.mjs").unwrap();
+        let mut heap = Heap::new();
+        heap.enable_output_capture();
+        let mut vm = Vm::new(compiled, &mut heap);
+        for &(spec, src) in modules {
+            vm.register_virtual_module(spec, src);
+        }
+        let failed = vm.run_module(&mut heap, "entry.mjs").is_err();
+        (failed, heap.captured_output().join(","))
+    }
+
+    #[test]
+    fn async_modules() {
+        let a = (
+            "a.mjs",
+            "globalThis.log ||= []; log.push('a1'); await null; log.push('a2');",
+        );
+        let b = (
+            "b.mjs",
+            "globalThis.log ||= []; log.push('b1'); await null; log.push('b2');",
+        );
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; log.push('main'); console.log(log.join());",
+            &[a, b],
+        );
+        assert_eq!(out, "a1,b1,a2,b2,main");
+
+        let out = run_esm(
+            "import './a.mjs'; import './s.mjs'; log.push('main'); console.log(log.join());",
+            &[a, ("s.mjs", "import './a.mjs'; log.push('s');")],
+        );
+        assert_eq!(out, "a1,a2,s,main");
+
+        let out = run_esm(
+            "import './s.mjs'; log.push('main'); console.log(log.join());",
+            &[a, ("s.mjs", "import './a.mjs'; log.push('s');")],
+        );
+        assert_eq!(out, "a1,a2,s,main");
+
+        let out = run_esm(
+            "import './a.mjs'; export default globalThis.v;",
+            &[("a.mjs", "await null; globalThis.v = 'set';")],
+        );
+        assert_eq!(out, "set");
+
+        let out = run_esm(
+            "import './a.mjs'; import './b.mjs'; log.push('main'); console.log(log.join());",
+            &[
+                (
+                    "a.mjs",
+                    "globalThis.log ||= []; log.push('a1'); await null; await null; log.push('a2');",
+                ),
+                (
+                    "b.mjs",
+                    "globalThis.log ||= []; log.push('b1'); await null; log.push('b2');",
+                ),
+            ],
+        );
+        assert_eq!(out, "a1,b1,b2,a2,main");
+
+        let out = run_esm_with_gc(
+            "import './a.mjs'; import './b.mjs'; log.push('main'); console.log(log.join());",
+            &[a, b],
+            Some(1),
+        );
+        assert_eq!(out, "a1,b1,a2,b2,main");
+
+        let out = run_esm(
+            "Promise.resolve().then(() => console.log('micro')); await new Promise(() => {}); console.log('after');",
+            &[],
+        );
+        assert_eq!(out, "micro");
+
+        let (failed, output) = run_esm_failed(
+            "const r = await new Promise(() => {}); console.log('after', r);",
+            &[],
+        );
+        assert!(!failed);
+        assert_eq!(output, "");
+
+        let out = run_esm(
+            "import('./t.mjs').then(() => console.log('resolved', globalThis.v));",
+            &[("t.mjs", "await null; await null; globalThis.v = 1;")],
+        );
+        assert_eq!(out, "resolved 1");
+
+        let out = run_esm(
+            "import('./t.mjs').catch(e => console.log(e.message));",
+            &[("t.mjs", "await null; throw new Error('x');")],
+        );
+        assert_eq!(out, "x");
+
+        let (failed, output) = run_esm_failed(
+            "import './rej.mjs'; console.log('importer');",
+            &[("rej.mjs", "await Promise.reject(new Error('x'));")],
+        );
+        assert!(failed);
+        assert_eq!(output, "");
+
+        let (failed, output) = run_esm_failed(
+            "import './s.mjs'; console.log('importer');",
+            &[
+                ("s.mjs", "import './rej.mjs'; console.log('s');"),
+                ("rej.mjs", "await null; throw new Error('x');"),
+            ],
+        );
+        assert!(failed);
+        assert_eq!(output, "");
+
+        let (failed, output) = run_esm_failed(
+            "try { await Promise.reject(1); } catch { console.log('caught'); }",
+            &[],
+        );
+        assert!(!failed);
+        assert_eq!(output, "caught");
+    }
+
     #[test]
     fn es_modules() {
         let out = run_esm(
@@ -8702,10 +8821,10 @@ mod tests {
             "import './a.mjs'; console.log('entry');",
             &[(
                 "a.mjs",
-                "export const first = 1; const selfNs = await import('./a.mjs'); const entryNs = await import('./entry.mjs'); console.log(selfNs.first + ':' + typeof entryNs);",
+                "export const first = 1; import('./a.mjs').then(selfNs => import('./entry.mjs').then(entryNs => console.log(selfNs.first + ':' + typeof entryNs)));",
             )],
         );
-        assert_eq!(out, "1:object\nentry");
+        assert_eq!(out, "entry\n1:object");
     }
 
     #[test]

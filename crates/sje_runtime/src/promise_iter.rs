@@ -581,6 +581,15 @@ impl Heap {
                         }
                         PromiseStatus::Pending => {}
                     },
+                    PromiseReaction::ModuleAsync { namespace } => match status {
+                        PromiseStatus::Fulfilled(val) => {
+                            invoker.finish_async_module(self, namespace, Ok(val))?;
+                        }
+                        PromiseStatus::Rejected(reason) => {
+                            invoker.finish_async_module(self, namespace, Err(reason))?;
+                        }
+                        PromiseStatus::Pending => {}
+                    },
                     PromiseReaction::AsyncGenReturn {
                         gen_obj,
                         promise_id: target_promise,

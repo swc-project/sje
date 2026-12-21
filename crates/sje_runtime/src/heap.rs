@@ -101,6 +101,19 @@ pub trait JsInvoker {
         ))
     }
 
+    /// Settles the asynchronous evaluation of the module with namespace object `namespace`
+    /// after the promise of its body settled with `outcome`.
+    fn finish_async_module(
+        &mut self,
+        _heap: &mut Heap,
+        _namespace: ObjId,
+        _outcome: Result<JsValue, JsValue>,
+    ) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "module evaluation requires an active VM",
+        ))
+    }
+
     fn resume_async_generator(
         &mut self,
         _heap: &mut Heap,
