@@ -312,7 +312,7 @@ fn execute_vm(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("{}", heap.format_uncaught(&err));
             ExitCode::FAILURE
         }
     }
@@ -360,7 +360,7 @@ fn execute_jit(
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("{}", heap.format_uncaught(&err));
             ExitCode::FAILURE
         }
     }
@@ -402,7 +402,7 @@ fn run_source(
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("{err}");
+                eprintln!("{}", heap.format_uncaught(&err));
                 ExitCode::FAILURE
             }
         };
