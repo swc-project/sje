@@ -1847,6 +1847,23 @@ fn merge_sort_by(
     Ok(())
 }
 
+/// Stable merge sort with a user comparator (`SortCompare` with `comparefn`).
+pub(crate) fn merge_sort_with(
+    items: &mut [JsValue],
+    heap: &mut Heap,
+    inv: &mut dyn JsInvoker,
+    cmp: JsValue,
+) -> JsResult<()> {
+    merge_sort_by(items, heap, inv, &mut |heap, inv, a, b| {
+        let res = inv.invoke(heap, cmp, JsValue::UNDEFINED, &[a, b])?;
+        let order = match res.as_i32() {
+            Some(v) => v as f64,
+            None => heap.to_number_checked(inv, res)?,
+        };
+        Ok(order > 0.0)
+    })
+}
+
 /// Converts `v` for the default `SortCompare`. The caller roots `v`.
 fn sort_key(heap: &mut Heap, inv: &mut dyn JsInvoker, v: JsValue) -> JsResult<SortKey> {
     Ok(if let Some(sid) = v.as_str_id() {
@@ -1870,14 +1887,7 @@ fn sort_values(
     let total = items.len();
     items.retain(|v| !v.is_undefined());
     if let Some(cmp) = cmp {
-        merge_sort_by(items, heap, inv, &mut |heap, inv, a, b| {
-            let res = inv.invoke(heap, cmp, JsValue::UNDEFINED, &[a, b])?;
-            let order = match res.as_i32() {
-                Some(v) => v as f64,
-                None => heap.to_number_checked(inv, res)?,
-            };
-            Ok(order > 0.0)
-        })?;
+        merge_sort_with(items, heap, inv, cmp)?;
     } else if items.len() > 1 {
         // A single value is never compared, so it is never converted to a string.
         if items.iter().any(|v| v.is_object_like() || v.is_symbol()) {
