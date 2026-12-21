@@ -1091,10 +1091,11 @@ pub struct Vm {
     module_records: ModuleRecords,
     /// The number of interpreter loops that are active on the host stack.
     native_depth: u32,
-    /// Whether compiled native code is running as the outermost host. Its frames hold
-    /// computed property keys in Rust locals, as an interpreter loop does, but they are not
-    /// counted in `native_depth`.
-    native_host: bool,
+    /// The number of native frames that are active on the host stack outside an interpreter
+    /// loop: compiled native code, and builtins that the host called directly. Their frames
+    /// hold computed property keys in Rust locals, as an interpreter loop does, but they are
+    /// not counted in `native_depth`.
+    native_hosts: u32,
     /// The host stack position where the outermost active interpreter loop started.
     native_stack_base: usize,
     /// The number of host stack bytes that nested interpreter loops may use.
@@ -1142,7 +1143,7 @@ impl Vm {
             module_states: HashMap::new(),
             module_records: ModuleRecords::default(),
             native_depth: 0,
-            native_host: false,
+            native_hosts: 0,
             native_stack_base: 0,
             native_stack_limit: DEFAULT_NATIVE_STACK_LIMIT,
         }
@@ -1161,17 +1162,17 @@ impl Vm {
         self.native_stack_limit = bytes;
     }
 
-    /// Records that compiled native code runs as the outermost host. Its callbacks into
-    /// the interpreter then count as nested for the collector, as they do under an
-    /// interpreter loop. Call [`Self::leave_native_host`] when the native code returns.
+    /// Records that native code runs on the host stack outside an interpreter loop. Its
+    /// callbacks into the interpreter then count as nested for the collector, as they do
+    /// under an interpreter loop. Call [`Self::leave_native_host`] when the native code
+    /// returns.
     pub fn enter_native_host(&mut self) {
-        self.native_host = true;
+        self.native_hosts += 1;
     }
 
-    /// Records that the compiled native code that [`Self::enter_native_host`] announced
-    /// has returned.
+    /// Records that the native code that [`Self::enter_native_host`] announced has returned.
     pub fn leave_native_host(&mut self) {
-        self.native_host = false;
+        self.native_hosts -= 1;
     }
 
     #[inline]
@@ -7189,7 +7190,7 @@ impl Vm {
         }
         // Native code that runs a nested interpreter loop can hold a computed property key
         // in a Rust local, which the collector does not see.
-        heap.set_weak_intern_sweep(self.native_depth + u32::from(self.native_host) <= 1);
+        heap.set_weak_intern_sweep(self.native_depth + self.native_hosts <= 1);
         heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
         // Scrub unused register slots above `regs_top` after sweeping so
         // functions with `needs_reg_init == false` never inherit freed heap
@@ -7868,9 +7869,14 @@ impl JsInvoker for Vm {
             let effective_this = cl.bound_this.unwrap_or(this_val);
             return self.call_proto(heap, proto_id, Some(fid), effective_this, args, None);
         }
+        // A native function that runs here can hold computed property keys in Rust locals
+        // while it calls back into the interpreter, so the collector counts it as nesting.
         if let Some(nid) = callee.as_native_fn_id() {
             let func = heap.native_fn(nid).func;
-            return func(heap, self, this_val, args);
+            self.enter_native_host();
+            let res = func(heap, self, this_val, args);
+            self.leave_native_host();
+            return res;
         }
         if let Some(oid) = callee.as_obj_id() {
             match heap.get_object(oid).exotic() {
@@ -7880,7 +7886,9 @@ impl JsInvoker for Vm {
                 Some(ExoticObject::BoundNative { func, state, .. }) => {
                     let (func, state) = (*func, *state);
                     let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    self.enter_native_host();
                     let res = func(heap, self, JsValue::from_obj_id(state), args);
+                    self.leave_native_host();
                     heap.truncate_gc_roots(root_mark);
                     return res;
                 }
@@ -7894,14 +7902,20 @@ impl JsInvoker for Vm {
                     return self.invoke(heap, target, bound_this, &final_args);
                 }
                 Some(ExoticObject::Proxy(_)) => {
-                    return heap.proxy_apply(self, oid, this_val, args);
+                    self.enter_native_host();
+                    let res = heap.proxy_apply(self, oid, this_val, args);
+                    self.leave_native_host();
+                    return res;
                 }
                 _ => {}
             }
             if let Some(slots) = heap.native_call_slots(oid) {
                 let nid = slots.call;
                 let func = heap.native_fn(nid).func;
-                return func(heap, self, this_val, args);
+                self.enter_native_host();
+                let res = func(heap, self, this_val, args);
+                self.leave_native_host();
+                return res;
             }
         }
         Err(JsError::type_error(format!(

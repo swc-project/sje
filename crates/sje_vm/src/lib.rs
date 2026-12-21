@@ -12691,6 +12691,31 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn host_called_builtin_keeps_computed_keys() {
+        use sje_runtime::JsInvoker;
+
+        let src = "globalThis.each = Array.prototype.forEach; globalThis.arr = [1]; globalThis.cb = function () { for (let i = 0; i < 3000; i++) { const o = {}; o['k' + i] = i; } };";
+        let module = compile_source(src, "host_builtin.js").unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        vm.run(&mut heap).unwrap();
+        let global = JsValue::from_obj_id(heap.global_obj);
+        let global_get = |heap: &mut Heap, name: &str| {
+            let key = heap.intern(name);
+            heap.get_property(global, key).unwrap()
+        };
+        let (each, arr, cb) = (
+            global_get(&mut heap, "each"),
+            global_get(&mut heap, "arr"),
+            global_get(&mut heap, "cb"),
+        );
+        heap.set_gc_threshold(64);
+        vm.invoke(&mut heap, each, arr, &[cb]).unwrap();
+        assert!(heap.gc_collections > 0);
+        assert!(heap.shapes.live_len() > 3000);
+    }
+
+    #[test]
     fn coerced_short_string_gc_rooting() {
         let out = run_js_with_gc(
             "({ valueOf() { return 'x'.repeat(2); } }) + ({ valueOf() { for (let i = 0; i < 64; i++) String(i); return 1; } });",
