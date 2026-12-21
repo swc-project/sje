@@ -581,6 +581,26 @@ mod tests {
     }
 
     #[test]
+    fn console_error_accessors() {
+        let out = run_js(
+            "class V extends Error { get name() { return 'V'; } }; console.log(new V('bad'))",
+        );
+        assert_eq!(out, "V: bad");
+
+        let out =
+            run_js("class M extends Error { get message() { return 'G'; } }; console.log(new M())");
+        assert_eq!(out, "Error: G");
+
+        let out = run_js(
+            "class E extends Error { constructor(m) { super(m); this.name = 'E'; } }; console.log(new E('x'))",
+        );
+        assert_eq!(out, "E: x");
+
+        let out = run_js("console.log(new Error('plain'))");
+        assert_eq!(out, "Error: plain");
+    }
+
+    #[test]
     fn console_group_indentation() {
         let out = run_js(
             "console.group('G'); console.log('a\\nb'); console.error('c\\nd'); console.groupEnd()",
