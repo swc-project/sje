@@ -1212,6 +1212,14 @@ mod tests {
         let result = run_js("(function (arguments) { var arguments; return arguments; })(7)");
         assert_eq!(result, "7");
 
+        let result = run_js("(function (arguments = 7) { var arguments; return arguments; })()");
+        assert_eq!(result, "7");
+
+        let result = run_js(
+            "(function (arguments = 7, a = () => 0) { var arguments; return arguments; })()",
+        );
+        assert_eq!(result, "7");
+
         let result = run_js(
             "(function () { return (() => { var arguments = 3; return arguments; })(); })(1)",
         );

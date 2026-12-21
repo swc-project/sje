@@ -7306,7 +7306,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // simple parameter list has a mapped arguments object.
         let mapped_arguments =
             !is_arrow && !self.cur().strict && !has_rest && self.has_simple_params(items);
-        let arguments_use = if is_arrow {
+        // A parameter named `arguments` replaces the arguments object, and a `var arguments`
+        // of the body starts with the value of that parameter (ECMA-262
+        // FunctionDeclarationInstantiation step 22).
+        let arguments_use = if is_arrow || self.has_param_named(items, rest, "arguments") {
             None
         } else {
             self.arguments_use(fn_node)
@@ -8022,6 +8025,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 FormalParameterPatternData::BindingIdentifier(_)
             )
         })
+    }
+
+    /// Whether a formal parameter of `items` or `rest` binds the name `name`.
+    fn has_param_named(
+        &self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+        name: &str,
+    ) -> bool {
+        let mut idents = Vec::new();
+        self.collect_param_idents(items, rest, &mut idents);
+        idents.iter().any(|var| var.name == name)
     }
 
     /// Collects the binding identifiers of the formal parameters `items` and `rest` into `out`.
