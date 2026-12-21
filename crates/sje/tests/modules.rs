@@ -92,6 +92,39 @@ fn extensionless_imports() {
 }
 
 #[test]
+fn extensionless_directory() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extensionless_directory");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("utils")).unwrap();
+    fs::write(dir.join("utils/index.js"), "export default 'index';").unwrap();
+    fs::write(dir.join("utils.mjs"), "export default 'mjs';").unwrap();
+    let out = run_module(&dir, "import x from './utils'; console.log(x);");
+    assert_eq!(out, "mjs\n");
+
+    fs::write(dir.join("utils.js"), "export default 'js';").unwrap();
+    let out = run_module(&dir, "import x from './utils'; console.log(x);");
+    assert_eq!(out, "js\n");
+
+    fs::remove_file(dir.join("utils.js")).unwrap();
+    fs::remove_file(dir.join("utils.mjs")).unwrap();
+    fs::write(dir.join("utils.json"), "\"json\"").unwrap();
+    let out = run_module(
+        &dir,
+        "import x from './utils' with { type: 'json' }; console.log(x);",
+    );
+    assert_eq!(out, "json\n");
+
+    fs::remove_file(dir.join("utils.json")).unwrap();
+    fs::write(dir.join("main.mjs"), "import './utils';").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sje"))
+        .current_dir(&dir)
+        .args(["run", "main.mjs"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[test]
 fn memory_only_imports() {
     use sje_compiler::compile_module_source;
     use sje_runtime::Heap;
