@@ -2876,6 +2876,11 @@ fn array_join(
     };
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(this_val);
+    if let Some(sid) = sep_sid {
+        // A converted separator is reachable only through this local, so an
+        // element getter or `toString()` that collects garbage must not free it.
+        heap.push_temp_root(JsValue::from_str_id(sid));
+    }
     heap.active_array_joins.push(this_val);
     let res = (|| -> JsResult<array_proto::JoinBuf> {
         let mut out = array_proto::JoinBuf::default();

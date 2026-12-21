@@ -2076,6 +2076,11 @@ pub(crate) fn join(
         } else {
             Some(heap.to_string_checked(inv, sep_val)?)
         };
+        if let Some(sid) = sep_sid {
+            // `with_object` releases this root. The converted separator is
+            // reachable only through this local while the elements convert.
+            heap.push_temp_root(JsValue::from_str_id(sid));
+        }
         let Some(out) = with_join_guard(heap, inv, o, |heap, inv| {
             let mut out = JoinBuf::default();
             for k in 0..len {

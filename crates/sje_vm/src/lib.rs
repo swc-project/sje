@@ -349,6 +349,21 @@ mod tests {
     }
 
     #[test]
+    fn join_separator_survives_gc() {
+        let churn = "for (let i = 0; i < 64; i++) globalThis.sink = { i, s: 's' + i };";
+        let el = format!("{{ toString() {{ {churn} return 'e'; }} }}");
+        let sep = "{ toString() { return 'a-' + 'b'.repeat(2); } }";
+
+        let out = run_js_with_temp_root_gc(&format!("[{el}, {el}, {el}].join({sep});"));
+        assert_eq!(out, "ea-bbea-bbe");
+
+        let out = run_js_with_temp_root_gc(&format!(
+            "Array.prototype.join.call({{ length: 3, 0: {el}, 1: {el}, 2: {el} }}, {sep});"
+        ));
+        assert_eq!(out, "ea-bbea-bbe");
+    }
+
+    #[test]
     fn container_growth_triggers_collection() {
         let (out, gcs) = run_js_gc_after_setup(
             "function f() { const m = new Map(); for (let i = 0; i < 1000; i++) m.set(i, 1); return m.size; } let n = 0; for (let r = 0; r < 4; r++) n += f(); n",
