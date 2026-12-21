@@ -22,15 +22,44 @@ use crate::{
     optimizer::optimize_module,
 };
 
+/// Position of a compile diagnostic in a named source. Lines and columns start at 1, and a
+/// column counts UTF-16 code units like a JavaScript string index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceLocation {
+    pub filename: String,
+    pub line: u32,
+    pub column: u32,
+}
+
 /// Compilation error with source diagnostic messages.
 #[derive(Clone, Debug)]
 pub struct CompileError {
     pub message: String,
+    /// Position of the first diagnostic, when the diagnostic has a source span.
+    pub location: Option<SourceLocation>,
 }
 
+impl CompileError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            location: None,
+        }
+    }
+}
+
+/// Writes the message and, when known, the position as `message (file:line:column)`.
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message)?;
+        if let Some(location) = &self.location {
+            write!(
+                f,
+                " ({}:{}:{})",
+                location.filename, location.line, location.column
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -56,9 +85,7 @@ impl CompileFailure {
     #[cold]
     #[inline(never)]
     fn error(message: impl Into<String>) -> Self {
-        Self::Error(Box::new(CompileError {
-            message: message.into(),
-        }))
+        Self::Error(Box::new(CompileError::new(message)))
     }
 
     #[cold]
@@ -150,6 +177,12 @@ fn compile_eval(
             Some(ctx),
             &unpaired,
         )
+        // The directive moved the source offsets, so the position does not match the caller's
+        // source.
+        .map_err(|e| CompileError {
+            location: None,
+            ..e
+        })
     } else {
         compile_with_source_type(source, filename, SourceType::Script, Some(ctx), &unpaired)
     }
@@ -374,13 +407,41 @@ fn with_parser_allocator<R>(f: impl FnOnce(&Allocator) -> R) -> R {
     (f.take().unwrap())(&alloc)
 }
 
-fn check_diagnostics(diagnostics: &[Diagnostic]) -> Result<(), CompileError> {
-    if diagnostics.is_empty() {
+fn check_diagnostics(
+    diagnostics: &[Diagnostic],
+    source: &str,
+    filename: &str,
+) -> Result<(), CompileError> {
+    let Some(first) = diagnostics.first() else {
         return Ok(());
-    }
+    };
     let messages: Vec<_> = diagnostics.iter().map(|d| d.message.to_string()).collect();
     Err(CompileError {
         message: format!("SyntaxError: {}", messages.join("; ")),
+        location: source_location(source, filename, first.span.start),
+    })
+}
+
+/// Maps a byte offset of `source` to a 1-based line and UTF-16 column. Line breaks are the
+/// ECMAScript line terminators, and `\r\n` counts once.
+fn source_location(source: &str, filename: &str, offset: u32) -> Option<SourceLocation> {
+    let head = source.get(..usize::try_from(offset).ok()?)?;
+    let (mut line, mut column) = (1, 1);
+    let mut chars = head.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                line += 1;
+                column = 1;
+            }
+            _ => column += c.len_utf16() as u32,
+        }
+    }
+    Some(SourceLocation {
+        filename: filename.to_owned(),
+        line,
+        column,
     })
 }
 
@@ -403,7 +464,7 @@ fn compile_with_source_type(
         };
 
         let mut parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
-        check_diagnostics(&parsed.diagnostics)?;
+        check_diagnostics(&parsed.diagnostics, source, filename)?;
         if typescript {
             use swc_next_ecma_transformer::{
                 Transformer, TransformerOptions, normalize::Normalizer,
@@ -416,7 +477,7 @@ fn compile_with_source_type(
                     check_syntax: SyntaxChecks::all(),
                 },
             );
-            check_diagnostics(&analyzed.diagnostics)?;
+            check_diagnostics(&analyzed.diagnostics, source, filename)?;
             let transformed = Transformer::transform(
                 analyzed.semantic,
                 TransformerOptions {
@@ -425,7 +486,7 @@ fn compile_with_source_type(
                     ..Default::default()
                 },
             );
-            check_diagnostics(&transformed.diagnostics)?;
+            check_diagnostics(&transformed.diagnostics, source, filename)?;
         }
 
         // Fast path for clean non-strict JS scripts: flat O(node_count) NodeKind
@@ -457,7 +518,7 @@ fn compile_with_source_type(
                 check_syntax: SyntaxChecks::all(),
             },
         );
-        check_diagnostics(&sem_ret.diagnostics)?;
+        check_diagnostics(&sem_ret.diagnostics, source, filename)?;
 
         let semantic = sem_ret.semantic.semantic();
         // SAFETY: Only handles that `semantic` recorded for this same AST are read through
@@ -504,9 +565,9 @@ fn check_direct_eval_early_errors(
                 }
             });
             if declares_var {
-                return Err(CompileError {
-                    message: format!("SyntaxError: Identifier '{name}' has already been declared"),
-                });
+                return Err(CompileError::new(format!(
+                    "SyntaxError: Identifier '{name}' has already been declared"
+                )));
             }
         }
     }
@@ -528,10 +589,9 @@ fn check_direct_eval_early_errors(
                 scope = s.parent;
             }
             if !in_function {
-                return Err(CompileError {
-                    message: "SyntaxError: 'arguments' is not allowed in class field initializer"
-                        .to_owned(),
-                });
+                return Err(CompileError::new(
+                    "SyntaxError: 'arguments' is not allowed in class field initializer",
+                ));
             }
         }
     }
@@ -12016,6 +12076,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn syntax_error_location() {
+        fn location(source: &str) -> Option<(String, u32, u32)> {
+            let l = compile_source(source, "bad.js").unwrap_err().location?;
+            Some((l.filename, l.line, l.column))
+        }
+
+        assert_eq!(location("let = ;"), Some(("bad.js".into(), 1, 7)));
+        assert_eq!(
+            location("\n\r\n\u{2028}let = ;"),
+            Some(("bad.js".into(), 4, 7))
+        );
+        assert_eq!(
+            location("'\u{1F600}'; let = ;"),
+            Some(("bad.js".into(), 1, 13))
+        );
+
+        let module = compile_module_source("export default 1;\nlet = ;", "m.mjs").unwrap_err();
+        assert_eq!(
+            module.location.map(|l| (l.filename, l.line)),
+            Some(("m.mjs".into(), 2))
+        );
+    }
+
+    #[test]
     fn const_key_preserves_float_bit_patterns() {
         let pos_zero = ConstKey::from_const(&ConstValue::Float(0.0));
         let neg_zero = ConstKey::from_const(&ConstValue::Float(-0.0));
@@ -12335,9 +12419,7 @@ mod tests {
                 };
                 let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
                 if !parsed.diagnostics.is_empty() {
-                    return Err(CompileError {
-                        message: "SyntaxError".to_owned(),
-                    });
+                    return Err(CompileError::new("SyntaxError"));
                 }
                 let sem_ret = swc_next_ecma_semantic::analyze(
                     &parsed.ast,
@@ -12346,9 +12428,7 @@ mod tests {
                     },
                 );
                 if !sem_ret.diagnostics.is_empty() {
-                    return Err(CompileError {
-                        message: "SyntaxError".to_owned(),
-                    });
+                    return Err(CompileError::new("SyntaxError"));
                 }
                 let semantic = sem_ret.semantic.semantic();
                 // SAFETY: Only handles from this AST are read, and it is not mutated.

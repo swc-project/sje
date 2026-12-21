@@ -1402,9 +1402,8 @@ impl Vm {
         newly_cached.push((key.to_owned(), ns));
 
         let compiled = match source {
-            ModuleSource::Source(text) if !is_json => {
-                compile_module_source(&text, key).map_err(|e| JsError::syntax_error(e.message))?
-            }
+            ModuleSource::Source(text) if !is_json => compile_module_source(&text, key)
+                .map_err(|e| JsError::syntax_error(e.to_string()))?,
             ModuleSource::Json(text) | ModuleSource::Source(text) => {
                 let parsed = sje_runtime::json::json_parse(heap, &text)?;
                 let def_key = heap.intern("default");
