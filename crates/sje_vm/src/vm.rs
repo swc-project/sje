@@ -1642,7 +1642,7 @@ impl Vm {
         self.cycle_root_chain(key).iter().all(|root| {
             !matches!(
                 self.module_states.get(*root),
-                Some(ModuleEvalState::Evaluating { .. })
+                Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::EvaluatingAsync { .. })
             )
         })
     }

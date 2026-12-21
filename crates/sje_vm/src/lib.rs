@@ -9899,6 +9899,16 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             ],
         );
         assert_eq!(out, "c\n1");
+
+        let out = run_esm(
+            "import('./a.mjs'); import.defer('./b.mjs').then(() => console.log('resolved'));",
+            &[
+                ("a.mjs", "import './b.mjs'; await import('./c.mjs');"),
+                ("b.mjs", "import './a.mjs';"),
+                ("c.mjs", "console.log('c');"),
+            ],
+        );
+        assert_eq!(out, "c\nresolved");
     }
 
     #[test]
