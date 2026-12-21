@@ -8512,6 +8512,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         });
         let inner_name = name.filter(|_| !bind_decl);
+        // Evaluate the class decorators in source order before the heritage. They run in the
+        // scope around the class, so the inner binding of the class name does not shadow the
+        // variables that they use. Their registers stay allocated until the end of the class
+        // definition.
+        let save = self.cur().next_reg;
+        let mut class_dec_regs = Vec::new();
+        for id in class_decorators.iter() {
+            let dec = self.ast.get_node_in_sub_range(id);
+            class_dec_regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
+        }
+
         let entered_class_scope =
             has_computed_keys || has_private_members || inner_name.is_some() || has_decorators;
         if entered_class_scope {
@@ -8524,8 +8535,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut()
                 .declare_local_with_const(Cow::Borrowed(name), true, true)
         });
-
-        let save = self.cur().next_reg;
 
         // Allocate a fresh runtime private brand per class evaluation if this class declares private members.
         if has_private_members {
@@ -8592,14 +8601,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
-        // Evaluate the class decorators in source order before the heritage, and create the
-        // lists that `addInitializer` fills. These registers stay allocated until the end of
-        // the class definition.
-        let mut class_dec_regs = Vec::new();
-        for id in class_decorators.iter() {
-            let dec = self.ast.get_node_in_sub_range(id);
-            class_dec_regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
-        }
+        // Create the lists that `addInitializer` fills. These registers stay allocated until
+        // the end of the class definition.
         let has_instance_method_decorators = elements.iter().any(|id| {
             let elem = self.ast.get_node_in_sub_range(id);
             self.is_decorated_method(elem, false)

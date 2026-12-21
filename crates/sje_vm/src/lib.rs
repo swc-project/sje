@@ -750,6 +750,10 @@ mod tests {
         assert_eq!(result, "string [x]");
 
         let result =
+            run_js("const C = () => { console.log('decorated'); }; const D = @C class C {};");
+        assert_eq!(result, "decorated");
+
+        let result =
             run_js("function d(n) { return () => console.log(n); } @d(1) @d(2) @d(3) class A {}");
         assert_eq!(result, "3\n2\n1");
 
