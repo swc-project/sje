@@ -12433,6 +12433,66 @@ mod tests {
     }
 
     #[test]
+    fn string_append_in_loop() {
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 200000; i++) s += 'ab'; s === 'ab'.repeat(200000)",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 200000; i++) s += i; s.length + ',' + s.slice(-6)",
+        );
+        assert_eq!(out, "1088890,199999");
+
+        let out = run_js("var s = ''; for (var i = 0; i < 200000; i++) s = s + 'ab' + i; s.length");
+        assert_eq!(out, "1488890");
+
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 200000; i++) s += 'é'; s.length + ',' + s.charCodeAt(199999)",
+        );
+        assert_eq!(out, "200000,233");
+    }
+
+    #[test]
+    fn string_append_aliasing() {
+        let out = run_js("var a = 'x'.repeat(300); var b = a + 'y'; a.length + ',' + b.length");
+        assert_eq!(out, "300,301");
+
+        let out = run_js(
+            "var a = ''; for (var i = 0; i < 1000; i++) a += 'ab'; var b = a; a += 'c'; b += 'd'; a.slice(-3) + b.slice(-3)",
+        );
+        assert_eq!(out, "abcabd");
+
+        let out = run_js(
+            "var a = 'x'.repeat(300); var b = a + 'y'; var c = a + 'z'; var d = b + 'w'; var e = b + 'v'; [b, c, d, e].map(s => s.slice(-2)).join()",
+        );
+        assert_eq!(out, "xy,xz,yw,yv");
+
+        let out = run_js(
+            "var s = 'xy'.repeat(200); for (var i = 0; i < 4; i++) s += s; s === 'xy'.repeat(3200)",
+        );
+        assert_eq!(out, "true");
+
+        let out = run_js("('x'.repeat(255) + 'y').length + ',' + ('x'.repeat(256) + 'y').length");
+        assert_eq!(out, "256,257");
+
+        let out = run_js(
+            "var s = ''; for (var i = 0; i < 500; i++) s += 'ab'; var o = {}; o[s] = 1; s += 'c'; s.length + ',' + Object.keys(o)[0].length",
+        );
+        assert_eq!(out, "1001,1000");
+    }
+
+    #[test]
+    fn string_append_with_gc() {
+        let (out, collections) = run_js_gc(
+            "var s = ''; var kept = []; for (var i = 0; i < 20000; i++) { s += 'ab'; if (i % 1000 === 0) kept.push(s); } kept[3] === 'ab'.repeat(3001) && s === 'ab'.repeat(20000)",
+            64,
+        );
+        assert_eq!(out, "true");
+        assert!(collections > 0);
+    }
+
+    #[test]
     fn string_constructor_function_coercion() {
         let out = run_js("String.fromCharCode({ valueOf() { return 65; } })");
         assert_eq!(out, "A");

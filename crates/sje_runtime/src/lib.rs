@@ -23,6 +23,7 @@ mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
+mod shared_string;
 mod string_proto;
 pub mod temporal;
 pub mod weak;
@@ -2151,5 +2152,25 @@ mod tests {
         }
         heap.collect_garbage(&[]);
         assert!(heap.string_arena_active_chunks() <= 1);
+    }
+
+    #[test]
+    fn string_append_shares_buffers() {
+        let mut heap = Heap::new();
+        let piece = JsValue::from_str_id(heap.alloc_str("b"));
+        let mut s = JsValue::from_str_id(heap.alloc_str(&"a".repeat(300)));
+        for _ in 0..1000 {
+            s = heap.add_str_fast(s, piece).unwrap();
+        }
+        let expected = format!("{}{}", "a".repeat(300), "b".repeat(1000));
+        assert_eq!(heap.get_str(s.as_str_id().unwrap()), expected);
+        assert!(heap.shared_string_buffers() <= 8);
+
+        heap.collect_garbage(&[s]);
+        assert_eq!(heap.shared_string_buffers(), 1);
+        assert_eq!(heap.get_str(s.as_str_id().unwrap()), expected);
+
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.shared_string_buffers(), 0);
     }
 }

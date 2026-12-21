@@ -775,7 +775,9 @@ impl Heap {
         // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
         // remain valid while allocating the destination string.
         unsafe {
-            self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(a_ptr, a_len, b_ptr, b_len, is_ascii)
+            self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(
+                sa_id, a_ptr, a_len, b_ptr, b_len, is_ascii,
+            )
         }
     }
 
