@@ -9871,6 +9871,21 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn async_module_completion_value() {
+        let out = run_esm(
+            "import './a.mjs'; console.log('done');",
+            &[("a.mjs", "await null; new Promise(() => {});")],
+        );
+        assert_eq!(out, "done");
+
+        let out = run_esm(
+            "import './a.mjs'; console.log('done');",
+            &[("a.mjs", "await null; Promise.resolve().then(() => {});")],
+        );
+        assert_eq!(out, "done");
+    }
+
+    #[test]
     fn dynamic_import_timing() {
         let a = ("a.mjs", "console.log('a body');");
 
