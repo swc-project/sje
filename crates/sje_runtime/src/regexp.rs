@@ -94,8 +94,32 @@ impl RegExpFlags {
 #[derive(Clone, Copy, Debug)]
 struct ModFlags {
     ignore_case: bool,
+    /// The `u` or `v` flag; with `ignore_case`, characters compare by simple case folding.
+    unicode: bool,
     multiline: bool,
     dot_all: bool,
+}
+
+/// How characters compare under `ignore_case`: the spec's `Canonicalize` for the active flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fold {
+    /// Exact comparison.
+    Exact,
+    /// `i` without `u` or `v`: the single-code-unit uppercase mapping.
+    Upper,
+    /// `i` with `u` or `v`: simple case folding.
+    Simple,
+}
+
+impl ModFlags {
+    #[inline(always)]
+    fn fold(self) -> Fold {
+        match (self.ignore_case, self.unicode) {
+            (false, _) => Fold::Exact,
+            (true, false) => Fold::Upper,
+            (true, true) => Fold::Simple,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -262,46 +286,77 @@ pub struct RegExpState {
     pub legacy_features: bool,
 }
 
+/// UTF-16 code units, and for `u`/`v` mode the `(u16_offset, code_point)` table, of one
+/// non-ASCII string.
 #[derive(Debug)]
-struct CachedUtf16 {
+struct CachedInput {
     str_id: StrId,
     units: Vec<u16>,
     has_surrogates: bool,
+    unicode: Option<Vec<(u32, u32)>>,
 }
 
-#[derive(Debug)]
-struct CachedUnicode {
-    str_id: StrId,
-    table: Vec<(u32, u32)>,
-}
+/// The largest raw string, in bytes, that goes to the single scratch slot of
+/// [`RegExpInputCache`] instead of the recency list.
+const SMALL_INPUT_BYTES: usize = 1024;
+/// The number of long non-ASCII strings that [`RegExpInputCache`] keeps.
+const LONG_INPUT_SLOTS: usize = 4;
 
-/// Cached UTF-16 code units and `u`/`v`-mode `(u16_offset, code_point)` table for one non-ASCII string.
+/// Cached [`CachedInput`] entries, so that a loop over a long non-ASCII string does not
+/// prepare it again after a RegExp ran on another string.
+///
+/// Short strings share one scratch slot: they are cheap to prepare again, and they must
+/// not push the long string of an enclosing loop out of the cache.
 #[derive(Debug, Default)]
 pub(crate) struct RegExpInputCache {
-    utf16: Option<CachedUtf16>,
-    unicode: Option<CachedUnicode>,
+    scratch: Option<CachedInput>,
+    /// Entries for long strings, least recently used first.
+    long: Vec<CachedInput>,
 }
 
 impl RegExpInputCache {
     /// Clears cached entries whose backing `StrId` slot was swept by GC.
     #[inline]
     pub(crate) fn invalidate_dead(&mut self, strings: &[Option<crate::heap::JsString>]) {
-        if let Some(entry) = &self.utf16
-            && strings
+        let alive = |entry: &CachedInput| {
+            strings
                 .get(entry.str_id.index())
                 .and_then(Option::as_ref)
-                .is_none()
-        {
-            self.utf16 = None;
+                .is_some()
+        };
+        if self.scratch.as_ref().is_some_and(|entry| !alive(entry)) {
+            self.scratch = None;
         }
-        if let Some(entry) = &self.unicode
-            && strings
-                .get(entry.str_id.index())
-                .and_then(Option::as_ref)
-                .is_none()
-        {
-            self.unicode = None;
+        self.long.retain(alive);
+    }
+
+    fn get(&self, str_id: StrId) -> Option<&CachedInput> {
+        self.scratch
+            .as_ref()
+            .filter(|entry| entry.str_id == str_id)
+            .or_else(|| self.long.iter().find(|entry| entry.str_id == str_id))
+    }
+
+    /// Returns the entry for `str_id` and marks it as the most recently used.
+    fn touch(&mut self, str_id: StrId) -> Option<&mut CachedInput> {
+        if self.scratch.as_ref().is_some_and(|e| e.str_id == str_id) {
+            return self.scratch.as_mut();
         }
+        let i = self.long.iter().position(|e| e.str_id == str_id)?;
+        let entry = self.long.remove(i);
+        self.long.push(entry);
+        self.long.last_mut()
+    }
+
+    fn insert(&mut self, entry: CachedInput, long: bool) -> &mut CachedInput {
+        if !long {
+            return self.scratch.insert(entry);
+        }
+        if self.long.len() == LONG_INPUT_SLOTS {
+            self.long.remove(0);
+        }
+        self.long.push(entry);
+        self.long.last_mut().expect("entry just pushed")
     }
 }
 
@@ -362,44 +417,32 @@ fn build_unicode_table(units: &[u16]) -> Vec<(u32, u32)> {
 
 /// Ensures the required non-ASCII lookup table for `input_sid` is cached on `heap`.
 fn ensure_heap_input_cache(heap: &mut Heap, input_sid: StrId, need_unicode: bool) {
-    if heap.get_string(input_sid).is_ascii() {
+    let js_str = heap.get_string(input_sid);
+    if js_str.is_ascii() {
         return;
     }
-    let has_surrogates = if let Some(entry) = &heap.regexp_input_cache.utf16
-        && entry.str_id == input_sid
-    {
-        entry.has_surrogates
-    } else {
+    let long = js_str.as_str().len() > SMALL_INPUT_BYTES;
+    if heap.regexp_input_cache.touch(input_sid).is_none() {
         let (units, has_surrogates) = match heap.unpaired_units(input_sid) {
             Some(units) => (units.to_vec(), true),
             None => build_utf16_units(heap.get_str(input_sid)),
         };
-        heap.regexp_input_cache.utf16 = Some(CachedUtf16 {
-            str_id: input_sid,
-            units,
-            has_surrogates,
-        });
-        has_surrogates
-    };
-    if need_unicode && has_surrogates {
-        if heap
-            .regexp_input_cache
-            .unicode
-            .as_ref()
-            .is_some_and(|entry| entry.str_id == input_sid)
-        {
-            return;
-        }
-        let utf16 = heap
-            .regexp_input_cache
-            .utf16
-            .as_ref()
-            .expect("utf16 cache populated");
-        let table = build_unicode_table(&utf16.units);
-        heap.regexp_input_cache.unicode = Some(CachedUnicode {
-            str_id: input_sid,
-            table,
-        });
+        heap.regexp_input_cache.insert(
+            CachedInput {
+                str_id: input_sid,
+                units,
+                has_surrogates,
+                unicode: None,
+            },
+            long,
+        );
+    }
+    let entry = heap
+        .regexp_input_cache
+        .touch(input_sid)
+        .expect("input cache populated");
+    if need_unicode && entry.has_surrogates && entry.unicode.is_none() {
+        entry.unicode = Some(build_unicode_table(&entry.units));
     }
 }
 
@@ -419,29 +462,21 @@ fn borrow_heap_input(heap: &Heap, input_sid: StrId, need_unicode: bool) -> Utf16
             u16_len: raw.len(),
         };
     }
-    let utf16 = heap
+    let entry = heap
         .regexp_input_cache
-        .utf16
-        .as_ref()
-        .filter(|entry| entry.str_id == input_sid)
-        .expect("utf16 cache populated");
-    let unicode = if need_unicode && utf16.has_surrogates {
-        let entry = heap
-            .regexp_input_cache
-            .unicode
-            .as_ref()
-            .filter(|entry| entry.str_id == input_sid)
-            .expect("unicode cache populated");
-        Some(entry.table.as_slice())
+        .get(input_sid)
+        .expect("input cache populated");
+    let unicode = if need_unicode && entry.has_surrogates {
+        Some(entry.unicode.as_deref().expect("unicode cache populated"))
     } else {
         None
     };
     Utf16Input {
         raw,
         is_ascii: false,
-        units: Some(utf16.units.as_slice()),
+        units: Some(entry.units.as_slice()),
         unicode,
-        u16_len: utf16.units.len(),
+        u16_len: entry.units.len(),
     }
 }
 
@@ -660,6 +695,7 @@ impl CompiledRegExp {
 
         let mods = ModFlags {
             ignore_case: self.flags.ignore_case,
+            unicode: self.flags.unicode || self.flags.unicode_sets,
             multiline: self.flags.multiline,
             dot_all: self.flags.dot_all,
         };
@@ -675,7 +711,10 @@ impl CompiledRegExp {
             if actual_u16 != start_u16 {
                 return None;
             }
-            return self.match_from(chars, u16_len, start_char, mods, &mut caps);
+            return self
+                .match_from(chars, u16_len, start_char, mods, &mut caps)
+                .ok()
+                .flatten();
         }
 
         // SIMD ASCII prefix fast-forward when applicable.
@@ -688,7 +727,10 @@ impl CompiledRegExp {
             while bpos <= bytes.len() {
                 let rel = simd_str::find_bytes(&bytes[bpos..], prefix)?;
                 let cand = bpos + rel;
-                if let Some(m) = self.match_from(chars, u16_len, cand, mods, &mut caps) {
+                if let Some(m) = self
+                    .match_from(chars, u16_len, cand, mods, &mut caps)
+                    .ok()?
+                {
                     return Some(m);
                 }
                 bpos = cand + 1;
@@ -697,13 +739,15 @@ impl CompiledRegExp {
         }
 
         for pos in start_char..=char_len {
-            if let Some(m) = self.match_from(chars, u16_len, pos, mods, &mut caps) {
+            if let Some(m) = self.match_from(chars, u16_len, pos, mods, &mut caps).ok()? {
                 return Some(m);
             }
         }
         None
     }
 
+    /// Tries to match at `start_char`. `Err` means the attempt used up its step budget,
+    /// so the caller gives up on the whole search.
     fn match_from(
         &self,
         chars: InputChars<'_>,
@@ -711,21 +755,29 @@ impl CompiledRegExp {
         start_char: usize,
         mods: ModFlags,
         caps: &mut Vec<Option<(usize, usize)>>,
-    ) -> Option<RegExpMatch> {
+    ) -> Result<Option<RegExpMatch>, StepLimit> {
         caps.fill(None);
         let mut matcher = Matcher {
             chars,
             u16_len,
             named_groups: &self.named_groups,
             steps: 0,
+            max_steps: Matcher::BASE_STEPS + Matcher::STEPS_PER_UNIT * u16_len,
         };
-        let end_char = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)?;
+        let Some(end_char) = matcher.eval(&self.root, start_char, mods, caps, false, &Cont::Done)
+        else {
+            return if matcher.steps > matcher.max_steps {
+                Err(StepLimit)
+            } else {
+                Ok(None)
+            };
+        };
         let start_u = matcher.idx_to_u16(start_char);
         let end_u = matcher.idx_to_u16(end_char);
         caps[0] = Some((start_u, end_u));
-        Some(RegExpMatch {
+        Ok(Some(RegExpMatch {
             captures: std::mem::take(caps),
-        })
+        }))
     }
 }
 
@@ -835,6 +887,7 @@ impl Parser {
             flags,
             active_mods: ModFlags {
                 ignore_case: flags.ignore_case,
+                unicode: flags.unicode || flags.unicode_sets,
                 multiline: flags.multiline,
                 dot_all: flags.dot_all,
             },
@@ -2027,15 +2080,24 @@ impl Cont<'_, '_> {
     }
 }
 
+/// A match attempt used up its step budget.
+struct StepLimit;
+
 struct Matcher<'a> {
     chars: InputChars<'a>,
     u16_len: usize,
     named_groups: &'a [(String, Vec<usize>)],
     steps: usize,
+    max_steps: usize,
 }
 
 impl<'a> Matcher<'a> {
-    const MAX_STEPS: usize = 2_000_000;
+    /// Steps that every match attempt may take. The step budget stops catastrophic
+    /// backtracking; a search that exhausts it reports no match.
+    const BASE_STEPS: usize = 2_000_000;
+    /// Extra steps per UTF-16 code unit of input, so that a linear scan of a long input
+    /// stays inside the budget.
+    const STEPS_PER_UNIT: usize = 64;
 
     #[inline(always)]
     fn idx_to_u16(&self, ci: usize) -> usize {
@@ -2104,14 +2166,14 @@ impl<'a> Matcher<'a> {
         cont: &Cont<'ast, '_>,
     ) -> Option<usize> {
         self.steps += 1;
-        if self.steps > Self::MAX_STEPS {
+        if self.steps > self.max_steps {
             return None;
         }
         match node {
             Node::Empty => self.run_cont(cont, pos, caps, reverse),
             Node::Literal(target) => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
-                if chars_equal(ch, *target, mods.ignore_case) {
+                if chars_equal(ch, *target, mods.fold()) {
                     self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
@@ -2127,7 +2189,7 @@ impl<'a> Matcher<'a> {
             }
             Node::Class { negated, atoms } => {
                 let (next_pos, ch) = self.step_char(pos, reverse)?;
-                if eval_class(ch, *negated, atoms, mods.ignore_case) {
+                if eval_class(ch, *negated, atoms, mods.fold()) {
                     self.run_cont(cont, next_pos, caps, reverse)
                 } else {
                     None
@@ -2152,8 +2214,9 @@ impl<'a> Matcher<'a> {
                 }
             }
             Node::WordBoundary(positive) => {
-                let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
-                let right_word = pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
+                let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1), mods.fold());
+                let right_word =
+                    pos < self.chars.len() && is_word_char(self.chars.unit_at(pos), mods.fold());
                 if (left_word != right_word) == *positive {
                     self.run_cont(cont, pos, caps, reverse)
                 } else {
@@ -2170,7 +2233,7 @@ impl<'a> Matcher<'a> {
                 None
             }
             Node::ClassStrings(set) => {
-                for end in self.class_string_ends(set, pos, mods.ignore_case, reverse) {
+                for end in self.class_string_ends(set, pos, mods.fold(), reverse) {
                     if let Some(end) = self.run_cont(cont, end, caps, reverse) {
                         return Some(end);
                     }
@@ -2197,7 +2260,7 @@ impl<'a> Matcher<'a> {
             Node::Quant(quant) => self.eval_quant(quant, pos, mods, caps, reverse, cont),
             Node::Backref(idx) => {
                 let next_pos = if let Some(Some((sb, eb))) = caps.get(*idx).copied() {
-                    self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?
+                    self.match_captured_slice(sb, eb, pos, mods.fold(), reverse)?
                 } else {
                     // Per ECMA-262, unmatched capturing group backreference matches empty string.
                     pos
@@ -2206,7 +2269,7 @@ impl<'a> Matcher<'a> {
             }
             Node::NamedBackref(name) => {
                 let next_pos = if let Some((sb, eb)) = self.find_named_capture(name, caps) {
-                    self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?
+                    self.match_captured_slice(sb, eb, pos, mods.fold(), reverse)?
                 } else {
                     pos
                 };
@@ -2292,7 +2355,7 @@ impl<'a> Matcher<'a> {
                 Node::Empty => {}
                 Node::Literal(target) => {
                     let (next_pos, ch) = self.step_char(pos, reverse)?;
-                    if !chars_equal(ch, *target, mods.ignore_case) {
+                    if !chars_equal(ch, *target, mods.fold()) {
                         return None;
                     }
                     pos = next_pos;
@@ -2306,7 +2369,7 @@ impl<'a> Matcher<'a> {
                 }
                 Node::Class { negated, atoms } => {
                     let (next_pos, ch) = self.step_char(pos, reverse)?;
-                    if !eval_class(ch, *negated, atoms, mods.ignore_case) {
+                    if !eval_class(ch, *negated, atoms, mods.fold()) {
                         return None;
                     }
                     pos = next_pos;
@@ -2326,21 +2389,22 @@ impl<'a> Matcher<'a> {
                     }
                 }
                 Node::WordBoundary(positive) => {
-                    let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
-                    let right_word =
-                        pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
+                    let left_word =
+                        pos > 0 && is_word_char(self.chars.unit_at(pos - 1), mods.fold());
+                    let right_word = pos < self.chars.len()
+                        && is_word_char(self.chars.unit_at(pos), mods.fold());
                     if (left_word != right_word) != *positive {
                         return None;
                     }
                 }
                 Node::Backref(cap_idx) => {
                     if let Some(Some((sb, eb))) = caps.get(*cap_idx).copied() {
-                        pos = self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?;
+                        pos = self.match_captured_slice(sb, eb, pos, mods.fold(), reverse)?;
                     }
                 }
                 Node::NamedBackref(name) => {
                     if let Some((sb, eb)) = self.find_named_capture(name, caps) {
-                        pos = self.match_captured_slice(sb, eb, pos, mods.ignore_case, reverse)?;
+                        pos = self.match_captured_slice(sb, eb, pos, mods.fold(), reverse)?;
                     }
                 }
                 _ => {
@@ -2551,7 +2615,7 @@ impl<'a> Matcher<'a> {
                     mods,
                 } => {
                     self.steps += 1;
-                    if self.steps > Self::MAX_STEPS {
+                    if self.steps > self.max_steps {
                         unwind_caps(caps, &mut cap_trail, 0);
                         return None;
                     }
@@ -2621,7 +2685,7 @@ impl<'a> Matcher<'a> {
                 }
                 BacktrackAction::Eval { node, pos, mods } => {
                     self.steps += 1;
-                    if self.steps > Self::MAX_STEPS {
+                    if self.steps > self.max_steps {
                         unwind_caps(caps, &mut cap_trail, 0);
                         return None;
                     }
@@ -2631,7 +2695,7 @@ impl<'a> Matcher<'a> {
                         }
                         Node::Literal(target) => {
                             if let Some((next_pos, ch)) = self.step_char(pos, reverse)
-                                && chars_equal(ch, *target, mods.ignore_case)
+                                && chars_equal(ch, *target, mods.fold())
                             {
                                 action = BacktrackAction::Continue { pos: next_pos };
                             } else {
@@ -2649,7 +2713,7 @@ impl<'a> Matcher<'a> {
                         }
                         Node::Class { negated, atoms } => {
                             if let Some((next_pos, ch)) = self.step_char(pos, reverse)
-                                && eval_class(ch, *negated, atoms, mods.ignore_case)
+                                && eval_class(ch, *negated, atoms, mods.fold())
                             {
                                 action = BacktrackAction::Continue { pos: next_pos };
                             } else {
@@ -2676,9 +2740,10 @@ impl<'a> Matcher<'a> {
                             };
                         }
                         Node::WordBoundary(positive) => {
-                            let left_word = pos > 0 && is_word_char(self.chars.unit_at(pos - 1));
-                            let right_word =
-                                pos < self.chars.len() && is_word_char(self.chars.unit_at(pos));
+                            let left_word =
+                                pos > 0 && is_word_char(self.chars.unit_at(pos - 1), mods.fold());
+                            let right_word = pos < self.chars.len()
+                                && is_word_char(self.chars.unit_at(pos), mods.fold());
                             action = if (left_word != right_word) == *positive {
                                 BacktrackAction::Continue { pos }
                             } else {
@@ -2708,8 +2773,7 @@ impl<'a> Matcher<'a> {
                             }
                         },
                         Node::ClassStrings(set) => {
-                            let mut ends =
-                                self.class_string_ends(set, pos, mods.ignore_case, reverse);
+                            let mut ends = self.class_string_ends(set, pos, mods.fold(), reverse);
                             ends.reverse();
                             match ends.pop() {
                                 None => action = BacktrackAction::Backtrack,
@@ -2758,13 +2822,9 @@ impl<'a> Matcher<'a> {
                         }
                         Node::Backref(idx) => {
                             if let Some(Some((sb, eb))) = caps.get(*idx).copied() {
-                                if let Some(next_pos) = self.match_captured_slice(
-                                    sb,
-                                    eb,
-                                    pos,
-                                    mods.ignore_case,
-                                    reverse,
-                                ) {
+                                if let Some(next_pos) =
+                                    self.match_captured_slice(sb, eb, pos, mods.fold(), reverse)
+                                {
                                     action = BacktrackAction::Continue { pos: next_pos };
                                 } else {
                                     action = BacktrackAction::Backtrack;
@@ -2775,13 +2835,9 @@ impl<'a> Matcher<'a> {
                         }
                         Node::NamedBackref(name) => {
                             if let Some((sb, eb)) = self.find_named_capture(name, caps) {
-                                if let Some(next_pos) = self.match_captured_slice(
-                                    sb,
-                                    eb,
-                                    pos,
-                                    mods.ignore_case,
-                                    reverse,
-                                ) {
+                                if let Some(next_pos) =
+                                    self.match_captured_slice(sb, eb, pos, mods.fold(), reverse)
+                                {
                                     action = BacktrackAction::Continue { pos: next_pos };
                                 } else {
                                     action = BacktrackAction::Backtrack;
@@ -2837,7 +2893,7 @@ impl<'a> Matcher<'a> {
                             Node::Empty => {}
                             Node::Literal(target) => {
                                 if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
-                                    && chars_equal(ch, *target, mods.ignore_case)
+                                    && chars_equal(ch, *target, mods.fold())
                                 {
                                     cur_pos = next_pos;
                                 } else {
@@ -2857,7 +2913,7 @@ impl<'a> Matcher<'a> {
                             }
                             Node::Class { negated, atoms } => {
                                 if let Some((next_pos, ch)) = self.step_char(cur_pos, reverse)
-                                    && eval_class(ch, *negated, atoms, mods.ignore_case)
+                                    && eval_class(ch, *negated, atoms, mods.fold())
                                 {
                                     cur_pos = next_pos;
                                 } else {
@@ -2884,10 +2940,10 @@ impl<'a> Matcher<'a> {
                                 }
                             }
                             Node::WordBoundary(positive) => {
-                                let left_word =
-                                    cur_pos > 0 && is_word_char(self.chars.unit_at(cur_pos - 1));
+                                let left_word = cur_pos > 0
+                                    && is_word_char(self.chars.unit_at(cur_pos - 1), mods.fold());
                                 let right_word = cur_pos < self.chars.len()
-                                    && is_word_char(self.chars.unit_at(cur_pos));
+                                    && is_word_char(self.chars.unit_at(cur_pos), mods.fold());
                                 if (left_word != right_word) != *positive {
                                     next_action = BacktrackAction::Backtrack;
                                     break;
@@ -2899,7 +2955,7 @@ impl<'a> Matcher<'a> {
                                         sb,
                                         eb,
                                         cur_pos,
-                                        mods.ignore_case,
+                                        mods.fold(),
                                         reverse,
                                     ) {
                                         cur_pos = next_pos;
@@ -2915,7 +2971,7 @@ impl<'a> Matcher<'a> {
                                         sb,
                                         eb,
                                         cur_pos,
-                                        mods.ignore_case,
+                                        mods.fold(),
                                         reverse,
                                     ) {
                                         cur_pos = next_pos;
@@ -2999,7 +3055,7 @@ impl<'a> Matcher<'a> {
                 }
                 BacktrackAction::Backtrack => {
                     self.steps += 1;
-                    if self.steps > Self::MAX_STEPS {
+                    if self.steps > self.max_steps {
                         unwind_caps(caps, &mut cap_trail, 0);
                         return None;
                     }
@@ -3089,7 +3145,7 @@ impl<'a> Matcher<'a> {
         &self,
         set: &ClassStrings,
         pos: usize,
-        ignore_case: bool,
+        fold: Fold,
         reverse: bool,
     ) -> Vec<usize> {
         let mut ends = Vec::new();
@@ -3114,14 +3170,14 @@ impl<'a> Matcher<'a> {
             .iter()
             .flat_map(|(_, strings)| strings.iter())
             .filter_map(|s| {
-                let end = self.match_class_string(s, pos, ignore_case, reverse)?;
+                let end = self.match_class_string(s, pos, fold, reverse)?;
                 Some((s.len(), end))
             })
             .collect();
         matched.sort_by_key(|&(len, _)| std::cmp::Reverse(len));
         ends.extend(matched.into_iter().map(|(_, end)| end));
         ends.dedup();
-        if match_atom(&set.singles, ch, ignore_case) {
+        if match_atom(&set.singles, ch, fold) {
             ends.push(next_pos);
         }
         if set.has_empty {
@@ -3135,7 +3191,7 @@ impl<'a> Matcher<'a> {
         &self,
         s: &[u32],
         mut pos: usize,
-        ignore_case: bool,
+        fold: Fold,
         reverse: bool,
     ) -> Option<usize> {
         for i in 0..s.len() {
@@ -3143,7 +3199,7 @@ impl<'a> Matcher<'a> {
             let (next_pos, ch) = self.step_char(pos, reverse)?;
             // Class strings only exist with the `v` flag, which canonicalizes by simple
             // case folding.
-            if ch != target && !(ignore_case && simple_fold(ch) == simple_fold(target)) {
+            if ch != target && !(fold != Fold::Exact && simple_fold(ch) == simple_fold(target)) {
                 return None;
             }
             pos = next_pos;
@@ -3171,7 +3227,7 @@ impl<'a> Matcher<'a> {
         su: usize,
         eu: usize,
         pos: usize,
-        ignore_case: bool,
+        fold: Fold,
         reverse: bool,
     ) -> Option<usize> {
         let start_ci = self.chars.u16_to_idx(su);
@@ -3189,7 +3245,7 @@ impl<'a> Matcher<'a> {
                 if !chars_equal(
                     self.chars.unit_at(pos - len + i),
                     self.chars.unit_at(start_ci + i),
-                    ignore_case,
+                    fold,
                 ) {
                     return None;
                 }
@@ -3203,7 +3259,7 @@ impl<'a> Matcher<'a> {
                 if !chars_equal(
                     self.chars.unit_at(pos + i),
                     self.chars.unit_at(start_ci + i),
-                    ignore_case,
+                    fold,
                 ) {
                     return None;
                 }
@@ -3213,20 +3269,68 @@ impl<'a> Matcher<'a> {
     }
 }
 
+/// Returns the spec's `Canonicalize(ch)` for `fold`.
+#[inline]
+fn canonicalize(ch: u32, fold: Fold) -> u32 {
+    match fold {
+        Fold::Exact => ch,
+        Fold::Upper => canonicalize_upper(ch),
+        Fold::Simple => simple_fold(ch),
+    }
+}
+
+/// Canonicalizes a UTF-16 code unit without `u` or `v`: its uppercase mapping, unless
+/// that is more than one code unit or would map a non-ASCII unit to ASCII.
+fn canonicalize_upper(ch: u32) -> u32 {
+    if ch < 128 {
+        return u32::from((ch as u8).to_ascii_uppercase());
+    }
+    let Some(c) = char::from_u32(ch) else {
+        return ch;
+    };
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) if (128..0x1_0000).contains(&u32::from(u)) => u32::from(u),
+        _ => ch,
+    }
+}
+
+/// Returns the code units other than `ch` whose `Fold::Upper` canonical form equals that
+/// of `ch`, together with the canonical form itself.
+fn upper_class(ch: u32) -> impl Iterator<Item = u32> {
+    static SOURCES: std::sync::OnceLock<Vec<(u16, u16)>> = std::sync::OnceLock::new();
+    let sources = SOURCES.get_or_init(|| {
+        let mut table: Vec<(u16, u16)> = (0..=0xFFFFu32)
+            .filter_map(|c| {
+                let upper = canonicalize_upper(c);
+                (upper != c).then_some((upper as u16, c as u16))
+            })
+            .collect();
+        table.sort_unstable();
+        table
+    });
+    let upper = canonicalize_upper(ch);
+    let start = sources.partition_point(|&(u, _)| u32::from(u) < upper);
+    let len = sources[start..].partition_point(|&(u, _)| u32::from(u) == upper);
+    std::iter::once(upper).chain(
+        sources[start..start + len]
+            .iter()
+            .map(|&(_, c)| u32::from(c)),
+    )
+}
+
 #[inline(always)]
-fn chars_equal(a: u32, b: u32, ignore_case: bool) -> bool {
+fn chars_equal(a: u32, b: u32, fold: Fold) -> bool {
     if a == b {
         return true;
     }
-    if ignore_case {
-        if a < 128 && b < 128 {
-            return (a as u8).eq_ignore_ascii_case(&(b as u8));
-        }
-        if let (Some(ca), Some(cb)) = (char::from_u32(a), char::from_u32(b)) {
-            return ca.to_lowercase().eq(cb.to_lowercase());
-        }
+    if fold == Fold::Exact {
+        return false;
     }
-    false
+    if a < 128 && b < 128 {
+        return (a as u8).eq_ignore_ascii_case(&(b as u8));
+    }
+    canonicalize(a, fold) == canonicalize(b, fold)
 }
 
 #[inline(always)]
@@ -3235,62 +3339,66 @@ fn is_line_terminator(c: u32) -> bool {
 }
 
 #[inline(always)]
-fn is_word_char(c: u32) -> bool {
-    c < 128 && ((c as u8).is_ascii_alphanumeric() || c == b'_' as u32)
+fn is_word_char(c: u32, fold: Fold) -> bool {
+    // With `u` and `i`, `WordCharacters` also holds U+017F and U+212A, which fold to ASCII.
+    (c < 128 && ((c as u8).is_ascii_alphanumeric() || c == b'_' as u32))
+        || (fold == Fold::Simple && matches!(c, 0x17F | 0x212A))
 }
 
 #[inline]
-fn eval_class(ch: u32, negated: bool, atoms: &[CharClassAtom], ignore_case: bool) -> bool {
-    atoms.iter().any(|a| match_atom(a, ch, ignore_case)) ^ negated
+fn eval_class(ch: u32, negated: bool, atoms: &[CharClassAtom], fold: Fold) -> bool {
+    atoms.iter().any(|a| match_atom(a, ch, fold)) ^ negated
 }
 
 /// Evaluates a `v`-flag class set expression for one code point.
-fn eval_class_expr(expr: &ClassExpr, ch: u32, ignore_case: bool) -> bool {
+fn eval_class_expr(expr: &ClassExpr, ch: u32, fold: Fold) -> bool {
     match expr {
-        ClassExpr::Union(atoms) => atoms.iter().any(|a| match_atom(a, ch, ignore_case)),
-        ClassExpr::Not(inner) => !eval_class_expr(inner, ch, ignore_case),
-        ClassExpr::Intersection(ops) => ops.iter().all(|e| eval_class_expr(e, ch, ignore_case)),
+        ClassExpr::Union(atoms) => atoms.iter().any(|a| match_atom(a, ch, fold)),
+        ClassExpr::Not(inner) => !eval_class_expr(inner, ch, fold),
+        ClassExpr::Intersection(ops) => ops.iter().all(|e| eval_class_expr(e, ch, fold)),
         ClassExpr::Subtraction(first, rest) => {
-            eval_class_expr(first, ch, ignore_case)
-                && !rest.iter().any(|e| eval_class_expr(e, ch, ignore_case))
+            eval_class_expr(first, ch, fold) && !rest.iter().any(|e| eval_class_expr(e, ch, fold))
         }
     }
 }
 
-fn match_atom(atom: &CharClassAtom, ch: u32, ignore_case: bool) -> bool {
+fn match_atom(atom: &CharClassAtom, ch: u32, fold: Fold) -> bool {
     match atom {
-        CharClassAtom::Single(c) => chars_equal(ch, *c, ignore_case),
+        CharClassAtom::Single(c) => chars_equal(ch, *c, fold),
         CharClassAtom::StringChar(c) => {
-            ch == *c || (ignore_case && simple_fold(ch) == simple_fold(*c))
+            ch == *c || (fold != Fold::Exact && simple_fold(ch) == simple_fold(*c))
         }
         CharClassAtom::Range(lo, hi) => {
-            if ch >= *lo && ch <= *hi {
-                true
-            } else if ignore_case {
-                if ch < 128 {
-                    let lc = (ch as u8).to_ascii_lowercase() as u32;
-                    let uc = (ch as u8).to_ascii_uppercase() as u32;
-                    (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
-                } else if let Some(c) = char::from_u32(ch) {
-                    let lc = c.to_lowercase().next().unwrap_or(c) as u32;
-                    let uc = c.to_uppercase().next().unwrap_or(c) as u32;
-                    (lc >= *lo && lc <= *hi) || (uc >= *lo && uc <= *hi)
-                } else {
-                    false
+            let in_range = |c: u32| c >= *lo && c <= *hi;
+            in_range(ch)
+                || match fold {
+                    Fold::Exact => false,
+                    // ASCII letters pair up directly. Under `u`, `k` and `s` also match
+                    // U+212A and U+017F.
+                    _ if ch < 128 => {
+                        let b = ch as u8;
+                        in_range(u32::from(b.to_ascii_lowercase()))
+                            || in_range(u32::from(b.to_ascii_uppercase()))
+                            || (fold == Fold::Simple
+                                && match b.to_ascii_lowercase() {
+                                    b'k' => in_range(0x212A),
+                                    b's' => in_range(0x17F),
+                                    _ => false,
+                                })
+                    }
+                    Fold::Upper => upper_class(ch).any(in_range),
+                    Fold::Simple => case_fold_class(ch).any(in_range),
                 }
-            } else {
-                false
-            }
         }
         CharClassAtom::Digit(pos) => (ch < 128 && (ch as u8).is_ascii_digit()) == *pos,
-        CharClassAtom::Word(pos) => is_word_char(ch) == *pos,
+        CharClassAtom::Word(pos) => is_word_char(ch, fold) == *pos,
         CharClassAtom::Space(pos) => char::from_u32(ch).is_some_and(char::is_whitespace) == *pos,
         CharClassAtom::UnicodeProp {
             set,
             negated,
             unicode_sets,
-        } => match_unicode_property(set, *negated, *unicode_sets, ch, ignore_case),
-        CharClassAtom::Expr(expr) => eval_class_expr(expr, ch, ignore_case),
+        } => match_unicode_property(set, *negated, *unicode_sets, ch, fold != Fold::Exact),
+        CharClassAtom::Expr(expr) => eval_class_expr(expr, ch, fold),
     }
 }
 
