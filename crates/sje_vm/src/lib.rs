@@ -6555,6 +6555,92 @@ mod tests {
         assert_eq!(out, "0,10006");
     }
 
+    #[test]
+    fn typed_array_base64_options() {
+        let out = run_js("Uint8Array.fromBase64('QQ', { lastChunkHandling: 'loose' }).join()");
+        assert_eq!(out, "65");
+
+        assert_eq!(
+            run_js_err("Uint8Array.fromBase64('QQ', { lastChunkHandling: 'strict' })"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            run_js_err("Uint8Array.fromBase64('QR==', { lastChunkHandling: 'strict' })"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            run_js("Uint8Array.fromBase64('QQ==', { lastChunkHandling: 'strict' }).join()"),
+            "65"
+        );
+
+        assert_eq!(
+            run_js(
+                "Uint8Array.fromBase64('QQ', { lastChunkHandling: 'stop-before-partial' }).length"
+            ),
+            "0"
+        );
+
+        assert_eq!(
+            run_js(
+                "Uint8Array.fromBase64('QUJDRA', { lastChunkHandling: 'stop-before-partial' }).join()"
+            ),
+            "65,66,67"
+        );
+
+        let out = run_js(
+            "const u = new Uint8Array(8); const r = u.setFromBase64('QUJDRA', { lastChunkHandling: 'stop-before-partial' }); [r.read, r.written].join()",
+        );
+        assert_eq!(out, "4,3");
+
+        assert_eq!(
+            run_js_err(
+                "new Uint8Array(8).setFromBase64('QUJDRA', { lastChunkHandling: 'strict' })"
+            ),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            run_js_err("new Uint8Array(3).setFromBase64('QUJDRA=')"),
+            "SyntaxError"
+        );
+
+        assert_eq!(
+            run_js_err("Uint8Array.fromBase64('QQ==', { lastChunkHandling: 'bogus' })"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js_err("Uint8Array.fromBase64('QQ==', null)"),
+            "TypeError"
+        );
+
+        assert_eq!(run_js_err("Uint8Array.fromBase64('QQ==', 5)"), "TypeError");
+
+        assert_eq!(
+            run_js_err("Uint8Array.fromBase64('QQ==', { alphabet: 5 })"),
+            "TypeError"
+        );
+
+        assert_eq!(run_js_err("new Uint8Array(1).toBase64(null)"), "TypeError");
+
+        assert_eq!(
+            run_js_err("new Uint8Array(1).toBase64({ alphabet: 5 })"),
+            "TypeError"
+        );
+
+        assert_eq!(
+            run_js("new Uint8Array(1).toBase64({ alphabet: 'base64url', omitPadding: true })"),
+            "AA"
+        );
+
+        assert_eq!(
+            run_js("Uint8Array.fromBase64('QQ==', undefined).join()"),
+            "65"
+        );
+    }
+
     /// Runs `expr` with `a` bound to `Uint8Array [1, 2, 3]` whose `constructor` has
     /// `species` as its `Symbol.species`.
     fn run_typed_array_species(species: &str, expr: &str) -> String {
