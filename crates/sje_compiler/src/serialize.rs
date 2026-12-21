@@ -915,7 +915,7 @@ const OPCODE_COUNT: usize = 123;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 16] = [
+const HIGH_OPCODES: [u8; 19] = [
     180, 181, // Global declarations and `delete` of global bindings.
     182, // Initialization of global lexical bindings.
     190, 191, // Temporal dead zone checks.
@@ -925,6 +925,7 @@ const HIGH_OPCODES: [u8; 16] = [
     211, // Defer phase `import()`.
     220, // `super()` in an arrow function.
     230, // `for-in` key checks.
+    231, 232, 233, // Decorator contexts and initializers.
     240, // RegExp literal with an exact UTF-16 pattern.
     250, // `new` with spread arguments.
 ];
@@ -991,7 +992,7 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 | 192 => $u16,
+            | 113 | 190 | 192 | 233 => $u16,
             45 | 96 | 180 | 195 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
@@ -1001,7 +1002,7 @@ macro_rules! dispatch_op_shape {
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
             9 | 107 | 182 => $u32_u16,
             50 | 51 | 52 | 92 => $u16x2_u32,
-            66 | 69 | 70 | 117 | 194 | 220 | 230 => $u16x4,
+            66 | 69 | 70 | 117 | 194 | 220 | 230 | 231 | 232 => $u16x4,
             93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1041,14 +1042,14 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 | 192 => $u16,
+            | 113 | 190 | 192 | 233 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
             | 111 | 115 | 116 | 118 | 182 | 193 | 210 | 211 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 => $payload8,
+            50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 | 231 | 232 => $payload8,
             93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1505,6 +1506,19 @@ const _: () = {
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::AddDisposable { .. } => check_rare(instr, 122),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::NewDecoratorContext {
+                dst,
+                name,
+                inits,
+                kind,
+            } => check_u16x4(&instr, 231, dst, name, inits, kind),
+            Instr::RunInitializers {
+                list,
+                this_reg,
+                val,
+                chain,
+            } => check_u16x4(&instr, 232, list, this_reg, val, chain),
+            Instr::CloseDecoratorContext { ctx } => check_u16(&instr, 233, ctx),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
             Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
             Instr::InitGlobal { name, src } => check_u32_u16(&instr, 182, name, src),
@@ -2001,6 +2015,19 @@ const _: () = {
             key: 0,
             idx: 0,
         },
+        Instr::NewDecoratorContext {
+            dst: 0,
+            name: 0,
+            inits: 0,
+            kind: 0,
+        },
+        Instr::RunInitializers {
+            list: 0,
+            this_reg: 0,
+            val: 0,
+            chain: 0,
+        },
+        Instr::CloseDecoratorContext { ctx: 0 },
         Instr::NewRegExpUtf16 {
             dst: 0,
             pattern: 0,
@@ -3958,6 +3985,19 @@ mod tests {
                 func: 3,
                 kind: 2,
             },
+            Instr::NewDecoratorContext {
+                dst: 1,
+                name: 2,
+                inits: 3,
+                kind: 0x101,
+            },
+            Instr::RunInitializers {
+                list: 1,
+                this_reg: 2,
+                val: 3,
+                chain: 1,
+            },
+            Instr::CloseDecoratorContext { ctx: 4 },
             Instr::ObjectRest {
                 dst: 1,
                 src: 2,
@@ -6070,6 +6110,41 @@ mod tests {
             argc: 3,
         };
         assert!(rejects_instr(OPERAND_SOURCE, call));
+    }
+
+    #[test]
+    fn validates_decorator_instruction_operands() {
+        let valid = Instr::NewDecoratorContext {
+            dst: 0,
+            name: 0,
+            inits: 0,
+            kind: 1,
+        };
+        assert!(!rejects_instr(OPERAND_SOURCE, valid));
+
+        let invalid = Instr::NewDecoratorContext {
+            dst: 0,
+            name: u16::MAX,
+            inits: 0,
+            kind: 1,
+        };
+        assert!(rejects_instr(OPERAND_SOURCE, invalid));
+
+        let valid = Instr::RunInitializers {
+            list: 0,
+            this_reg: 0,
+            val: 0,
+            chain: 1,
+        };
+        assert!(!rejects_instr(OPERAND_SOURCE, valid));
+
+        let invalid = Instr::RunInitializers {
+            list: 0,
+            this_reg: 0,
+            val: u16::MAX,
+            chain: 0,
+        };
+        assert!(rejects_instr(OPERAND_SOURCE, invalid));
     }
 
     #[test]

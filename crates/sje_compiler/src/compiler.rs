@@ -13,11 +13,13 @@ use swc_next_ecma_semantic::{
 
 use crate::{
     ir::{
-        CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
-        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL,
-        MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport,
-        ModuleLocalExport, ModuleRecord, ReturnHandler, SourceRange, UpvalueDesc,
+        CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_CLASS,
+        DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER, DECORATOR_KIND_METHOD, DECORATOR_KIND_SETTER,
+        DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE,
+        FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr, METHOD_KIND_GET,
+        METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, MODULE_NAME_DEFERRED, ModuleDep,
+        ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
+        SourceRange, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -64,6 +66,16 @@ impl std::fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+/// A class element that the class definition defines or decorates after it creates the
+/// class constructor and its prototype.
+#[derive(Clone, Copy)]
+enum ClassMember<B> {
+    /// A method, getter, or setter, and whether it is static.
+    Method(MethodDefinition<B>, bool),
+    /// A field with decorators.
+    DecoratedField(PropertyDefinition<B>),
+}
 
 /// Internal compilation failure inside `ModuleCompiler`.
 ///
@@ -8437,6 +8449,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let has_super = cls.super_class(self.ast).is_some();
 
         let elements = cls.body(self.ast).body(self.ast);
+        let class_decorators = cls.decorators(self.ast);
+        let has_class_decorators = !class_decorators.is_empty();
+        let decorated_class_name = has_class_decorators.then(|| class_name.clone());
+        let has_decorators = has_class_decorators
+            || elements.iter().any(|id| {
+                let elem = self.ast.get_node_in_sub_range(id);
+                self.element_decorators(elem).is_some()
+            });
+        if has_decorators {
+            if self.is_fast() {
+                return Err(CompileFailure::Bail);
+            }
+            self.check_decorated_elements(cls)?;
+        }
 
         // Capture outer declaration scope before entering any synthetic class scope so the
         // class binding remains visible after the synthetic scope is left.
@@ -8488,19 +8514,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         });
         let inner_name = name.filter(|_| !bind_decl);
-        let entered_class_scope = has_computed_keys || has_private_members || inner_name.is_some();
+        // Evaluate the class decorators in source order before the heritage. They run in the
+        // scope around the class, so the inner binding of the class name does not shadow the
+        // variables that they use. Their registers stay allocated until the end of the class
+        // definition.
+        let save = self.cur().next_reg;
+        let mut class_dec_regs = Vec::new();
+        for id in class_decorators.iter() {
+            let dec = self.ast.get_node_in_sub_range(id);
+            class_dec_regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
+        }
+
+        let entered_class_scope =
+            has_computed_keys || has_private_members || inner_name.is_some() || has_decorators;
         if entered_class_scope {
             self.enter_scope();
         }
         let inner_binding = inner_name.map(|name| {
-            if has_super || has_computed_keys {
+            if has_super || has_computed_keys || has_decorators {
                 self.predeclare_tdz_class(cls, true, self.ast.span(cls.node_id()).end, false);
             }
             self.cur_mut()
                 .declare_local_with_const(Cow::Borrowed(name), true, true)
         });
-
-        let save = self.cur().next_reg;
 
         // Allocate a fresh runtime private brand per class evaluation if this class declares private members.
         if has_private_members {
@@ -8567,6 +8603,34 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
+        // Create the lists that `addInitializer` fills. These registers stay allocated until
+        // the end of the class definition.
+        let has_instance_method_decorators = elements.iter().any(|id| {
+            let elem = self.ast.get_node_in_sub_range(id);
+            self.is_decorated_method(elem, false)
+        });
+        let has_static_method_decorators = elements.iter().any(|id| {
+            let elem = self.ast.get_node_in_sub_range(id);
+            self.is_decorated_method(elem, true)
+        });
+        let class_inits_reg = has_class_decorators.then(|| self.emit_new_empty_array());
+        let static_inits_reg = has_static_method_decorators.then(|| self.emit_new_empty_array());
+        let instance_inits_var = if has_instance_method_decorators {
+            let reg = self.emit_new_empty_array();
+            let var = self.declare_synth_cell("dec_inits");
+            self.create_synth_cell(&var);
+            self.store_synth_cell(&var, reg);
+            Some(var)
+        } else {
+            None
+        };
+        // The value of the class before the class decorators replace it.
+        let original_class_reg = has_class_decorators.then(|| self.cur_mut().alloc_reg());
+        // The static elements are defined on the class that the class definition created
+        // and run with it as `this`, not on a class that a decorator returns. It is also the
+        // home object of their initializers.
+        let static_home = original_class_reg.unwrap_or(dst);
+
         // Evaluate heritage (`extends`) and capture its `prototype` before computed
         // element keys run (ECMA-262 ClassDefinitionEvaluation).
         let proto_key = self.intern_str("prototype");
@@ -8607,8 +8671,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Evaluate all computed element property keys once in source order at class definition time.
         let mut computed_field_keys: FxHashMap<usize, String> = FxHashMap::default();
         let mut computed_method_keys: FxHashMap<usize, u16> = FxHashMap::default();
+        let mut element_dec_regs: FxHashMap<usize, Vec<(u16, u16)>> = FxHashMap::default();
         for (elem_idx, id) in elements.iter().enumerate() {
             let elem = self.ast.get_node_in_sub_range(id);
+            if let Some(decorators) = self.element_decorators(elem) {
+                let mut regs = Vec::new();
+                for dec_id in decorators.iter() {
+                    let dec = self.ast.get_node_in_sub_range(dec_id);
+                    regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
+                }
+                element_dec_regs.insert(elem_idx, regs);
+            }
             match self.ast.class_element_data(elem) {
                 ClassElementData::PropertyDefinition(pd) if pd.computed(self.ast) => {
                     let key_save = self.cur().next_reg;
@@ -8689,6 +8762,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
+        // A decorated field keeps the initializers that its decorators return, and the
+        // initializers that they add with `addInitializer`, in two synthetic bindings that
+        // the field definition reads.
+        let mut field_dec_cells: FxHashMap<usize, (String, String)> = FxHashMap::default();
+        for (elem_idx, id) in elements.iter().enumerate() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            if matches!(
+                self.ast.class_element_data(elem),
+                ClassElementData::PropertyDefinition(_)
+            ) && element_dec_regs.contains_key(&elem_idx)
+            {
+                let value_inits = self.declare_synth_cell("dec_field_init");
+                let extra_inits = self.declare_synth_cell("dec_field_extra");
+                self.create_synth_cell(&value_inits);
+                self.create_synth_cell(&extra_inits);
+                field_dec_cells.insert(elem_idx, (value_inits, extra_inits));
+            }
+        }
+
         // Compile constructor (explicit or default).
         // The arrow functions of a derived class constructor read the constructor function
         // from a synthetic binding (see `FunctionBuilder::derived_ctor_fn_var`). Only an arrow
@@ -8760,70 +8852,83 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .collect();
 
         // Compile instance field + private method initializer function if needed.
-        let field_init_proto_id =
-            if !instance_fields.is_empty() || !instance_private_methods.is_empty() {
-                let init_id = self.reserve_proto();
-                let init_name = self.intern_str("<field_init>");
-                self.push_builder(init_name, 0, false, false, false)
-                    .is_field_init = true;
+        let field_init_proto_id = if !instance_fields.is_empty()
+            || !instance_private_methods.is_empty()
+            || instance_inits_var.is_some()
+        {
+            let init_id = self.reserve_proto();
+            let init_name = self.intern_str("<field_init>");
+            self.push_builder(init_name, 0, false, false, false)
+                .is_field_init = true;
 
-                let this_reg = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
+            let this_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
 
-                // Install instance private methods & accessors first.
-                for (md, var) in instance_private_methods
-                    .iter()
-                    .zip(&instance_private_method_vars)
+            // Install instance private methods & accessors first.
+            for (md, var) in instance_private_methods
+                .iter()
+                .zip(&instance_private_method_vars)
+            {
+                let pname = self.private_key_name(md.key(self.ast)).unwrap();
+                let mreg = self.cur_mut().alloc_reg();
+                self.emit_load_lexical_var(mreg, var);
+                self.emit_define_private(this_reg, pname, mreg, self.private_method_kind(*md));
+            }
+
+            // The initializers that instance method decorators add run before the fields.
+            if let Some(var) = &instance_inits_var {
+                self.emit_run_decorator_initializers(var, this_reg, None);
+            }
+
+            // Initialize instance fields (public and private).
+            for &(elem_idx, pd) in &instance_fields {
+                let key_reg = computed_field_keys.get(&elem_idx).map(|key_var| {
+                    let key_reg = self.cur_mut().alloc_reg();
+                    self.emit_load_lexical_var(key_reg, key_var);
+                    key_reg
+                });
+                let val_reg = self.cur_mut().alloc_reg();
+                if let Some(init_expr) = pd.value(self.ast) {
+                    let fn_name = self.field_fn_name(pd, key_reg);
+                    self.compile_named_expr_into(init_expr, val_reg, fn_name)?;
+                } else {
+                    self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
+                }
+                if let Some((value_inits, _)) = field_dec_cells.get(&elem_idx) {
+                    self.emit_run_decorator_initializers(value_inits, this_reg, Some(val_reg));
+                }
+                if !pd.computed(self.ast)
+                    && let Some(pname) = self.private_key_name(pd.key(self.ast))
                 {
-                    let pname = self.private_key_name(md.key(self.ast)).unwrap();
-                    let mreg = self.cur_mut().alloc_reg();
-                    self.emit_load_lexical_var(mreg, var);
-                    self.emit_define_private(this_reg, pname, mreg, self.private_method_kind(*md));
-                }
-
-                // Initialize instance fields (public and private).
-                for &(elem_idx, pd) in &instance_fields {
-                    let key_reg = computed_field_keys.get(&elem_idx).map(|key_var| {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.emit_load_lexical_var(key_reg, key_var);
-                        key_reg
+                    self.emit_define_private(this_reg, pname, val_reg, 0);
+                } else if let Some(key_reg) = key_reg {
+                    self.cur_mut().emit(Instr::DefineDataProp {
+                        obj: this_reg,
+                        key: key_reg,
+                        val: val_reg,
                     });
-                    let val_reg = self.cur_mut().alloc_reg();
-                    if let Some(init_expr) = pd.value(self.ast) {
-                        let fn_name = self.field_fn_name(pd, key_reg);
-                        self.compile_named_expr_into(init_expr, val_reg, fn_name)?;
-                    } else {
-                        self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
-                    }
-                    if !pd.computed(self.ast)
-                        && let Some(pname) = self.private_key_name(pd.key(self.ast))
-                    {
-                        self.emit_define_private(this_reg, pname, val_reg, 0);
-                    } else if let Some(key_reg) = key_reg {
-                        self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: this_reg,
-                            key: key_reg,
-                            val: val_reg,
-                        });
-                    } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
-                        let key_id = self.intern_cow(fname);
-                        self.cur_mut().emit(Instr::DefineOwnProp {
-                            obj: this_reg,
-                            key: key_id,
-                            val: val_reg,
-                        });
-                    }
+                } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
+                    let key_id = self.intern_cow(fname);
+                    self.cur_mut().emit(Instr::DefineOwnProp {
+                        obj: this_reg,
+                        key: key_id,
+                        val: val_reg,
+                    });
                 }
+                if let Some((_, extra_inits)) = field_dec_cells.get(&elem_idx) {
+                    self.emit_run_decorator_initializers(extra_inits, this_reg, None);
+                }
+            }
 
-                let undef = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::LoadUndef { dst: undef });
-                self.cur_mut().emit(Instr::Return { val: undef });
-                let proto = self.pop_builder();
-                self.functions[init_id as usize] = proto;
-                Some(init_id)
-            } else {
-                None
-            };
+            let undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+            self.cur_mut().emit(Instr::Return { val: undef });
+            let proto = self.pop_builder();
+            self.functions[init_id as usize] = proto;
+            Some(init_id)
+        } else {
+            None
+        };
 
         self.cur_mut().emit(Instr::MakeClosure {
             dst,
@@ -8916,62 +9021,168 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
         }
 
-        // Install instance public methods & getters/setters on prototype.
-        for (elem_idx, md) in instance_methods {
-            let mname = self.method_fn_name(md);
-            let method_proto =
-                self.compile_function_into(md.value(self.ast), None, false, mname)?;
-            self.functions[method_proto as usize].is_method = true;
-            self.set_function_source(method_proto, self.method_source_span(md));
-            let fn_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::MakeClosure {
-                dst: fn_reg,
-                proto_id: method_proto,
-            });
-            self.emit_set_method_name(fn_reg, md, computed_method_keys.get(&elem_idx).copied());
-            self.cur_mut().emit(Instr::SetHomeObject {
-                func: fn_reg,
-                home: proto_reg,
-            });
-            self.emit_install_class_method(
-                proto_reg,
-                fn_reg,
-                md,
-                computed_method_keys.get(&elem_idx).copied(),
-            )?;
-            self.cur_mut().next_reg = proto_reg + 1;
+        // Create the decorated methods and getters/setters, apply the decorators of the
+        // decorated elements, and then define the methods and getters/setters, all in the
+        // order of the specification. An instance element goes to the prototype and a
+        // static element to the constructor. A method decorator receives the method and can
+        // replace it.
+        let mut members: Vec<(usize, ClassMember<B>)> = Vec::new();
+        members.extend(
+            instance_methods
+                .into_iter()
+                .map(|(elem_idx, md)| (elem_idx, ClassMember::Method(md, false))),
+        );
+        members.extend(
+            static_methods
+                .into_iter()
+                .map(|(elem_idx, md)| (elem_idx, ClassMember::Method(md, true))),
+        );
+        for (elem_idx, id) in elements.iter().enumerate() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            if let ClassElementData::PropertyDefinition(pd) = self.ast.class_element_data(elem)
+                && field_dec_cells.contains_key(&elem_idx)
+            {
+                members.push((elem_idx, ClassMember::DecoratedField(pd)));
+            }
+        }
+        members.sort_by_key(|(elem_idx, _)| *elem_idx);
+
+        // Create the closures of the decorated methods, so that their decorators can
+        // replace them. The registers stay allocated until the methods are defined.
+        let mut decorated_fn_regs: FxHashMap<usize, u16> = FxHashMap::default();
+        for &(elem_idx, ref member) in &members {
+            if let ClassMember::Method(md, is_static) = *member
+                && element_dec_regs.contains_key(&elem_idx)
+            {
+                let fn_reg = self.cur_mut().alloc_reg();
+                let keep = self.cur().next_reg;
+                let computed_key = computed_method_keys.get(&elem_idx).copied();
+                self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                self.cur_mut().next_reg = keep;
+                decorated_fn_regs.insert(elem_idx, fn_reg);
+            }
+        }
+        let members_base = self.cur().next_reg;
+
+        // Apply the decorators of the elements: static methods, getters and setters first,
+        // then instance ones, then static fields, then instance fields. The decorators of
+        // each group run in source order.
+        for pass in 0..4 {
+            for &(elem_idx, ref member) in &members {
+                match *member {
+                    ClassMember::Method(md, is_static) if pass == usize::from(!is_static) => {
+                        let Some(dec_regs) = element_dec_regs.get(&elem_idx) else {
+                            continue;
+                        };
+                        let fn_reg = decorated_fn_regs[&elem_idx];
+                        let kind = match md.kind(self.ast) {
+                            MethodDefinitionKind::Get => DECORATOR_KIND_GETTER,
+                            MethodDefinitionKind::Set => DECORATOR_KIND_SETTER,
+                            _ => DECORATOR_KIND_METHOD,
+                        } | if is_static { DECORATOR_FLAG_STATIC } else { 0 };
+                        let computed_key = computed_method_keys.get(&elem_idx).copied();
+                        let name_reg = self.emit_element_key(md.key(self.ast), computed_key)?;
+                        let inits_reg = if is_static {
+                            static_inits_reg
+                                .expect("a decorated static method has an initializer list")
+                        } else {
+                            let var = instance_inits_var
+                                .as_deref()
+                                .expect("a decorated instance method has an initializer list");
+                            let inits_reg = self.cur_mut().alloc_reg();
+                            self.emit_load_lexical_var(inits_reg, var);
+                            inits_reg
+                        };
+                        self.emit_apply_decorators(
+                            dec_regs, kind, fn_reg, name_reg, inits_reg, None,
+                        );
+                        self.cur_mut().next_reg = members_base;
+                    }
+                    ClassMember::DecoratedField(pd)
+                        if pass == if pd.r#static(self.ast) { 2 } else { 3 } =>
+                    {
+                        self.emit_decorate_field(
+                            pd,
+                            &element_dec_regs[&elem_idx],
+                            &field_dec_cells[&elem_idx],
+                            computed_field_keys.get(&elem_idx),
+                        )?;
+                        self.cur_mut().next_reg = members_base;
+                    }
+                    _ => {}
+                }
+            }
         }
 
-        // Install static methods & getters/setters on constructor.
-        for (elem_idx, md) in static_methods {
-            let mname = self.method_fn_name(md);
-            let method_proto =
-                self.compile_function_into(md.value(self.ast), None, false, mname)?;
-            self.functions[method_proto as usize].is_method = true;
-            self.set_function_source(method_proto, self.method_source_span(md));
-            let fn_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::MakeClosure {
-                dst: fn_reg,
-                proto_id: method_proto,
-            });
-            self.emit_set_method_name(fn_reg, md, computed_method_keys.get(&elem_idx).copied());
-            self.cur_mut().emit(Instr::SetHomeObject {
-                func: fn_reg,
-                home: dst,
-            });
-            if !md.computed(self.ast)
+        // Define the methods and getters/setters in source order.
+        for &(elem_idx, ref member) in &members {
+            let ClassMember::Method(md, is_static) = *member else {
+                continue;
+            };
+            let home = if is_static { dst } else { proto_reg };
+            let computed_key = computed_method_keys.get(&elem_idx).copied();
+            let fn_reg = match decorated_fn_regs.get(&elem_idx) {
+                Some(&fn_reg) => fn_reg,
+                None => {
+                    let fn_reg = self.cur_mut().alloc_reg();
+                    self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                    fn_reg
+                }
+            };
+            if is_static
+                && !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
             {
                 self.emit_define_private(dst, pname, fn_reg, self.private_method_kind(md));
             } else {
-                self.emit_install_class_method(
-                    dst,
-                    fn_reg,
-                    md,
-                    computed_method_keys.get(&elem_idx).copied(),
-                )?;
+                self.emit_install_class_method(home, fn_reg, md, computed_key)?;
             }
+            self.cur_mut().next_reg = members_base;
+        }
+        self.cur_mut().next_reg = proto_reg + 1;
+
+        // The class decorators receive the finished class, last decorator first, and each
+        // can replace it. The replacement is the class that the bindings, the static
+        // elements and the result of the class definition use.
+        if let Some(original_class_reg) = original_class_reg {
+            self.cur_mut().emit(Instr::Move {
+                dst: original_class_reg,
+                src: dst,
+            });
+            let name_reg = self.cur_mut().alloc_reg();
+            let decorated_class_name = decorated_class_name.unwrap_or_default();
+            match (&inferred_name, decorated_class_name.is_empty()) {
+                (_, false) => {
+                    let sid = self.intern_cow(decorated_class_name);
+                    let cid = self.add_const(ConstValue::Str(sid));
+                    self.cur_mut().emit(Instr::LoadConst {
+                        dst: name_reg,
+                        idx: cid,
+                    });
+                }
+                (Some(FnName::Key { reg, .. }), true) => {
+                    self.cur_mut().emit(Instr::Move {
+                        dst: name_reg,
+                        src: *reg,
+                    });
+                }
+                _ => {
+                    self.cur_mut().emit(Instr::LoadUndef { dst: name_reg });
+                }
+            }
+            let inits_reg = class_inits_reg.expect("a decorated class has an initializer list");
+            self.emit_apply_decorators(
+                &class_dec_regs,
+                DECORATOR_KIND_CLASS,
+                dst,
+                name_reg,
+                inits_reg,
+                None,
+            );
             self.cur_mut().next_reg = proto_reg + 1;
+            if let Some(binding) = inner_binding {
+                self.emit_store_storage(binding, dst);
+            }
         }
 
         // Bind class declaration name before static fields/blocks run (ECMA-262).
@@ -8988,6 +9199,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.emit_live_export_sync(cname, dst);
                 }
             }
+        }
+
+        // The initializers that static method decorators add run before the static fields.
+        if let Some(inits_reg) = static_inits_reg {
+            self.emit_run_initializers_reg(inits_reg, static_home, None);
         }
 
         // Execute static fields & static blocks in source order with `this = classCtor`.
@@ -9029,35 +9245,45 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         });
                         self.cur_mut().emit(Instr::SetHomeObject {
                             func: fn_reg,
-                            home: dst,
+                            home: static_home,
                         });
                         self.cur_mut().emit(Instr::CallWithThis {
                             dst: val_reg,
                             callee: fn_reg,
-                            this_reg: dst,
+                            this_reg: static_home,
                             args_start: 0,
                             argc: 0,
                         });
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
                     }
+                    if let Some((value_inits, _)) = field_dec_cells.get(&elem_idx) {
+                        self.emit_run_decorator_initializers(
+                            value_inits,
+                            static_home,
+                            Some(val_reg),
+                        );
+                    }
                     if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        self.emit_define_private(dst, pname, val_reg, 0);
+                        self.emit_define_private(static_home, pname, val_reg, 0);
                     } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: dst,
+                            obj: static_home,
                             key: key_reg,
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
                         let key_id = self.intern_cow(fname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
-                            obj: dst,
+                            obj: static_home,
                             key: key_id,
                             val: val_reg,
                         });
+                    }
+                    if let Some((_, extra_inits)) = field_dec_cells.get(&elem_idx) {
+                        self.emit_run_decorator_initializers(extra_inits, static_home, None);
                     }
                 }
                 ClassElementData::StaticBlock(sb) => {
@@ -9084,12 +9310,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                     self.cur_mut().emit(Instr::SetHomeObject {
                         func: fn_reg,
-                        home: dst,
+                        home: static_home,
                     });
                     self.cur_mut().emit(Instr::CallWithThis {
                         dst: ignored,
                         callee: fn_reg,
-                        this_reg: dst,
+                        this_reg: static_home,
                         args_start: 0,
                         argc: 0,
                     });
@@ -9097,6 +9323,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => {}
             }
             self.cur_mut().next_reg = proto_reg + 1;
+        }
+
+        // The initializers that class decorators add run after the static elements.
+        if let Some(inits_reg) = class_inits_reg {
+            self.emit_run_initializers_reg(inits_reg, dst, None);
         }
 
         if has_private_members {
@@ -9107,6 +9338,327 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().next_reg = save;
         Ok(name)
+    }
+
+    /// Returns the decorators of the class element `elem`, or `None` when it has none.
+    fn element_decorators(&self, elem: ClassElement<B>) -> Option<SubRange<Decorator<B>>> {
+        let decorators = match self.ast.class_element_data(elem) {
+            ClassElementData::MethodDefinition(md) => md.decorators(self.ast),
+            ClassElementData::PropertyDefinition(pd) => pd.decorators(self.ast),
+            _ => return None,
+        };
+        (!decorators.is_empty()).then_some(decorators)
+    }
+
+    /// Returns whether `elem` is a method, getter, or setter with decorators whose
+    /// `static` modifier is `is_static`.
+    fn is_decorated_method(&self, elem: ClassElement<B>, is_static: bool) -> bool {
+        matches!(
+            self.ast.class_element_data(elem),
+            ClassElementData::MethodDefinition(md)
+                if md.r#static(self.ast) == is_static
+                    && md.kind(self.ast) != MethodDefinitionKind::Constructor
+                    && !md.decorators(self.ast).is_empty()
+        )
+    }
+
+    /// Rejects the decorated class elements that the compiler cannot decorate yet, so that
+    /// no decorator is ignored silently.
+    fn check_decorated_elements(&self, cls: Class<B>) -> CompileResult {
+        for id in cls.body(self.ast).body(self.ast).iter() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            if self.element_decorators(elem).is_none() {
+                continue;
+            }
+            let (key, computed, accessor) = match self.ast.class_element_data(elem) {
+                ClassElementData::MethodDefinition(md) => {
+                    if md.kind(self.ast) == MethodDefinitionKind::Constructor {
+                        return Err(CompileFailure::error(
+                            "Decorators cannot decorate a constructor",
+                        ));
+                    }
+                    (md.key(self.ast), md.computed(self.ast), false)
+                }
+                ClassElementData::PropertyDefinition(pd) => (
+                    pd.key(self.ast),
+                    pd.computed(self.ast),
+                    pd.accessor(self.ast),
+                ),
+                _ => continue,
+            };
+            if accessor {
+                return Err(CompileFailure::error(
+                    "Decorators on auto-accessor class elements are not supported",
+                ));
+            }
+            if !computed && self.private_key_name(key).is_some() {
+                return Err(CompileFailure::error(
+                    "Decorators on private class elements are not supported",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a new empty array to a new register and returns the register.
+    fn emit_new_empty_array(&mut self) -> u16 {
+        let dst = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::NewArray {
+            dst,
+            start: 0,
+            count: 0,
+        });
+        dst
+    }
+
+    /// Declares a synthetic binding that closures capture, and returns its name.
+    fn declare_synth_cell(&mut self, prefix: &str) -> String {
+        let synth_id = self.next_synth_id;
+        self.next_synth_id += 1;
+        let var = format!("<{prefix}:{synth_id}>");
+        self.cur_mut()
+            .declare_local_with_const(Cow::Owned(var.clone()), true, true);
+        var
+    }
+
+    /// Creates the cell of the binding `var` that `declare_synth_cell` declared. A closure
+    /// that captures the binding after this call shares the cell with the later
+    /// `store_synth_cell` calls.
+    fn create_synth_cell(&mut self, var: &str) {
+        let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
+            unreachable!("synthetic binding is a local cell")
+        };
+        self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+    }
+
+    /// Stores `src` in the cell of the binding `var` that `create_synth_cell` created.
+    fn store_synth_cell(&mut self, var: &str, src: u16) {
+        let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
+            unreachable!("synthetic binding is a local cell")
+        };
+        self.cur_mut().emit(Instr::SetLocalCell { slot, src });
+    }
+
+    /// Returns a register with the property key of a class element: its precomputed key,
+    /// or its key evaluated to a property key.
+    fn emit_element_key(
+        &mut self,
+        key: PropertyKey<B>,
+        precomputed: Option<u16>,
+    ) -> CompileResult<u16> {
+        if let Some(reg) = precomputed {
+            return Ok(reg);
+        }
+        let reg = self.cur_mut().alloc_reg();
+        self.compile_property_key_expr(key, reg)?;
+        self.cur_mut().emit(Instr::ToPropKey { dst: reg, src: reg });
+        Ok(reg)
+    }
+
+    /// Evaluates the expression of a decorator and returns the registers of the decorator
+    /// and of its receiver. A decorator written as a member expression (`@obj.dec`) keeps
+    /// `obj` as its receiver; any other decorator has the receiver `undefined`. The parser
+    /// drops parentheses, so a parenthesized member expression keeps its receiver too.
+    fn compile_decorator_expr(&mut self, expr: Expr<B>) -> CompileResult<(u16, u16)> {
+        let this_reg = self.cur_mut().alloc_reg();
+        let dec_reg = self.cur_mut().alloc_reg();
+        if let ExprData::MemberExpression(mem) = self.ast.expr_data(expr) {
+            self.compile_member_callee(mem, this_reg, dec_reg)?;
+        } else {
+            self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
+            self.compile_expr_into(expr, dec_reg)?;
+        }
+        Ok((dec_reg, this_reg))
+    }
+
+    /// Calls each decorator in `dec_regs` (the registers of a decorator and of its
+    /// receiver), last first, with the value in `value_reg` and a
+    /// new context object for an element of `kind`. A function that a decorator returns
+    /// replaces `value_reg`, or is appended to the array in `collect_into`. The decorator
+    /// has to return `undefined` or a function.
+    fn emit_apply_decorators(
+        &mut self,
+        dec_regs: &[(u16, u16)],
+        kind: u16,
+        value_reg: u16,
+        name_reg: u16,
+        inits_reg: u16,
+        collect_into: Option<u16>,
+    ) {
+        for &(dec_reg, dec_this) in dec_regs.iter().rev() {
+            let save = self.cur().next_reg;
+            let ctx = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::NewDecoratorContext {
+                dst: ctx,
+                name: name_reg,
+                inits: inits_reg,
+                kind,
+            });
+            let args = self.cur_mut().alloc_regs(2);
+            self.cur_mut().emit(Instr::Move {
+                dst: args,
+                src: value_reg,
+            });
+            self.cur_mut().emit(Instr::Move {
+                dst: args + 1,
+                src: ctx,
+            });
+            let res = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::CallWithThis {
+                dst: res,
+                callee: dec_reg,
+                this_reg: dec_this,
+                args_start: args,
+                argc: 2,
+            });
+            self.cur_mut().emit(Instr::CloseDecoratorContext { ctx });
+            let undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+            let is_undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: is_undef,
+                lhs: res,
+                rhs: undef,
+            });
+            let skip = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: is_undef,
+                target: 0,
+            });
+            let ty = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::TypeOf { dst: ty, src: res });
+            let function = self.cur_mut().alloc_reg();
+            let sid = self.intern_str("function");
+            let cid = self.add_const(ConstValue::Str(sid));
+            self.cur_mut().emit(Instr::LoadConst {
+                dst: function,
+                idx: cid,
+            });
+            let is_fn = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: is_fn,
+                lhs: ty,
+                rhs: function,
+            });
+            let ok = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: is_fn,
+                target: 0,
+            });
+            let msg = self.intern_str("A decorator must return a function or undefined");
+            self.cur_mut().emit(Instr::ThrowTypeError { msg });
+            let ok_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(ok, ok_pc);
+            match collect_into {
+                Some(arr) => self.cur_mut().emit(Instr::ArrayPush { arr, val: res }),
+                None => self.cur_mut().emit(Instr::Move {
+                    dst: value_reg,
+                    src: res,
+                }),
+            };
+            let done_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, done_pc);
+            self.cur_mut().next_reg = save;
+        }
+    }
+
+    /// Applies the decorators of the field `pd` while the class is defined. The
+    /// initializers that they return, and that `addInitializer` adds, go to the lists in
+    /// the bindings `cells`, which the field definition runs.
+    fn emit_decorate_field(
+        &mut self,
+        pd: PropertyDefinition<B>,
+        dec_regs: &[(u16, u16)],
+        cells: &(String, String),
+        key_var: Option<&String>,
+    ) -> CompileResult {
+        let name_reg = self.cur_mut().alloc_reg();
+        match key_var {
+            Some(var) => self.emit_load_lexical_var(name_reg, var),
+            None => {
+                self.compile_property_key_expr(pd.key(self.ast), name_reg)?;
+                self.cur_mut().emit(Instr::ToPropKey {
+                    dst: name_reg,
+                    src: name_reg,
+                });
+            }
+        }
+        let value_inits = self.emit_new_empty_array();
+        self.store_synth_cell(&cells.0, value_inits);
+        let extra_inits = self.emit_new_empty_array();
+        self.store_synth_cell(&cells.1, extra_inits);
+        let undef = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+        let kind = DECORATOR_KIND_FIELD
+            | if pd.r#static(self.ast) {
+                DECORATOR_FLAG_STATIC
+            } else {
+                0
+            };
+        self.emit_apply_decorators(
+            dec_regs,
+            kind,
+            undef,
+            name_reg,
+            extra_inits,
+            Some(value_inits),
+        );
+        Ok(())
+    }
+
+    /// Runs the functions in the list that the binding `var` holds (`RunInitializers`).
+    fn emit_run_decorator_initializers(&mut self, var: &str, this_reg: u16, val: Option<u16>) {
+        let save = self.cur().next_reg;
+        let list = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(list, var);
+        self.emit_run_initializers_reg(list, this_reg, val);
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Runs the functions in the list in `list` with `this_reg` as `this`. With `val`, each
+    /// call receives that value and the register takes the result (the initializers that
+    /// field decorators return).
+    fn emit_run_initializers_reg(&mut self, list: u16, this_reg: u16, val: Option<u16>) {
+        let save = self.cur().next_reg;
+        let (val, chain) = match val {
+            Some(val) => (val, 1),
+            None => {
+                let val = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::LoadUndef { dst: val });
+                (val, 0)
+            }
+        };
+        self.cur_mut().emit(Instr::RunInitializers {
+            list,
+            this_reg,
+            val,
+            chain,
+        });
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Creates the closure of the method, getter, or setter `md` in `fn_reg`, and sets its
+    /// name and home object (`dst` for a static method, `proto_reg` otherwise).
+    fn emit_method_closure(
+        &mut self,
+        fn_reg: u16,
+        md: MethodDefinition<B>,
+        is_static: bool,
+        computed_key: Option<u16>,
+        dst: u16,
+        proto_reg: u16,
+    ) -> CompileResult {
+        let home = if is_static { dst } else { proto_reg };
+        let mname = self.method_fn_name(md);
+        let method_proto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
+        self.functions[method_proto as usize].is_method = true;
+        self.set_function_source(method_proto, self.method_source_span(md));
+        self.cur_mut().emit(Instr::MakeClosure {
+            dst: fn_reg,
+            proto_id: method_proto,
+        });
+        self.emit_set_method_name(fn_reg, md, computed_key);
+        self.cur_mut()
+            .emit(Instr::SetHomeObject { func: fn_reg, home });
+        Ok(())
     }
 
     fn emit_install_class_method(

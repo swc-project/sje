@@ -819,6 +819,305 @@ mod tests {
     }
 
     #[test]
+    fn class_decorators() {
+        let result = run_js("function d(c, x) { console.log(x.kind, x.name); } @d class A {}");
+        assert_eq!(result, "class A");
+
+        let result = run_js(
+            "function d(c) { return class extends c { t = 1; }; } @d class A {}\nnew A().t;",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js(
+            "function d(c) { return class extends c { t = 1; }; } const B = @d class {};\nnew B().t;",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js("function d(c, x) { console.log(x.name); } const B = @d class {};");
+        assert_eq!(result, "B");
+
+        let result = run_js("function d(c, x) { console.log(typeof x.name); } (@d class {});");
+        assert_eq!(result, "undefined");
+
+        let result = run_js(
+            "function d(c, x) { console.log(typeof x.name, x.name); } const k = Symbol('x'); const o = { [k]: @d class {} };",
+        );
+        assert_eq!(result, "string [x]");
+
+        let result =
+            run_js("const C = () => { console.log('decorated'); }; const D = @C class C {};");
+        assert_eq!(result, "decorated");
+
+        let result =
+            run_js("function d(n) { return () => console.log(n); } @d(1) @d(2) @d(3) class A {}");
+        assert_eq!(result, "3\n2\n1");
+
+        let result = run_js(
+            "const l = []; function d(n) { l.push('eval' + n); return () => { l.push('call' + n); }; } @d(1) @d(2) class A {}\nl.join();",
+        );
+        assert_eq!(result, "eval1,eval2,call2,call1");
+
+        let result = run_js("function d() { return () => 1; } @d class A {}\ntypeof A;");
+        assert_eq!(result, "function");
+
+        let result = run_js(
+            "let seen; function d(c) { return class extends c {}; } @d class A { static m() { return A; } static { seen = A; } }\n[A.m() === A, seen === A, A.name].join();",
+        );
+        assert_eq!(result, "true,true,");
+
+        let result = run_js(
+            "function d(c) { return class extends c {}; } @d class A { static x = 1; }\nA.x;",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js(
+            "let original; function d(c) { original = c; return class extends c {}; } @d class A { static x = 1; }\nconsole.log(Object.hasOwn(original, 'x'), Object.hasOwn(A, 'x'));",
+        );
+        assert_eq!(result, "true false");
+
+        let result = run_js(
+            "let original; function d(c) { original = c; return class extends c {}; } @d class A { static x = this === original; static { console.log(this === original); } }\nconsole.log(A.x);",
+        );
+        assert_eq!(result, "true\ntrue");
+
+        let result = run_js(
+            "function d(c, x) { x.addInitializer(function () { console.log(this === A); }); } @d class A { static { console.log('block'); } }",
+        );
+        assert_eq!(result, "block\ntrue");
+
+        let result = run_js(
+            "function d(c, x) { console.log('decorated'); } @d class A { static f = console.log('field'); }",
+        );
+        assert_eq!(result, "decorated\nfield");
+
+        let result = run_js_err_name("function d() { return 1; } @d class A {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("@undefined class A {}");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("@d class A {}");
+        assert_eq!(result, "ReferenceError");
+    }
+
+    #[test]
+    fn decorator_receivers() {
+        let result = run_js("const o = { d(v) { console.log(this === o); } }; @o.d class A {}");
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const o = { p: { d(v) { console.log(this === o.p); } } }; class A { @o.p.d m() {} }",
+        );
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const o = { d(v) { console.log(this === o); } }; class A { @o.d static f = 1; }",
+        );
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "const o = { d() { return function () { console.log(this === o); }; } }; @o.d() class A {}",
+        );
+        assert_eq!(result, "false");
+
+        let result = run_js(
+            "const o = { d(v) { 'use strict'; console.log(this === undefined); } }; const f = o.d; @f class A {}",
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
+    fn class_element_decorators() {
+        let result = run_js(
+            "function d(v, x) { console.log(x.kind, x.name, x.static); } class A { @d m() {} @d static s() {} @d get g() { return 1; } @d set g(v) {} @d f = 1; @d static sf = 2; }",
+        );
+        assert_eq!(
+            result,
+            "method s true\nmethod m false\ngetter g false\nsetter g false\nfield sf true\nfield f false"
+        );
+
+        let result = run_js(
+            "function d(v, c) { console.log(c.name); } class A { @d x; @d m() {} @d static s() {} }",
+        );
+        assert_eq!(result, "s\nm\nx");
+
+        let result = run_js(
+            "function d(v, c) { console.log(c.name); } class A { @d x; @d static y; @d m() {} @d static s() {} @d n() {} }",
+        );
+        assert_eq!(result, "s\nm\nn\ny\nx");
+
+        let result = run_js(
+            "function d(v) { return () => 1; } class A { @d b() {} static c() {} @d a() {} @d static e() {} }\nReflect.ownKeys(A.prototype).join() + ' ' + Reflect.ownKeys(A).filter(k => k !== 'length' && k !== 'name' && k !== 'prototype').join();",
+        );
+        assert_eq!(result, "constructor,b,a c,e");
+
+        let result = run_js(
+            "function d(v, x) { console.log(x.name === k, typeof x.name); } const k = Symbol('k'); class A { @d [k]() {} }",
+        );
+        assert_eq!(result, "true symbol");
+
+        let result = run_js(
+            "function d(v, x) { console.log(x.name); } class A { @d ['a' + 'b']() {} @d 1() {} @d 'q r'() {} }",
+        );
+        assert_eq!(result, "ab\n1\nq r");
+
+        let result = run_js(
+            "function d(n) { console.log('eval' + n); return () => console.log('call' + n); } class A { @d(1) @d(2) m() {} @d(3) f; }",
+        );
+        assert_eq!(result, "eval1\neval2\neval3\ncall2\ncall1\ncall3");
+
+        let result = run_js(
+            "function d(v, x) { return function () { return 'r' + v.call(this); }; } class A { @d m() { return 'm'; } }\nnew A().m();",
+        );
+        assert_eq!(result, "rm");
+
+        let result = run_js(
+            "function d(v) { return () => 'static'; } class A { @d static m() { return 'm'; } }\nA.m();",
+        );
+        assert_eq!(result, "static");
+
+        let result = run_js(
+            "function d(v, x) { return x.kind === 'getter' ? () => 'g' : () => 'x'; } class A { @d get v() { return 1; } @d set v(n) {} }\nconst o = new A(); o.v = 1;\no.v;",
+        );
+        assert_eq!(result, "g");
+
+        let result = run_js(
+            "function d(v) { return () => 1; } class A { @d m() {} }\n[Object.keys(A.prototype).length, Reflect.ownKeys(A.prototype).join()].join();",
+        );
+        assert_eq!(result, "0,constructor,m");
+
+        let result = run_js(
+            "class B { m() { return 'b'; } } function d(v) { return function () { return v.call(this) + '!'; }; } class A extends B { @d m() { return super.m() + 'a'; } }\nnew A().m();",
+        );
+        assert_eq!(result, "ba!");
+
+        let result = run_js_err_name("function d() { return 1; } class A { @d m() {} }");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("function d() { return 1; } class A { @d f; }");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
+    fn decorated_fields() {
+        let result =
+            run_js("function d() { return v => v * 10; } class A { @d x = 4; }\nnew A().x;");
+        assert_eq!(result, "40");
+
+        let result =
+            run_js("function d() { return v => v * 10; } class A { @d static x = 4; }\nA.x;");
+        assert_eq!(result, "40");
+
+        let result =
+            run_js("function d() { return v => v === undefined; } class A { @d x; }\nnew A().x;");
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "function d(n) { return () => v => v + n; } class A { @d(1) @d(2) x = 'a'; }\nnew A().x;",
+        );
+        assert_eq!(result, "a12");
+
+        let result = run_js(
+            "function d(n) { return () => v => v + n; } class A { @d(1) @d(2) @d(3) static x = 'a'; }\nA.x;",
+        );
+        assert_eq!(result, "a123");
+
+        let result = run_js(
+            "function d() { return function (v) { return this instanceof A; }; } class A { @d x = 1; }\nnew A().x;",
+        );
+        assert_eq!(result, "true");
+
+        let result =
+            run_js("function d() { return v => v + 1; } class A { @d [1 + 1] = 5; }\nnew A()[2];");
+        assert_eq!(result, "6");
+
+        let result = run_js(
+            "function d() { return v => v + 1; } class A { @d x = 1; } class B extends A { @d y = 2; }\nconst b = new B(); [b.x, b.y].join();",
+        );
+        assert_eq!(result, "2,3");
+
+        let result = run_js(
+            "const l = []; function d(v, x) { x.addInitializer(function () { l.push(this.x); }); } class A { @d x = 1; y = l.push('y'); }\nnew A(); l.join();",
+        );
+        assert_eq!(result, "1,y");
+
+        let result = run_js(
+            "function d(v, x) { return () => 1; } const l = []; for (let i = 0; i < 2; i++) { class A { @d x = 0; } l.push(new A().x); }\nl.join();",
+        );
+        assert_eq!(result, "1,1");
+    }
+
+    #[test]
+    fn decorator_initializers_and_access() {
+        let result = run_js(
+            "function d(v, x) { x.addInitializer(function () { console.log('init', this === A.prototype, this instanceof A); }); } class A { @d m() {} }\nnew A();",
+        );
+        assert_eq!(result, "init false true");
+
+        let result = run_js(
+            "function d(v, x) { x.addInitializer(function () { console.log('static', this === A); }); } class A { @d static m() {} static f = console.log('field'); }",
+        );
+        assert_eq!(result, "static true\nfield");
+
+        let result = run_js(
+            "const l = []; function d(n) { return (v, x) => { x.addInitializer(() => l.push(n)); }; } class A { @d(1) @d(2) m() {} @d(3) k() {} }\nnew A(); new A(); l.join();",
+        );
+        assert_eq!(result, "2,1,3,2,1,3");
+
+        let result = run_js(
+            "function d(v, x) { x.addInitializer(function () { this[x.name] = v.bind(this); }); } class A { n = 'n'; @d who() { return this.n; } }\nconst { who } = new A(); who();",
+        );
+        assert_eq!(result, "n");
+
+        let result =
+            run_js_err_name("function d(v, x) { x.addInitializer(1); } class A { @d m() {} }");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "function d(v, x) { const { addInitializer } = x; addInitializer(() => console.log('ok')); } class A { @d static m() {} }",
+        );
+        assert_eq!(result, "ok");
+
+        let result = run_js(
+            "function d(v, x) { console.log(Object.keys(x.access).join(), x.access.has({ m: 1 }), x.access.get({ m: 2 })); } class A { @d m() {} }",
+        );
+        assert_eq!(result, "has,get true 2");
+
+        let result = run_js(
+            "function d(v, x) { const o = {}; x.access.set(o, 5); console.log(Object.keys(x.access).join(), o.f, x.access.has(o)); } class A { @d f = 1; }",
+        );
+        assert_eq!(result, "has,get,set 5 true");
+
+        let result = run_js_err_name("function d(v, x) { x.access.get(1); } class A { @d f; }");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "let add; function d(v, x) { add = x.addInitializer; } class A { @d m() {} }\nadd(() => {});",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "let add; function d(v, x) { add = x.addInitializer; } @d class A {}\nadd(() => {});",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "const l = []; function d(n) { return (v, x) => { x.addInitializer(() => l.push(n)); }; } class A { @d(1) @d(2) static m() {} @d(3) static k() {} }\nl.join();",
+        );
+        assert_eq!(result, "2,1,3");
+    }
+
+    #[test]
+    fn decorators_under_gc() {
+        let (out, collections) = run_js_gc(
+            "function d(v, x) { x.addInitializer(function () {}); return v; } class A { @d m() {} @d f = 1; @d static s() {} @d get g() { return 1; } }\nlet n = 0; for (let i = 0; i < 20; i++) { n += new A().f + A.prototype.g; }\nn;",
+            1,
+        );
+        assert_eq!(out, "40");
+        assert!(collections > 0);
+    }
+
+    #[test]
     fn function_and_class_names() {
         let out = run_js("var f = function () {};\nf.name;");
         assert_eq!(out, "f");

@@ -6,8 +6,9 @@ use std::{
 };
 
 use sje_compiler::{
-    CompiledModule, ConstValue, DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET,
-    FunctionProto, GlobalDeclarations, Instr, METHOD_KIND_GET, METHOD_KIND_SET,
+    CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER,
+    DECORATOR_KIND_METHOD, DECORATOR_KIND_SETTER, DirectEvalContext, FN_NAME_PREFIX_GET,
+    FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr, METHOD_KIND_GET, METHOD_KIND_SET,
     compile_direct_eval_source, compile_module_source, compile_source,
 };
 use sje_runtime::{
@@ -16,6 +17,7 @@ use sje_runtime::{
     JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction,
     PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
     arguments::ArgumentsCallee,
+    decorators::DecoratorKind,
     from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
@@ -6254,6 +6256,53 @@ impl Vm {
             Instr::ThrowTypeError { msg } => {
                 let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
                 Err(JsError::type_error(text))
+            }
+            Instr::NewDecoratorContext {
+                dst,
+                name,
+                inits,
+                kind,
+            } => {
+                let decorator_kind = match kind & !DECORATOR_FLAG_STATIC {
+                    DECORATOR_KIND_METHOD => DecoratorKind::Method,
+                    DECORATOR_KIND_GETTER => DecoratorKind::Getter,
+                    DECORATOR_KIND_SETTER => DecoratorKind::Setter,
+                    DECORATOR_KIND_FIELD => DecoratorKind::Field,
+                    _ => DecoratorKind::Class,
+                };
+                let name_val = self.regs[base + name as usize];
+                let inits_val = self.regs[base + inits as usize];
+                heap.new_decorator_context(
+                    self,
+                    decorator_kind,
+                    kind & DECORATOR_FLAG_STATIC != 0,
+                    name_val,
+                    inits_val,
+                )
+                .map(|ctx| {
+                    self.regs[base + dst as usize] = ctx;
+                    None
+                })
+            }
+            Instr::CloseDecoratorContext { ctx } => {
+                let ctx_val = self.regs[base + ctx as usize];
+                heap.close_decorator_context(ctx_val);
+                Ok(None)
+            }
+            Instr::RunInitializers {
+                list,
+                this_reg,
+                val,
+                chain,
+            } => {
+                let list_val = self.regs[base + list as usize];
+                let this_val = self.regs[base + this_reg as usize];
+                let value = self.regs[base + val as usize];
+                heap.run_decorator_initializers(self, list_val, this_val, value, chain != 0)
+                    .map(|res| {
+                        self.regs[base + val as usize] = res;
+                        None
+                    })
             }
             Instr::DeclareGlobals { decls } => {
                 self.declare_globals(heap, decls)?;

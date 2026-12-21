@@ -294,6 +294,16 @@ impl<'a> FuncCx<'a> {
             | Instr::Throw { val: reg }
             | Instr::IterClose { iter: reg } => self.reg(reg),
             Instr::AddDisposable { dst, src, .. } => self.reg(dst) && self.reg(src),
+            Instr::NewDecoratorContext {
+                dst, name, inits, ..
+            } => self.reg(dst) && self.reg(name) && self.reg(inits),
+            Instr::CloseDecoratorContext { ctx } => self.reg(ctx),
+            Instr::RunInitializers {
+                list,
+                this_reg,
+                val,
+                ..
+            } => self.reg(list) && self.reg(this_reg) && self.reg(val),
             Instr::Jump { target } => self.pc(target),
             Instr::JumpIfFalse { cond: reg, target }
             | Instr::JumpIfTrue { cond: reg, target }
