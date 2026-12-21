@@ -117,6 +117,8 @@ pub fn install_promise_and_iter_builtins(heap: &mut Heap) {
     install_method(heap, agen_proto, "next", 1, async_generator_next);
     install_method(heap, agen_proto, "return", 1, async_generator_return);
     install_method(heap, agen_proto, "throw", 1, async_generator_throw);
+    let agen_tag = JsValue::from_str_id(heap.intern("AsyncGenerator"));
+    define_builtin_data(heap, agen_proto, tag_key, agen_tag, false, true);
 
     // Built-in collection iterators on prototypes & fast method tables
     let arr_values = heap.register_native_fn("values", 0, array_values);

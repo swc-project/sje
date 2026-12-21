@@ -15,7 +15,7 @@ use sje_runtime::{
     JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
-use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc};
+use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc, class_constructor_call_error};
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
@@ -1788,6 +1788,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             bound_this,
             is_arrow,
             is_constructor,
+            is_class_constructor: child.is_class_constructor,
             has_prototype,
             generator,
             extra_props: None,
@@ -1803,6 +1804,19 @@ unsafe extern "C" fn sje_rt_make_closure(
 
 #[inline(always)]
 unsafe fn lookup_native_entry_from_closure(
+    ctx: *mut AotContext,
+    cl: &JsClosure,
+) -> Option<NativeFnEntry> {
+    if cl.is_class_constructor {
+        return None;
+    }
+    unsafe { lookup_native_construct_entry_from_closure(ctx, cl) }
+}
+
+/// Like [`lookup_native_entry_from_closure`], but it also accepts a class constructor,
+/// which `new` runs and a plain call rejects.
+#[inline(always)]
+unsafe fn lookup_native_construct_entry_from_closure(
     ctx: *mut AotContext,
     cl: &JsClosure,
 ) -> Option<NativeFnEntry> {
@@ -1841,10 +1855,10 @@ unsafe fn lookup_native_construct_entry(
     callee_fid: FuncId,
 ) -> Option<(NativeFnEntry, Option<ObjId>)> {
     let cl = unsafe { (*(*ctx).heap).get_closure(callee_fid) };
-    if cl.is_derived || cl.field_init.is_some() {
+    if cl.is_derived || cl.field_init.is_some() || cl.prototype_value.is_some() {
         return None;
     }
-    let entry = unsafe { lookup_native_entry_from_closure(ctx, cl) }?;
+    let entry = unsafe { lookup_native_construct_entry_from_closure(ctx, cl) }?;
     Some((entry, cl.prototype))
 }
 
@@ -2261,7 +2275,11 @@ unsafe fn sje_rt_call_closure_vm(
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.call_proto(heap, proto_id, Some(fid), effective_this, args, None);
+        let res = if heap.get_closure(fid).is_class_constructor {
+            Err(class_constructor_call_error(heap, fid))
+        } else {
+            vm.call_proto(heap, proto_id, Some(fid), effective_this, args, None)
+        };
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -2962,6 +2980,7 @@ unsafe fn try_construct_pure_ctor_fast(
                 || cl.bound_this.is_some()
                 || cl.module_exports.is_some()
                 || !cl.upvalues.is_empty()
+                || cl.prototype_value.is_some()
             {
                 return None;
             }

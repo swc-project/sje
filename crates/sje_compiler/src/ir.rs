@@ -842,6 +842,9 @@ pub struct FunctionProto {
     /// literal. A method is not a constructor, and only a generator method has a
     /// `prototype` property.
     pub is_method: bool,
+    /// Whether this function is the constructor of a class, written or implicit. A call
+    /// without `new` throws a `TypeError` before the body runs.
+    pub is_class_constructor: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
     /// Whether the arguments object of this function is a mapped arguments object

@@ -309,6 +309,11 @@ impl PureCtorFastPath {
     #[cold]
     #[inline(never)]
     pub fn prepare_cache_slow(&mut self, heap: &mut Heap, fid: FuncId) -> Option<(ObjId, u32)> {
+        if heap.get_closure(fid).prototype_value.is_some() {
+            // The instances inherit from an array, `Map`, `Set`, or function, or from
+            // `%Object.prototype%` for another value. The cache holds an `ObjId`.
+            return None;
+        }
         let proto_obj = heap.closure_prototype(fid);
         let keys = &self.keys[..self.field_count as usize];
         if !heap.proto_chain_allows_fast_define(proto_obj, keys) {
@@ -3092,6 +3097,7 @@ impl Vm {
                 field_init,
                 module_exports,
                 has_upvalues,
+                has_prototype_value,
             ) = {
                 let cl = heap.get_closure(fid);
                 (
@@ -3104,6 +3110,7 @@ impl Vm {
                     cl.field_init,
                     cl.module_exports,
                     !cl.upvalues.is_empty(),
+                    cl.prototype_value.is_some(),
                 )
             };
             if !is_constructor {
@@ -3117,6 +3124,7 @@ impl Vm {
                 && bound_this.is_none()
                 && module_exports.is_none()
                 && !has_upvalues
+                && !has_prototype_value
             {
                 if !self.prepared.pure_ctors_initialized {
                     cold_path();
@@ -3153,11 +3161,16 @@ impl Vm {
                         self.regs[base + dst as usize] = v;
                     })
             } else {
-                let proto_obj = match proto_obj_opt {
-                    Some(p) => p,
-                    None => heap.closure_prototype(fid),
+                let inst = if has_prototype_value {
+                    let proto = heap.closure_instance_prototype(fid);
+                    heap.alloc_object_with_proto_value(proto)
+                } else {
+                    let proto_obj = match proto_obj_opt {
+                        Some(p) => p,
+                        None => heap.closure_prototype(fid),
+                    };
+                    heap.alloc_object_with_proto(Some(proto_obj))
                 };
-                let inst = heap.alloc_object_with_proto(Some(proto_obj));
                 let init_res = if let Some(fi) = field_init {
                     let root_mark = heap.temp_roots_mark();
                     heap.push_temp_root(JsValue::from_obj_id(inst));
@@ -4191,6 +4204,7 @@ impl Vm {
                                 if !HAS_LIMITS
                                     && meta.is_simple
                                     && cl.module_exports.is_none()
+                                    && !cl.is_class_constructor
                                     && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
                                 {
                                     let effective_this =
@@ -5555,6 +5569,7 @@ impl Vm {
                     bound_this,
                     is_arrow: child.is_arrow,
                     is_constructor,
+                    is_class_constructor: child.is_class_constructor,
                     has_prototype,
                     generator,
                     extra_props: None,
@@ -5957,6 +5972,13 @@ impl Vm {
                     // class inherits from the superclass, or from
                     // `%Function.prototype%` for `extends null`.
                     let sc = self.regs[base + super_ctor as usize];
+                    if !sc.is_null() && !heap.is_constructor_val(sc) {
+                        cold_path();
+                        return Err(JsError::type_error(format!(
+                            "Class extends value {} is not a constructor or null",
+                            heap.value_to_string(sc)
+                        )));
+                    }
                     let cl = heap.get_closure_mut(fid);
                     cl.is_derived = true;
                     if sc.is_object_like() {
@@ -6502,6 +6524,10 @@ impl Vm {
         if let Some(fid) = callee_val.as_func_id() {
             let (proto_id, effective_this, module_exports) = {
                 let cl = heap.get_closure(fid);
+                if cl.is_class_constructor {
+                    cold_path();
+                    return Err(class_constructor_call_error(heap, fid));
+                }
                 (
                     cl.proto_id,
                     cl.bound_this.unwrap_or(this_val),
@@ -7330,6 +7356,10 @@ impl JsInvoker for Vm {
         heap.check_execution()?;
         if let Some(fid) = callee.as_func_id() {
             let cl = heap.get_closure(fid);
+            if cl.is_class_constructor {
+                cold_path();
+                return Err(class_constructor_call_error(heap, fid));
+            }
             let proto_id = cl.proto_id;
             let effective_this = cl.bound_this.unwrap_or(this_val);
             return self.call_proto(heap, proto_id, Some(fid), effective_this, args, None);
@@ -7405,15 +7435,12 @@ impl JsInvoker for Vm {
                     new_target,
                 );
             }
-            let proto_obj = if new_target == target {
-                heap.closure_prototype(fid)
+            let proto = if new_target == target {
+                heap.closure_instance_prototype(fid)
             } else {
-                let proto_key = heap.well_known.prototype;
-                heap.get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.object_proto)
+                prototype_from_constructor(self, heap, new_target, heap.protos.object_proto)?
             };
-            let inst = heap.alloc_object_with_proto(Some(proto_obj));
+            let inst = heap.alloc_object_with_proto_value(proto);
             let field_init = heap.get_closure(fid).field_init;
             if let Some(fi) = field_init {
                 let root_mark = heap.temp_roots_mark();
@@ -7505,23 +7532,17 @@ impl JsInvoker for Vm {
                         "Iterator is abstract and cannot be constructed directly",
                     ));
                 }
-                let proto_key = heap.well_known.prototype;
-                let proto_obj = heap
-                    .get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.iterator_proto);
+                let proto =
+                    prototype_from_constructor(self, heap, new_target, heap.protos.iterator_proto)?;
                 return Ok(JsValue::from_obj_id(
-                    heap.alloc_object_with_proto(Some(proto_obj)),
+                    heap.alloc_object_with_proto_value(proto),
                 ));
             }
             if new_target != target && Some(oid) == heap.object_ctor {
-                let proto_key = heap.well_known.prototype;
-                let proto_obj = heap
-                    .get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.object_proto);
+                let proto =
+                    prototype_from_constructor(self, heap, new_target, heap.protos.object_proto)?;
                 return Ok(JsValue::from_obj_id(
-                    heap.alloc_object_with_proto(Some(proto_obj)),
+                    heap.alloc_object_with_proto_value(proto),
                 ));
             }
             custom_construct_nid = slots.and_then(|slots| slots.construct);
@@ -7569,6 +7590,32 @@ impl JsInvoker for Vm {
         }
         Ok(inst)
     }
+}
+
+/// Returns the `[[Prototype]]` for an object that `new_target` constructs: its `prototype`
+/// property when that is an Object, else `default` (ECMA-262 GetPrototypeFromConstructor).
+fn prototype_from_constructor(
+    vm: &mut Vm,
+    heap: &mut Heap,
+    new_target: JsValue,
+    default: ObjId,
+) -> JsResult<JsValue> {
+    let proto_key = heap.well_known.prototype;
+    let proto = heap.get_property_invoker(vm, new_target, proto_key)?;
+    Ok(if proto.is_object_like() {
+        proto
+    } else {
+        JsValue::from_obj_id(default)
+    })
+}
+
+/// Returns the `TypeError` for a call of the class constructor `fid` without `new`.
+#[cold]
+pub fn class_constructor_call_error(heap: &Heap, fid: FuncId) -> JsError {
+    let name = heap.get_str(heap.get_closure(fid).name);
+    JsError::type_error(format!(
+        "Class constructor {name} cannot be invoked without 'new'"
+    ))
 }
 
 /// Returns the `TypeError` for `new` on the non-constructor native function `nid`.

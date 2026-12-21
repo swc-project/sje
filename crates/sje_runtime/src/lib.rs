@@ -322,6 +322,7 @@ mod tests {
             bound_this: None,
             is_arrow: false,
             is_constructor: true,
+            is_class_constructor: false,
             has_prototype: true,
             generator: GeneratorKind::None,
             extra_props: None,
