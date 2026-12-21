@@ -190,6 +190,18 @@ fn parse_iso_date_string(s: &str) -> f64 {
         Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
         None => (s, None),
     };
+    // A space separates the zone from the clock in `2021-06-15 10:00:00 +0900`; join them.
+    let joined_time;
+    let time_part = match time_part {
+        Some(tp) if s.as_bytes()[date_part.len()] == b' ' => match tp.rsplit_once(' ') {
+            Some((clock, zone)) if zone.starts_with(['Z', 'z', '+', '-']) => {
+                joined_time = format!("{}{zone}", clock.trim_end());
+                Some(joined_time.as_str())
+            }
+            _ => Some(tp),
+        },
+        other => other,
+    };
     let mut sign = 1i64;
     let dp = if let Some(rest) = date_part.strip_prefix('-') {
         sign = -1;
@@ -507,6 +519,22 @@ fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
     Some(())
 }
 
+/// Splits a hyphenated date token with a month name, such as `15-Jun-2021`, `Jun-15-2021`, or the
+/// `06-Nov-94` of an RFC 850 date, into its three fields. Other tokens stay whole, so that a zone
+/// such as `GMT-0500` is not split.
+fn split_hyphenated_date(token: &str) -> Vec<&str> {
+    let fields: Vec<&str> = token.split('-').collect();
+    let is_month =
+        |field: &str| !field.is_empty() && field.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_number = |field: &str| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit());
+    let hyphenated_date = fields.len() == 3
+        && fields.iter().filter(|field| is_month(field)).count() == 1
+        && fields
+            .iter()
+            .all(|field| is_month(field) || is_number(field));
+    if hyphenated_date { fields } else { vec![token] }
+}
+
 /// Parses the date layouts that ECMA-262 leaves implementation-defined and that other engines
 /// accept: the output of `Date.prototype.toString` and `toUTCString`, month names in either
 /// order (`Jun 15, 2021`, `15 June 2021`), slash dates (`6/15/2021`, `2021/06/15`), an optional
@@ -533,7 +561,8 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
     let (mut time, mut offset_ms, mut pm) = (None, None, None);
     let tokens = text
         .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|token| !token.is_empty());
+        .filter(|token| !token.is_empty())
+        .flat_map(split_hyphenated_date);
     for token in tokens {
         let first = token.as_bytes()[0];
         if token.contains('/') {
@@ -561,9 +590,19 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
             let (word, rest) = token.split_at(end);
             let word = word.to_ascii_lowercase();
             let named = |names: &[&str]| {
-                names
-                    .iter()
-                    .position(|name| word == *name || (word.len() == 3 && name.starts_with(&word)))
+                names.iter().position(|name| {
+                    word == *name
+                        || (word.len() == 3 && name.starts_with(&word))
+                        || (word == "sept" && *name == "september")
+                })
+            };
+            // An abbreviation may end with a period (`Sep.`, `Jun.`).
+            let rest = if rest == "."
+                && (named(&MONTH_FULL_NAMES).is_some() || named(&WEEKDAY_FULL_NAMES).is_some())
+            {
+                ""
+            } else {
+                rest
             };
             if !rest.is_empty() {
                 if !matches!(word.as_str(), "gmt" | "utc" | "ut") {
