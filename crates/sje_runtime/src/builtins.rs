@@ -374,6 +374,9 @@ fn install_array(heap: &mut Heap) {
         let id = install_method_on_obj(heap, proto, name, arity, func);
         let key = heap.intern(name);
         heap.array_methods.insert(key, id);
+        if name == "push" {
+            heap.array_push_fn = Some(id);
+        }
     }
 
     let call_fn = heap.register_native_fn("Array", 1, builtin_array_ctor);

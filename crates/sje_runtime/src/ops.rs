@@ -1950,11 +1950,8 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
                 return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
-            if key == self.well_known.size {
-                return Ok(from_usize_len(self.get_map(mid).len));
-            }
-            if let Some(&method) = self.map_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.map_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1974,11 +1971,8 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
                 return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
-            if key == self.well_known.size {
-                return Ok(from_usize_len(self.get_set(sid).len));
-            }
-            if let Some(&method) = self.set_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.set_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -2395,6 +2389,17 @@ impl Heap {
         }
 
         if let Some(mid) = target.as_map_id() {
+            let extra = self.get_map(mid).extra_props;
+            if let Some(done) = self.set_inherited_collection_prop(
+                invoker,
+                extra,
+                self.protos.map_proto,
+                target,
+                pkey,
+                value,
+            )? {
+                return Ok(done);
+            }
             let extra = match self.get_map(mid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2407,6 +2412,17 @@ impl Heap {
         }
 
         if let Some(sid) = target.as_set_id() {
+            let extra = self.get_set(sid).extra_props;
+            if let Some(done) = self.set_inherited_collection_prop(
+                invoker,
+                extra,
+                self.protos.set_proto,
+                target,
+                pkey,
+                value,
+            )? {
+                return Ok(done);
+            }
             let extra = match self.get_set(sid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2478,6 +2494,47 @@ impl Heap {
             return Ok(false);
         };
         self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, target)
+    }
+
+    /// Applies an inherited setter or non-writable data property for a write of `pkey`
+    /// to the `Map` or `Set` `receiver`, whose ordinary own properties are in `extra`.
+    /// A collection without a prototype override inherits from `proto`, but `extra`
+    /// inherits from `Object.prototype`. For example, `map.size = 1` must respect the
+    /// setter-less `Map.prototype.size` accessor. Returns the result of the write when it
+    /// is done here, and `None` when the caller must write an own property.
+    fn set_inherited_collection_prop(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        extra: Option<ObjId>,
+        proto: ObjId,
+        receiver: JsValue,
+        pkey: PropKey,
+        value: JsValue,
+    ) -> JsResult<Option<bool>> {
+        if self.collection_proto_override(extra).is_some()
+            || extra.is_some_and(|extra| self.get_own_prop_attrs(extra, pkey).is_some())
+        {
+            return Ok(None);
+        }
+        let mut cur = Some(proto);
+        let mut may_intercept = false;
+        while let Some(pid) = cur {
+            let obj = self.get_object(pid);
+            if obj.may_intercept_proto_set_of(pkey) {
+                may_intercept = true;
+                break;
+            }
+            if !obj.prototype.is_object() && !obj.prototype.is_null() {
+                may_intercept = true;
+                break;
+            }
+            cur = obj.prototype.as_obj_id();
+        }
+        if !may_intercept {
+            return Ok(None);
+        }
+        self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, receiver)
+            .map(Some)
     }
 
     /// Reads `pkey` from `proto`, the prototype override of a function or collection.
@@ -2893,9 +2950,6 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
                 return self.has_inherited_prop(invoker, proto, key);
             }
-            if key_id == self.well_known.size || self.map_methods.contains_key(&key_id) {
-                return Ok(true);
-            }
             return Ok(self.has_object_prop(self.protos.map_proto, key_id));
         }
         if let Some(sid) = target.as_set_id() {
@@ -2906,9 +2960,6 @@ impl Heap {
             }
             if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
                 return self.has_inherited_prop(invoker, proto, key);
-            }
-            if key_id == self.well_known.size || self.set_methods.contains_key(&key_id) {
-                return Ok(true);
             }
             return Ok(self.has_object_prop(self.protos.set_proto, key_id));
         }

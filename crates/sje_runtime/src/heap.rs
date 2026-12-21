@@ -1847,6 +1847,9 @@ pub struct Heap {
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
+    /// The built-in `Array.prototype.push`, which the one-argument push fast path replaces
+    /// only while `Array.prototype.push` still holds it.
+    pub(crate) array_push_fn: Option<NativeFnId>,
     /// Direct-mapped slot caches of own data properties of the built-in prototypes
     /// that a property read on a primitive or a function starts at, indexed by
     /// [`proto_slot_cache_index`].
@@ -2169,6 +2172,7 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            array_push_fn: None,
             proto_slot_cache: Box::new([ProtoSlotCache::default(); PROTO_SLOT_CACHE_LEN]),
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
@@ -3780,10 +3784,18 @@ impl Heap {
         val: JsValue,
     ) -> Option<usize> {
         let idx = id.index();
-        let arr = self.arrays[idx].as_mut().expect("valid ArrId");
+        let arr = self.arrays[idx].as_ref().expect("valid ArrId");
         if arr.frozen || !arr.length_writable || arr.extra_props.is_some() {
             return None;
         }
+        let builtin_push = self.array_push_fn.map(JsValue::from_native_fn_id);
+        if builtin_push.is_none()
+            || self.proto_own_data_prop(self.protos.array_proto, self.well_known.push)
+                != builtin_push
+        {
+            return None;
+        }
+        let arr = self.arrays[idx].as_mut().expect("valid ArrId");
         arr.elements.push(val);
         let len = arr.elements.len();
         self.fast_arrays[idx] = FastArrayView {

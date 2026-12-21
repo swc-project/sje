@@ -1591,6 +1591,60 @@ mod tests {
     }
 
     #[test]
+    fn collection_method_overrides() {
+        let out =
+            run_js("Map.prototype.get = function () { return 'g'; };\nnew Map([[1, 2]]).get(1);");
+        assert_eq!(out, "g");
+
+        let out = run_js("Set.prototype.has = function () { return 'h'; };\nnew Set([1]).has(1);");
+        assert_eq!(out, "h");
+
+        let out =
+            run_js("delete Map.prototype.has;\n[typeof new Map().has, 'has' in new Map()].join();");
+        assert_eq!(out, "undefined,false");
+
+        let out = run_js("delete Set.prototype.add;\n'add' in new Set();");
+        assert_eq!(out, "false");
+
+        let out = run_js("Set.prototype.foo = function () { return 1; };\nnew Set().foo();");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "const d = Object.getOwnPropertyDescriptor(Map.prototype, 'size');\n[typeof d.get, typeof d.set].join();",
+        );
+        assert_eq!(out, "function,undefined");
+
+        let out = run_js(
+            "Object.defineProperty(Set.prototype, 'size', { get() { return 7; } });\nnew Set([1]).size;",
+        );
+        assert_eq!(out, "7");
+
+        let out = run_js(
+            "const m = new Map([[1, 1]]); m.size = 5; [m.size, Object.keys(m).length].join();",
+        );
+        assert_eq!(out, "1,0");
+
+        let out = run_js("const s = new Set([1]); s.size = 5; s.size;");
+        assert_eq!(out, "1");
+
+        let out = run_js("const m = new Map(); m.tag = 5; m.tag;");
+        assert_eq!(out, "5");
+    }
+
+    #[test]
+    fn array_push_override() {
+        let out = run_js(
+            "let n = 0; const push = Array.prototype.push;\nArray.prototype.push = function (x) { n++; return push.call(this, x); };\nconst a = []; a.push(1); a.push(2); [n, a.length].join();",
+        );
+        assert_eq!(out, "2,2");
+
+        let out = run_js(
+            "const push = Array.prototype.push;\nconst a = []; a.push(1);\nArray.prototype.push = function () { return 'p'; };\na.push(2);",
+        );
+        assert_eq!(out, "p");
+    }
+
+    #[test]
     fn string_exotic_objects() {
         assert_eq!(
             run_js(
