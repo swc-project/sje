@@ -178,6 +178,24 @@ fn unhandled_rejections() {
 }
 
 #[test]
+fn closed_output_pipe() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = Command::new(SJE)
+        .args(["-e", "for (let i = 0; i < 100000; i++) console.log(i)"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 1];
+    child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!stderr(&output).contains("panicked"));
+    assert!(output.status.success());
+}
+
+#[test]
 fn uncaught() {
     fn eval_error(source: &str) -> (bool, String) {
         let output = Command::new(SJE).args(["-e", source]).output().unwrap();

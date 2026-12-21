@@ -3253,6 +3253,7 @@ fn ta_to_reversed(
     Ok(JsValue::from_obj_id(dst))
 }
 
+/// Sorts `elems`, which the caller roots because the comparator can run a collection.
 fn ta_sort_elems(
     h: &mut Heap,
     inv: &mut dyn JsInvoker,
@@ -3260,36 +3261,7 @@ fn ta_sort_elems(
     cmp: Option<JsValue>,
 ) -> JsResult<()> {
     if let Some(cb) = cmp {
-        // Insertion/merge sort propagating JS errors cleanly
-        let mut err = None;
-        for i in 1..elems.len() {
-            let mut j = i;
-            while j > 0 {
-                match inv
-                    .invoke(h, cb, JsValue::UNDEFINED, &[elems[j - 1], elems[j]])
-                    .and_then(|res| h.to_number_checked(inv, res))
-                {
-                    Ok(d) => {
-                        if d > 0.0 {
-                            elems.swap(j - 1, j);
-                            j -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            if err.is_some() {
-                break;
-            }
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
+        crate::array_proto::merge_sort_with(elems, h, inv, cb)?;
     } else {
         elems.sort_by(|&a, &b| {
             if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
@@ -3319,10 +3291,16 @@ fn ta_sort(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> 
     let cmp = compare_fn_arg(h, a)?;
     let (oid, _, len) = require_ta_writable(h, t)?;
     let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
-    ta_sort_elems(h, inv, &mut elems, cmp)?;
-    for (i, v) in elems.into_iter().enumerate() {
-        h.typed_array_set_elem(inv, oid, i, v)?;
-    }
+    let root_mark = h.push_gc_roots(&elems);
+    let res = (|| -> JsResult<()> {
+        ta_sort_elems(h, inv, &mut elems, cmp)?;
+        for (i, &v) in elems.iter().enumerate() {
+            h.typed_array_set_elem(inv, oid, i, v)?;
+        }
+        Ok(())
+    })();
+    h.truncate_gc_roots(root_mark);
+    res?;
     Ok(t)
 }
 
@@ -3335,13 +3313,18 @@ fn ta_to_sorted(
     let cmp = compare_fn_arg(h, a)?;
     let (oid, kind, len) = require_ta(h, t)?;
     let mut elems: Vec<JsValue> = (0..len).map(|i| h.typed_array_get_elem(oid, i)).collect();
-    ta_sort_elems(h, inv, &mut elems, cmp)?;
-    let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
-    let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
-    for (i, v) in elems.into_iter().enumerate() {
-        h.typed_array_set_elem(inv, dst, i, v)?;
-    }
-    Ok(JsValue::from_obj_id(dst))
+    let root_mark = h.push_gc_roots(&elems);
+    let res = (|| -> JsResult<ObjId> {
+        ta_sort_elems(h, inv, &mut elems, cmp)?;
+        let buf = h.alloc_array_buffer(len * kind.elem_size(), None, false)?;
+        let dst = h.alloc_typed_array(kind, buf, 0, Some(len));
+        for (i, &v) in elems.iter().enumerate() {
+            h.typed_array_set_elem(inv, dst, i, v)?;
+        }
+        Ok(dst)
+    })();
+    h.truncate_gc_roots(root_mark);
+    Ok(JsValue::from_obj_id(res?))
 }
 
 fn ta_with(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -3851,109 +3834,211 @@ fn is_b64_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
 }
 
+/// The `lastChunkHandling` option of `Uint8Array.fromBase64` and `setFromBase64`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastChunk {
+    Loose,
+    Strict,
+    StopBeforePartial,
+}
+
+/// Decodes the 2 to 4 sextets of a final or full chunk into up to 3 bytes. With `strict`, the
+/// unused low bits of the last sextet must be zero.
+fn decode_b64_chunk(chunk: &[u8], strict: bool) -> JsResult<([u8; 3], usize)> {
+    let extra_bits = |bits: u8| {
+        if strict && bits != 0 {
+            Err(JsError::syntax_error("Invalid base64 padding bits"))
+        } else {
+            Ok(())
+        }
+    };
+    match *chunk {
+        [a, b] => {
+            extra_bits(b & 0x0F)?;
+            Ok(([(a << 2) | (b >> 4), 0, 0], 1))
+        }
+        [a, b, c] => {
+            extra_bits(c & 0x03)?;
+            Ok(([(a << 2) | (b >> 4), (b << 4) | (c >> 2), 0], 2))
+        }
+        [a, b, c, d] => Ok(([(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d], 3)),
+        _ => unreachable!("a base64 chunk has 2 to 4 sextets"),
+    }
+}
+
+/// ECMA-262 `FromBase64`: returns the decoded bytes and the number of consumed input bytes.
+/// A chunk that does not fit in `max_out` bytes is not consumed. The input up to the last
+/// consumed byte is ASCII, so the count is also a UTF-16 offset.
 fn decode_base64(
     input: &str,
     url_safe: bool,
+    last_chunk: LastChunk,
     max_out: Option<usize>,
 ) -> JsResult<(Vec<u8>, usize)> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let max = max_out.unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    if max == 0 {
+        return Ok((out, 0));
+    }
     let mut chunk = [0u8; 4];
     let mut clen = 0usize;
     let mut read = 0usize;
     let mut i = 0usize;
-    let cap = max_out.unwrap_or(usize::MAX);
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_b64_whitespace(b) {
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && is_b64_whitespace(bytes[i]) {
             i += 1;
-            continue;
         }
-        if clen == 0 && out.len() >= cap {
-            return Ok((out, read));
+        i
+    };
+    loop {
+        i = skip_ws(i);
+        if i == bytes.len() {
+            if clen == 0 {
+                return Ok((out, i));
+            }
+            if last_chunk == LastChunk::StopBeforePartial {
+                return Ok((out, read));
+            }
+            if last_chunk == LastChunk::Strict || clen == 1 {
+                return Err(JsError::syntax_error("Invalid base64 chunk length"));
+            }
+            let (dec, n) = decode_b64_chunk(&chunk[..clen], false)?;
+            if out.len() + n > max {
+                return Ok((out, read));
+            }
+            out.extend_from_slice(&dec[..n]);
+            return Ok((out, i));
         }
+        let b = bytes[i];
+        i += 1;
         if b == b'=' {
             if clen < 2 {
                 return Err(JsError::syntax_error("Invalid base64 padding"));
             }
-            i += 1;
+            i = skip_ws(i);
             if clen == 2 {
-                while i < bytes.len() && is_b64_whitespace(bytes[i]) {
-                    i += 1;
-                }
-                if i >= bytes.len() || bytes[i] != b'=' {
+                if i == bytes.len() {
+                    if last_chunk == LastChunk::StopBeforePartial {
+                        return Ok((out, read));
+                    }
                     return Err(JsError::syntax_error("Invalid base64 padding"));
                 }
-                i += 1;
-            }
-            while i < bytes.len() && is_b64_whitespace(bytes[i]) {
-                i += 1;
+                if bytes[i] == b'=' {
+                    i = skip_ws(i + 1);
+                }
             }
             if i < bytes.len() {
                 return Err(JsError::syntax_error("Invalid trailing base64 input"));
             }
-            if clen == 2 && out.len() < cap {
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-                read = i;
-            } else if clen == 3 && out.len() + 2 <= cap {
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-                out.push((chunk[1] << 4) | (chunk[2] >> 2));
-                read = i;
+            let (dec, n) = decode_b64_chunk(&chunk[..clen], last_chunk == LastChunk::Strict)?;
+            if out.len() + n > max {
+                return Ok((out, read));
             }
-            return Ok((out, read));
+            out.extend_from_slice(&dec[..n]);
+            return Ok((out, i));
         }
         let Some(v) = decode_b64_char(b, url_safe) else {
             return Err(JsError::syntax_error("Invalid base64 character"));
         };
+        // A chunk whose decoded bytes cannot fit is left unread before it grows further.
+        let remaining = max - out.len();
+        if (remaining == 1 && clen == 2) || (remaining == 2 && clen == 3) {
+            return Ok((out, read));
+        }
         chunk[clen] = v;
         clen += 1;
-        i += 1;
         if clen == 4 {
-            if out.len() + 3 > cap {
+            let (dec, n) = decode_b64_chunk(&chunk, false)?;
+            if out.len() + n > max {
                 return Ok((out, read));
             }
-            out.push((chunk[0] << 2) | (chunk[1] >> 4));
-            out.push((chunk[1] << 4) | (chunk[2] >> 2));
-            out.push((chunk[2] << 6) | chunk[3]);
+            out.extend_from_slice(&dec[..n]);
             clen = 0;
             read = i;
+            if out.len() == max {
+                return Ok((out, read));
+            }
         }
     }
-    if clen == 0 {
-        read = i;
-    } else if clen == 1 {
-        return Err(JsError::syntax_error("Invalid base64 chunk length"));
-    } else if clen == 2 && out.len() < cap {
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        read = i;
-    } else if clen == 3 && out.len() + 2 <= cap {
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        read = i;
-    }
-    Ok((out, read))
 }
 
-fn read_b64_opts(
+/// `GetOptionsObject`: `undefined` gives no options and any other non-object throws.
+fn b64_options_object(opts: JsValue) -> JsResult<Option<JsValue>> {
+    if opts.is_undefined() {
+        Ok(None)
+    } else if opts.is_object_like() {
+        Ok(Some(opts))
+    } else {
+        Err(JsError::type_error(
+            "The options argument must be an object",
+        ))
+    }
+}
+
+/// Reads an option that is `undefined` or one of `allowed`, and returns its index in `allowed`.
+/// Any other value, including a non-string, throws a `TypeError`.
+fn b64_enum_option(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    opts: Option<JsValue>,
+    name: &str,
+    allowed: &[&str],
+) -> JsResult<usize> {
+    let Some(opts) = opts else {
+        return Ok(0);
+    };
+    let key = heap.intern(name);
+    let v = heap.get_property_invoker(invoker, opts, key)?;
+    if v.is_undefined() {
+        return Ok(0);
+    }
+    v.as_str_id()
+        .and_then(|sid| allowed.iter().position(|a| *a == heap.get_str(sid)))
+        .ok_or_else(|| JsError::type_error(format!("Invalid base64 {name} option")))
+}
+
+/// Reads the `alphabet` option and returns whether it is `base64url`.
+fn b64_alphabet(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    opts: Option<JsValue>,
+) -> JsResult<bool> {
+    Ok(b64_enum_option(heap, invoker, opts, "alphabet", &["base64", "base64url"])? == 1)
+}
+
+/// Reads the `alphabet` and `lastChunkHandling` options of `fromBase64` and `setFromBase64`.
+fn read_b64_decode_opts(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    opts: JsValue,
+) -> JsResult<(bool, LastChunk)> {
+    let opts = b64_options_object(opts)?;
+    let url_safe = b64_alphabet(heap, invoker, opts)?;
+    let last_chunk = match b64_enum_option(
+        heap,
+        invoker,
+        opts,
+        "lastChunkHandling",
+        &["loose", "strict", "stop-before-partial"],
+    )? {
+        0 => LastChunk::Loose,
+        1 => LastChunk::Strict,
+        _ => LastChunk::StopBeforePartial,
+    };
+    Ok((url_safe, last_chunk))
+}
+
+/// Reads the `alphabet` and `omitPadding` options of `toBase64`.
+fn read_b64_encode_opts(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     opts: JsValue,
 ) -> JsResult<(bool, bool)> {
-    if !opts.is_object_like() {
-        return Ok((false, false));
-    }
-    let k_alpha = heap.intern("alphabet");
-    let alpha_v = heap.get_property_invoker(invoker, opts, k_alpha)?;
-    let url_safe = if alpha_v.is_undefined() {
-        false
-    } else {
-        let s = heap.value_to_string(alpha_v);
-        match s.as_str() {
-            "base64" => false,
-            "base64url" => true,
-            _ => return Err(JsError::type_error("Invalid base64 alphabet option")),
-        }
+    let opts = b64_options_object(opts)?;
+    let url_safe = b64_alphabet(heap, invoker, opts)?;
+    let Some(opts) = opts else {
+        return Ok((url_safe, false));
     };
     let k_omit = heap.intern("omitPadding");
     let omit_v = heap.get_property_invoker(invoker, opts, k_omit)?;
@@ -3987,12 +4072,12 @@ fn u8_from_base64(
         ));
     };
     let input = heap.get_str(sid).to_owned();
-    let (url_safe, _) = read_b64_opts(
+    let (url_safe, last_chunk) = read_b64_decode_opts(
         heap,
         invoker,
         args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
     )?;
-    let (decoded, _) = decode_base64(&input, url_safe, None)?;
+    let (decoded, _) = decode_base64(&input, url_safe, last_chunk, None)?;
     let buf = heap.alloc_array_buffer(decoded.len(), None, false)?;
     if let Some(ExoticObject::ArrayBuffer(ab)) = heap.get_object_mut(buf).exotic_mut() {
         ab.data.copy_from_slice(&decoded);
@@ -4012,7 +4097,7 @@ fn u8_to_base64(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let (_, bytes) = require_u8_array_bytes(heap, this_val)?;
-    let (url_safe, omit) = read_b64_opts(
+    let (url_safe, omit) = read_b64_encode_opts(
         heap,
         invoker,
         args.first().copied().unwrap_or(JsValue::UNDEFINED),
@@ -4033,12 +4118,12 @@ fn u8_set_from_base64(
         return Err(JsError::type_error("setFromBase64 requires a string"));
     };
     let input = heap.get_str(sid).to_owned();
-    let (url_safe, _) = read_b64_opts(
+    let (url_safe, last_chunk) = read_b64_decode_opts(
         heap,
         invoker,
         args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
     )?;
-    let (decoded, read) = decode_base64(&input, url_safe, Some(existing.len()))?;
+    let (decoded, read) = decode_base64(&input, url_safe, last_chunk, Some(existing.len()))?;
     for (i, &b) in decoded.iter().enumerate() {
         heap.typed_array_set_elem(invoker, oid, i, JsValue::from_i32(b as i32))?;
     }
