@@ -7,8 +7,8 @@ pub mod optimizer;
 pub mod serialize;
 
 pub use compiler::{
-    CompileError, compile_direct_eval_source, compile_eval_utf16, compile_module_source,
-    compile_source,
+    CompileError, SourceLocation, compile_direct_eval_source, compile_eval_utf16,
+    compile_module_source, compile_source,
 };
 pub use ir::{
     CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,

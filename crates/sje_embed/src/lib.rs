@@ -175,10 +175,12 @@ impl Context {
         self.eval_named(source, "<eval>")
     }
 
-    /// Evaluates a script with a file name for compiler diagnostics.
+    /// Evaluates a script with a file name for compiler diagnostics. A compile error
+    /// returns [`Error::Syntax`] whose text ends with the position as `(filename:line:column)`.
+    /// The file name does not appear in thrown errors or `Error.prototype.stack`.
     pub fn eval_named(&mut self, source: &str, filename: &str) -> Result<Value> {
         self.check_execution()?;
-        let module = compile_source(source, filename).map_err(|e| Error::Syntax(e.message))?;
+        let module = compile_source(source, filename).map_err(|e| Error::Syntax(e.to_string()))?;
         self.run_script(module)
     }
 
@@ -903,6 +905,32 @@ mod tests {
         let source = "Object.defineProperty(double, 'name', { value: 'renamed' }); delete double.length; double.name + double.hasOwnProperty('length')";
         assert_eq!(show(&mut cx, source)?, "renamedfalse");
         assert_eq!(show(&mut cx, "add(20, 22)")?, "42");
+        Ok(())
+    }
+
+    #[test]
+    fn named_diagnostics() -> Result<()> {
+        fn syntax_error(cx: &mut Context, source: &str, filename: &str) -> String {
+            match cx.eval_named(source, filename) {
+                Err(Error::Syntax(text)) => text,
+                _ => panic!("expected a syntax error"),
+            }
+        }
+
+        let mut cx = context();
+        let a = syntax_error(&mut cx, "let = ;", "a.js");
+        let b = syntax_error(&mut cx, "let = ;", "b.js");
+        assert!(a.contains("a.js") && b.contains("b.js") && a != b);
+
+        let text = syntax_error(&mut cx, "\n\nlet = ;", "bad.js");
+        assert!(text.ends_with("(bad.js:3:7)"));
+
+        let text = syntax_error(&mut cx, "\r\n'é😀'; let = ;", "bad.js");
+        assert!(text.ends_with("(bad.js:2:14)"));
+
+        assert!(matches!(cx.eval("let = ;"), Err(Error::Syntax(text)) if text.contains("<eval>")));
+        let sum = cx.eval("1 + 1")?;
+        assert_eq!(cx.display(&sum)?, "2");
         Ok(())
     }
 

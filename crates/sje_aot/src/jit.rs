@@ -81,7 +81,8 @@ impl AotEngine {
 
 /// Convenience helper compiling and executing JS source via Cranelift AOT.
 pub fn eval_aot_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
-    let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
+    let module =
+        compile_source(source, filename).map_err(|e| JsError::syntax_error(e.to_string()))?;
     let engine = AotEngine::compile(&module).map_err(JsError::error)?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);

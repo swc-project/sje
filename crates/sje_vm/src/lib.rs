@@ -37,7 +37,8 @@ use sje_value::JsValue;
 /// Compiles and executes JavaScript `source` on a fresh [`Heap`], returning the
 /// completion value and the heap for inspection.
 pub fn eval_source(source: &str, filename: &str) -> JsResult<(JsValue, Heap)> {
-    let module = compile_source(source, filename).map_err(|e| JsError::syntax_error(e.message))?;
+    let module =
+        compile_source(source, filename).map_err(|e| JsError::syntax_error(e.to_string()))?;
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
     vm.set_script_referrer(filename);
