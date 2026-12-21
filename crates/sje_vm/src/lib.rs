@@ -2714,6 +2714,64 @@ mod tests {
     }
 
     #[test]
+    fn array_destructuring_closes_iterator_on_throw() {
+        let close_count = |pattern: &str| {
+            run_js(&format!(
+                "var closed = 0; function boom() {{ throw new Error('x'); }}\nvar it = {{ [Symbol.iterator]() {{ return {{ next() {{ return {{ value: undefined, done: false }}; }}, return() {{ closed++; return {{}}; }} }}; }} }};\ntry {{ {pattern} }} catch (e) {{}}\nclosed;"
+            ))
+        };
+
+        let out = close_count("var [a = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("let [a = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var [[b]] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("(function ([x = boom()]) {})(it);");
+        assert_eq!(out, "1");
+
+        let out = close_count("var o = {}; [o.p = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var o = {}; [boom().p] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var [a] = it;");
+        assert_eq!(out, "1");
+
+        let out = close_count("var [a, b = boom()] = it;");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "var closed = 0; var it = { [Symbol.iterator]() { return { next() { throw 1; }, return() { closed++; return {}; } }; } };\ntry { var [a] = it; } catch (e) {}\nclosed;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { done: true }; }, return() { closed++; return {}; } }; } };\ntry { var [p = (() => { throw 1; })()] = it; } catch (e) {}\nclosed;",
+        );
+        assert_eq!(out, "0");
+
+        let out = run_js(
+            "var it = { [Symbol.iterator]() { return { next() { return { value: undefined, done: false }; }, return() { throw 'RT'; } }; } };\nvar caught; try { var [a = (() => { throw 'body'; })()] = it; } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "body");
+
+        let out = run_js(
+            "var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { throw 'RT'; } }; } };\nvar caught; try { var [a] = it; } catch (e) { caught = e; }\ncaught;",
+        );
+        assert_eq!(out, "RT");
+
+        let out = run_js(
+            "var log = []; function* gen() { try { yield undefined; yield 2; } finally { log.push('finally'); } }\ntry { var [c = (() => { throw new Error('g'); })()] = gen(); } catch (e) { log.push('caught'); }\nlog.join();",
+        );
+        assert_eq!(out, "finally,caught");
+    }
+
+    #[test]
     fn for_of_body_throw_keeps_original_exception() {
         let caught = |it: &str, body: &str| {
             run_js(&format!(

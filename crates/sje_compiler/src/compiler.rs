@@ -5703,6 +5703,46 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Emits the handler that closes the iterator of an array pattern when the code in
+    /// `protected` throws, and rethrows. The handler runs `IteratorClose` with a throw
+    /// completion: it skips a finished iterator and ignores an error from closing, in favor
+    /// of the original exception. The registers `done_reg` and `err_reg` are free there.
+    fn emit_array_pattern_close_handler(
+        &mut self,
+        protected: &[(u32, u32)],
+        iter_reg: u16,
+        done_reg: u16,
+        err_reg: u16,
+    ) {
+        let skip_handler = self.cur_mut().emit(Instr::Jump { target: 0 });
+        let catch_pc = self.cur().current_pc();
+        for &(try_start, try_end) in protected {
+            self.cur_mut().handlers.push(ExceptionHandler {
+                try_start,
+                try_end,
+                catch_pc,
+                catch_reg: err_reg,
+            });
+        }
+        let rethrow_jump = self.cur_mut().emit(Instr::JumpIfTrue {
+            cond: done_reg,
+            target: 0,
+        });
+        let close_start = self.cur().current_pc();
+        self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+        let close_end = self.cur().current_pc();
+        self.cur_mut().handlers.push(ExceptionHandler {
+            try_start: close_start,
+            try_end: close_end,
+            catch_pc: close_end,
+            catch_reg: done_reg,
+        });
+        self.cur_mut().patch_jump(rethrow_jump, close_end);
+        self.cur_mut().emit(Instr::Throw { val: err_reg });
+        let after = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip_handler, after);
+    }
+
     fn bind_pattern(
         &mut self,
         pat: BindingPattern<B>,
@@ -5809,6 +5849,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     is_async: false,
                 });
                 self.cur_mut().emit(Instr::LoadFalse { dst: done_reg });
+                // Code that binds an element is protected by a handler that closes the
+                // iterator. A step is not, because an error from it marks the iterator done.
+                let mut protected_start = self.cur().current_pc();
+                let mut protected: Vec<(u32, u32)> = Vec::new();
                 for id in arr_pat.elements(self.ast).iter() {
                     let elem = self.ast.get_node_in_sub_range(id);
                     // ECMA-262 IteratorDestructuringAssignmentEvaluation evaluates a member
@@ -5829,11 +5873,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         cond: done_reg,
                         target: 0,
                     });
+                    let step_pc = self.cur().current_pc();
+                    protected.push((protected_start, step_pc));
                     self.cur_mut().emit(Instr::IterStep {
                         dst_val: item_reg,
                         dst_done: done_reg,
                         iter: iter_reg,
                     });
+                    protected_start = step_pc + 1;
                     let after_step = self.cur_mut().emit(Instr::JumpIfFalse {
                         cond: done_reg,
                         target: 0,
@@ -5880,11 +5927,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         cond: done_reg,
                         target: 0,
                     });
+                    let step_pc = self.cur().current_pc();
+                    protected.push((protected_start, step_pc));
                     self.cur_mut().emit(Instr::IterStep {
                         dst_val: item_reg,
                         dst_done: done_reg,
                         iter: iter_reg,
                     });
+                    protected_start = step_pc + 1;
                     let exit_rest2 = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
                         target: 0,
@@ -5908,7 +5958,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_var,
                         )?;
                     }
+                    let end_pc = self.cur().current_pc();
+                    protected.push((protected_start, end_pc));
                 } else {
+                    // The close of a completed pattern is not protected: an error from
+                    // `return` propagates, and it must not close the iterator again.
+                    let end_pc = self.cur().current_pc();
+                    protected.push((protected_start, end_pc));
                     let skip_close = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
                         target: 0,
@@ -5916,6 +5972,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
                     let close_end = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip_close, close_end);
+                }
+                protected.retain(|&(start, end)| start < end);
+                if !protected.is_empty() {
+                    self.emit_array_pattern_close_handler(&protected, iter_reg, done_reg, item_reg);
                 }
                 if !declare {
                     self.cur_mut().next_reg = save_outer;
