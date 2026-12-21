@@ -1522,6 +1522,7 @@ fn instr_read_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::ToPropKey { src, .. }
         | Instr::ObjectKeys { obj: src, .. }
         | Instr::FreezeObject { obj: src }
+        | Instr::CloseDecoratorContext { ctx: src }
         | Instr::GetSuperElem { key: src, .. }
         | Instr::EnterWith { obj: src }
         | Instr::GetWithBinding { obj: src, .. }
@@ -1907,6 +1908,7 @@ fn instr_write_mask(instr: Instr, num_regs: usize) -> Option<u128> {
         | Instr::SetWithBinding { .. }
         | Instr::CoerceThis
         | Instr::Dispose { .. }
+        | Instr::CloseDecoratorContext { .. }
         | Instr::DeclareGlobals { .. }
         | Instr::ThrowTypeError { .. }
         | Instr::ThrowReferenceError { .. }

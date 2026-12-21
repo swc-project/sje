@@ -9321,6 +9321,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 args_start: args,
                 argc: 2,
             });
+            self.cur_mut().emit(Instr::CloseDecoratorContext { ctx });
             let undef = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::LoadUndef { dst: undef });
             let is_undef = self.cur_mut().alloc_reg();

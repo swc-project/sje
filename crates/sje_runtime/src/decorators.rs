@@ -7,6 +7,7 @@ use sje_value::{JsValue, ObjId};
 
 use crate::{
     error::{JsError, JsResult},
+    exotic::ExoticObject,
     heap::{Heap, JsInvoker, NativeFn},
     promise_iter::alloc_closure,
 };
@@ -38,6 +39,8 @@ impl DecoratorKind {
 const STATE_INITS: &str = "inits";
 /// Name of the property of a state object that holds the key of the decorated element.
 const STATE_KEY: &str = "key";
+/// Name of the property of a state object that tells whether the decorator invocation ended.
+const STATE_CLOSED: &str = "closed";
 
 impl Heap {
     /// Creates the context object that a decorator of the given `kind` receives.
@@ -160,6 +163,30 @@ impl Heap {
         self.create_data_property_str(invoker, target, key, f)
     }
 
+    /// Ends the decorator invocation that created `ctx`: later calls of its
+    /// `addInitializer` throw a `TypeError`. The state of the invocation is the state of
+    /// the `addInitializer` function that `build_decorator_context` created. A context
+    /// whose `addInitializer` property a decorator replaced stays open.
+    pub fn close_decorator_context(&mut self, ctx: JsValue) {
+        let Some(ctx_id) = ctx.as_obj_id() else {
+            return;
+        };
+        let k_add = self.intern("addInitializer");
+        let add = self.get_object_prop(ctx_id, k_add);
+        let Some(add_id) = add.as_obj_id() else {
+            return;
+        };
+        let Some(ExoticObject::BoundNative { state, .. }) = self.get_object(add_id).exotic() else {
+            return;
+        };
+        let state = *state;
+        let k_inits = self.intern(STATE_INITS);
+        if self.get_object_prop(state, k_inits).as_arr_id().is_some() {
+            let k_closed = self.intern(STATE_CLOSED);
+            self.set_object_prop(state, k_closed, JsValue::TRUE);
+        }
+    }
+
     /// Calls each function in the array `list`. Without `chain`, the calls run in array
     /// order, receive no arguments, and `value` is the result. With `chain`, the array holds
     /// the initializers that field decorators return, in the order that the decorators ran
@@ -268,6 +295,11 @@ fn add_initializer(
     state: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    if state_value(heap, state, STATE_CLOSED) == JsValue::TRUE {
+        return Err(JsError::type_error(
+            "addInitializer is not available after the decorator returned",
+        ));
+    }
     let initializer = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !heap.is_callable_val(initializer) {
         return Err(JsError::type_error(

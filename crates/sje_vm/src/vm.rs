@@ -6237,6 +6237,11 @@ impl Vm {
                     None
                 })
             }
+            Instr::CloseDecoratorContext { ctx } => {
+                let ctx_val = self.regs[base + ctx as usize];
+                heap.close_decorator_context(ctx_val);
+                Ok(None)
+            }
             Instr::RunInitializers {
                 list,
                 this_reg,

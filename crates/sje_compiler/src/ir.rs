@@ -652,6 +652,11 @@ pub enum Instr {
         inits: u16,
         kind: u16,
     } = 231,
+    /// Ends the decorator invocation that created the context in `ctx`
+    /// (`NewDecoratorContext`). Afterwards `context.addInitializer` throws a `TypeError`.
+    CloseDecoratorContext {
+        ctx: u16,
+    } = 233,
     /// Calls each function in the array `list` with the `this` value in `this_reg`. When
     /// `chain` is not zero, each call receives `val`, and `val` takes the result of each
     /// call (the initializers that field decorators return). Otherwise the calls have no

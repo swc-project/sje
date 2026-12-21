@@ -171,6 +171,7 @@ fn instr_reads_reg(instr: Instr, reg: u16) -> bool {
         | Instr::ToPropKey { src, .. }
         | Instr::ObjectKeys { obj: src, .. }
         | Instr::FreezeObject { obj: src }
+        | Instr::CloseDecoratorContext { ctx: src }
         | Instr::GetSuperElem { key: src, .. }
         | Instr::EnterWith { obj: src }
         | Instr::GetWithBinding { obj: src, .. }

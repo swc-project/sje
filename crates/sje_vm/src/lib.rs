@@ -961,6 +961,21 @@ mod tests {
 
         let result = run_js_err_name("function d(v, x) { x.access.get(1); } class A { @d f; }");
         assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "let add; function d(v, x) { add = x.addInitializer; } class A { @d m() {} }\nadd(() => {});",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "let add; function d(v, x) { add = x.addInitializer; } @d class A {}\nadd(() => {});",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js(
+            "const l = []; function d(n) { return (v, x) => { x.addInitializer(() => l.push(n)); }; } class A { @d(1) @d(2) static m() {} @d(3) static k() {} }\nl.join();",
+        );
+        assert_eq!(result, "2,1,3");
     }
 
     #[test]

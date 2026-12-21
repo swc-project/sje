@@ -859,7 +859,7 @@ const OPCODE_COUNT: usize = 123;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 18] = [
+const HIGH_OPCODES: [u8; 19] = [
     180, 181, // Global declarations and `delete` of global bindings.
     182, // Initialization of global lexical bindings.
     190, 191, // Temporal dead zone checks.
@@ -869,7 +869,7 @@ const HIGH_OPCODES: [u8; 18] = [
     211, // Defer phase `import()`.
     220, // `super()` in an arrow function.
     230, // `for-in` key checks.
-    231, 232, // Decorator contexts and initializers.
+    231, 232, 233, // Decorator contexts and initializers.
     240, // RegExp literal with an exact UTF-16 pattern.
     250, // `new` with spread arguments.
 ];
@@ -936,7 +936,7 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 | 192 => $u16,
+            | 113 | 190 | 192 | 233 => $u16,
             45 | 96 | 180 | 195 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
@@ -986,7 +986,7 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 | 192 => $u16,
+            | 113 | 190 | 192 | 233 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
@@ -1462,6 +1462,7 @@ const _: () = {
                 val,
                 chain,
             } => check_u16x4(&instr, 232, list, this_reg, val, chain),
+            Instr::CloseDecoratorContext { ctx } => check_u16(&instr, 233, ctx),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
             Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
             Instr::InitGlobal { name, src } => check_u32_u16(&instr, 182, name, src),
@@ -1970,6 +1971,7 @@ const _: () = {
             val: 0,
             chain: 0,
         },
+        Instr::CloseDecoratorContext { ctx: 0 },
         Instr::NewRegExpUtf16 {
             dst: 0,
             pattern: 0,
@@ -3920,6 +3922,7 @@ mod tests {
                 val: 3,
                 chain: 1,
             },
+            Instr::CloseDecoratorContext { ctx: 4 },
             Instr::ObjectRest {
                 dst: 1,
                 src: 2,
