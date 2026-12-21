@@ -2751,6 +2751,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.compile_stmt(stmt)?;
             }
 
+            self.emit_using_scope_exit(1);
             let body_ret = self.cur().completion_reg.unwrap();
             self.cur_mut().emit(Instr::Return { val: body_ret });
             let body_proto = self.pop_builder();
@@ -8692,6 +8693,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         let s = self.ast.get_node_in_sub_range(id);
                         self.compile_stmt(s)?;
                     }
+                    self.emit_using_scope_exit(0);
                     let undef = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::LoadUndef { dst: undef });
                     self.cur_mut().emit(Instr::Return { val: undef });

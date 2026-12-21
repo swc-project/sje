@@ -3154,6 +3154,55 @@ log.join(',');",
     }
 
     #[test]
+    fn using_scope_exit_in_top_level_bodies() {
+        let out = run_esm(
+            "import './m.mjs'; export default globalThis.log.join(',');",
+            &[(
+                "m.mjs",
+                "globalThis.log = []; using r = { [Symbol.dispose]() { log.push('d'); } }; log.push('body');",
+            )],
+        );
+        assert_eq!(out, "body,d");
+
+        let out = run_esm(
+            "try { await import('./m.mjs'); } catch {} export default globalThis.log.join(',');",
+            &[(
+                "m.mjs",
+                "globalThis.log = []; using r = { [Symbol.dispose]() { log.push('d'); } }; log.push('body'); throw 1;",
+            )],
+        );
+        assert_eq!(out, "body,d");
+
+        let out = run_esm(
+            "import './m.mjs'; export default globalThis.log.join(',');",
+            &[(
+                "m.mjs",
+                "globalThis.log = []; using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } };",
+            )],
+        );
+        assert_eq!(out, "b,a");
+
+        let out = run_esm(
+            "import './m.mjs'; export default globalThis.log.join(',');",
+            &[(
+                "m.mjs",
+                "globalThis.log = []; await using r = { async [Symbol.asyncDispose]() { log.push('d'); } }; log.push('body');",
+            )],
+        );
+        assert_eq!(out, "body,d");
+
+        let out = run_js(
+            "const log = []; class C { static { using r = { [Symbol.dispose]() { log.push('d'); } }; log.push('body'); } }\nlog.push('after'); log.join(',');",
+        );
+        assert_eq!(out, "body,d,after");
+
+        let out = run_js(
+            "const log = []; try { class C { static { using r = { [Symbol.dispose]() { log.push('d'); } }; throw 'e'; } } } catch (e) { log.push('caught:' + e); }\nlog.join(',');",
+        );
+        assert_eq!(out, "d,caught:e");
+    }
+
+    #[test]
     fn with_statement_object_environments() {
         let out = run_js(
             "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; }\no.x = 2; f();",
