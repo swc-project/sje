@@ -1236,15 +1236,25 @@ fn format_console_args(heap: &Heap, args: &[JsValue]) -> String {
 
 fn console_line(heap: &mut Heap, mut line: String, stderr: bool) {
     if heap.console_groups > 0 {
-        line.insert_str(0, &"  ".repeat(heap.console_groups));
+        let indent = "  ".repeat(heap.console_groups);
+        if line.contains('\n') {
+            line = line.replace('\n', &format!("\n{indent}"));
+        }
+        line.insert_str(0, &indent);
     }
     if let Some(buf) = &mut heap.captured_output {
         buf.push(line);
     } else if stderr {
-        eprintln!("{line}");
+        write_console_line(&mut std::io::stderr().lock(), &line);
     } else {
-        println!("{line}");
+        write_console_line(&mut std::io::stdout().lock(), &line);
     }
+}
+
+/// Writes `line` and a newline to `out`. A failed write, such as one to a pipe whose
+/// reader has exited, is ignored so that console output never aborts the script.
+fn write_console_line(out: &mut dyn std::io::Write, line: &str) {
+    let _ = writeln!(out, "{line}");
 }
 
 fn console_label(

@@ -464,6 +464,100 @@ mod tests {
     }
 
     #[test]
+    fn console_value_format() {
+        let out = run_js("console.log([], [[]], {a: []}, [[], []])");
+        assert_eq!(out, "[] [ [] ] { a: [] } [ [], [] ]");
+
+        let out = run_js("console.log([1, 2], ['a'], {})");
+        assert_eq!(out, "[ 1, 2 ] [ 'a' ] {}");
+
+        let out = run_js("console.log(-0, [-0], 0)");
+        assert_eq!(out, "-0 [ -0 ] 0");
+
+        let out = run_js("console.log([1, , 3], [, ,])");
+        assert_eq!(out, "[ 1, <1 empty item>, 3 ] [ <2 empty items> ]");
+
+        let out = run_js("console.log(new Map([[1, 'a']]), new Map())");
+        assert_eq!(out, "Map(1) { 1 => 'a' } Map(0) {}");
+
+        let out = run_js("console.log(new Set([1, 'a']), new Set())");
+        assert_eq!(out, "Set(2) { 1, 'a' } Set(0) {}");
+
+        let out = run_js("console.log(new Date(0), new Date(NaN))");
+        assert_eq!(out, "1970-01-01T00:00:00.000Z Invalid Date");
+
+        let out = run_js("console.log(/a+/g, new RegExp('a/b'), new RegExp(''))");
+        assert_eq!(out, "/a+/g /a\\/b/ /(?:)/");
+
+        let out = run_js("const d = new Date(0); d.tag = 'saved'; console.log(d)");
+        assert_eq!(out, "1970-01-01T00:00:00.000Z { tag: 'saved' }");
+
+        let out = run_js("const r = /a/g; r.tag = 1; console.log(r)");
+        assert_eq!(out, "/a/g { tag: 1 }");
+
+        let out = run_js("const p = Promise.resolve(1); p.tag = 2; console.log(p)");
+        assert_eq!(out, "Promise { 1, tag: 2 }");
+
+        let out = run_js("const n = new Number(3); n.tag = 'x'; console.log(n)");
+        assert_eq!(out, "[Number: 3] { tag: 'x' }");
+
+        let out = run_js("console.log(Promise.resolve(1), new Promise(() => {}))");
+        assert_eq!(out, "Promise { 1 } Promise { <pending> }");
+
+        let out = run_js(
+            "class P { constructor() { this.x = 1 } }; console.log(new P(), new (class Q {}))",
+        );
+        assert_eq!(out, "P { x: 1 } Q {}");
+
+        let out =
+            run_js("console.log(Object.create(null), Object.assign(Object.create(null), {a: 1}))");
+        assert_eq!(
+            out,
+            "[Object: null prototype] {} [Object: null prototype] { a: 1 }"
+        );
+
+        let out = run_js("console.log(new Boolean(true), new Number(3), new String('s'))");
+        assert_eq!(out, "[Boolean: true] [Number: 3] [String: 's']");
+
+        let out = run_js("console.log({ f() {}, g: () => 1 }, Object)");
+        assert_eq!(
+            out,
+            "{ f: [Function: f], g: [Function: g] } [Function: Object]"
+        );
+
+        let out = run_js("console.log({ get x() { return 1 } }, { set y(v) {} })");
+        assert_eq!(out, "{ x: [Getter] } { y: [Setter] }");
+
+        let out = run_js(
+            "console.log({ get z() { return 1 }, set z(v) {} }, { a: { get b() { return 2 } } })",
+        );
+        assert_eq!(out, "{ z: [Getter/Setter] } { a: { b: [Getter] } }");
+
+        let out = run_js(
+            "const o = {}; Object.defineProperty(o, 'a', { get() { return 5 }, enumerable: true }); console.log(o, { a: 1, b: undefined, c: 's' })",
+        );
+        assert_eq!(out, "{ a: [Getter] } { a: 1, b: undefined, c: 's' }");
+    }
+
+    #[test]
+    fn console_group_indentation() {
+        let out = run_js(
+            "console.group('G'); console.log('a\\nb'); console.error('c\\nd'); console.groupEnd()",
+        );
+        assert_eq!(out, "G\n  a\n  b\n  c\n  d");
+
+        let out = run_js(
+            "console.group('O'); console.group('I'); console.log('x', 'p\\nq'); console.groupEnd(); console.groupEnd()",
+        );
+        assert_eq!(out, "O\n  I\n    x p\n    q");
+
+        let out = run_js(
+            "console.log('a\\nb'); console.group('G'); console.log('c'); console.groupEnd(); console.log('d')",
+        );
+        assert_eq!(out, "a\nb\nG\n  c\nd");
+    }
+
+    #[test]
     fn console_operations() {
         let out = run_js("Object.prototype.toString.call(console)");
         assert_eq!(out, "[object console]");
