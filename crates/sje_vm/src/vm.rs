@@ -2116,17 +2116,26 @@ impl Vm {
             for &key in &keys {
                 heap.push_temp_root(key);
             }
-            let mut is_json = false;
+            // Collect every entry, running getters, before validating any of them.
+            let mut entries = Vec::with_capacity(keys.len());
             for key in keys {
                 let Some(key_id) = key.as_str_id() else {
                     continue;
                 };
                 let value = heap.get_property_invoker(self, with_val, key_id)?;
-                let Some(value_id) = value.as_str_id() else {
+                heap.push_temp_root(value);
+                entries.push((key_id, value));
+            }
+            for &(_, value) in &entries {
+                if value.as_str_id().is_none() {
                     return Err(JsError::type_error(
                         "Import attribute values must be strings",
                     ));
-                };
+                }
+            }
+            let mut is_json = false;
+            for (key_id, value) in entries {
+                let value_id = value.as_str_id().expect("checked to be a string");
                 if heap.get_str(key_id) != "type" || heap.get_str(value_id) != "json" {
                     return Err(JsError::type_error("Unsupported import attribute"));
                 }

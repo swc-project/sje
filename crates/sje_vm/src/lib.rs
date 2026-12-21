@@ -10996,6 +10996,12 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         let out = run_esm("import('./x.mjs', { get with() { throw new RangeError('boom'); } }).catch(e => console.log(e.name));", &[x]);
         assert_eq!(out, "RangeError");
 
+        let out = run_esm("import('./x.mjs', { with: { type: 'css', get extra() { throw new RangeError('boom'); } } }).catch(e => console.log(e.name));", &[x]);
+        assert_eq!(out, "RangeError");
+
+        let out = run_esm("import('./x.mjs', { with: { foo: 'bar', get extra() { console.log('getter'); return 1; } } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "getter\ntrue");
+
         let out = run_esm("import('./x.mjs').then(ns => console.log(ns.default));", &[x]);
         assert_eq!(out, "x body\n1");
 
