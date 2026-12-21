@@ -1,7 +1,7 @@
 //! SWC Next AST & semantic analysis lowering to SJE register bytecode IR.
 
 use std::borrow::Cow;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use swc_next_allocator::{Allocator, Idx};
@@ -22,15 +22,44 @@ use crate::{
     optimizer::optimize_module,
 };
 
+/// Position of a compile diagnostic in a named source. Lines and columns start at 1, and a
+/// column counts UTF-16 code units like a JavaScript string index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceLocation {
+    pub filename: String,
+    pub line: u32,
+    pub column: u32,
+}
+
 /// Compilation error with source diagnostic messages.
 #[derive(Clone, Debug)]
 pub struct CompileError {
     pub message: String,
+    /// Position of the first diagnostic, when the diagnostic has a source span.
+    pub location: Option<SourceLocation>,
 }
 
+impl CompileError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            location: None,
+        }
+    }
+}
+
+/// Writes the message and, when known, the position as `message (file:line:column)`.
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message)?;
+        if let Some(location) = &self.location {
+            write!(
+                f,
+                " ({}:{}:{})",
+                location.filename, location.line, location.column
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -56,9 +85,7 @@ impl CompileFailure {
     #[cold]
     #[inline(never)]
     fn error(message: impl Into<String>) -> Self {
-        Self::Error(Box::new(CompileError {
-            message: message.into(),
-        }))
+        Self::Error(Box::new(CompileError::new(message)))
     }
 
     #[cold]
@@ -150,6 +177,12 @@ fn compile_eval(
             Some(ctx),
             &unpaired,
         )
+        // The directive moved the source offsets, so the position does not match the caller's
+        // source.
+        .map_err(|e| CompileError {
+            location: None,
+            ..e
+        })
     } else {
         compile_with_source_type(source, filename, SourceType::Script, Some(ctx), &unpaired)
     }
@@ -374,13 +407,41 @@ fn with_parser_allocator<R>(f: impl FnOnce(&Allocator) -> R) -> R {
     (f.take().unwrap())(&alloc)
 }
 
-fn check_diagnostics(diagnostics: &[Diagnostic]) -> Result<(), CompileError> {
-    if diagnostics.is_empty() {
+fn check_diagnostics(
+    diagnostics: &[Diagnostic],
+    source: &str,
+    filename: &str,
+) -> Result<(), CompileError> {
+    let Some(first) = diagnostics.first() else {
         return Ok(());
-    }
+    };
     let messages: Vec<_> = diagnostics.iter().map(|d| d.message.to_string()).collect();
     Err(CompileError {
         message: format!("SyntaxError: {}", messages.join("; ")),
+        location: source_location(source, filename, first.span.start),
+    })
+}
+
+/// Maps a byte offset of `source` to a 1-based line and UTF-16 column. Line breaks are the
+/// ECMAScript line terminators, and `\r\n` counts once.
+fn source_location(source: &str, filename: &str, offset: u32) -> Option<SourceLocation> {
+    let head = source.get(..usize::try_from(offset).ok()?)?;
+    let (mut line, mut column) = (1, 1);
+    let mut chars = head.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                line += 1;
+                column = 1;
+            }
+            _ => column += c.len_utf16() as u32,
+        }
+    }
+    Some(SourceLocation {
+        filename: filename.to_owned(),
+        line,
+        column,
     })
 }
 
@@ -403,7 +464,7 @@ fn compile_with_source_type(
         };
 
         let mut parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
-        check_diagnostics(&parsed.diagnostics)?;
+        check_diagnostics(&parsed.diagnostics, source, filename)?;
         if typescript {
             use swc_next_ecma_transformer::{
                 Transformer, TransformerOptions, normalize::Normalizer,
@@ -416,7 +477,7 @@ fn compile_with_source_type(
                     check_syntax: SyntaxChecks::all(),
                 },
             );
-            check_diagnostics(&analyzed.diagnostics)?;
+            check_diagnostics(&analyzed.diagnostics, source, filename)?;
             let transformed = Transformer::transform(
                 analyzed.semantic,
                 TransformerOptions {
@@ -425,7 +486,7 @@ fn compile_with_source_type(
                     ..Default::default()
                 },
             );
-            check_diagnostics(&transformed.diagnostics)?;
+            check_diagnostics(&transformed.diagnostics, source, filename)?;
         }
 
         // Fast path for clean non-strict JS scripts: flat O(node_count) NodeKind
@@ -457,7 +518,7 @@ fn compile_with_source_type(
                 check_syntax: SyntaxChecks::all(),
             },
         );
-        check_diagnostics(&sem_ret.diagnostics)?;
+        check_diagnostics(&sem_ret.diagnostics, source, filename)?;
 
         let semantic = sem_ret.semantic.semantic();
         // SAFETY: Only handles that `semantic` recorded for this same AST are read through
@@ -504,9 +565,9 @@ fn check_direct_eval_early_errors(
                 }
             });
             if declares_var {
-                return Err(CompileError {
-                    message: format!("SyntaxError: Identifier '{name}' has already been declared"),
-                });
+                return Err(CompileError::new(format!(
+                    "SyntaxError: Identifier '{name}' has already been declared"
+                )));
             }
         }
     }
@@ -528,10 +589,9 @@ fn check_direct_eval_early_errors(
                 scope = s.parent;
             }
             if !in_function {
-                return Err(CompileError {
-                    message: "SyntaxError: 'arguments' is not allowed in class field initializer"
-                        .to_owned(),
-                });
+                return Err(CompileError::new(
+                    "SyntaxError: 'arguments' is not allowed in class field initializer",
+                ));
             }
         }
     }
@@ -1093,6 +1153,9 @@ struct LoopContext<'a> {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
+    /// The context of a labeled statement that is not a loop or `switch`. Only `break label`
+    /// targets it; an unlabeled `break` skips it.
+    label_only: bool,
     /// Iterator to close when control leaves the loop early.
     iter_close: Option<LoopIterClose>,
 }
@@ -1257,6 +1320,17 @@ struct FunctionBuilder<'a, B> {
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
+    /// On the fast path, the names of the variables that code of this function resolved to
+    /// a global or an enclosing function. A `let` or `const` declaration of one of these names
+    /// later in the function means that the reference ran in the temporal dead zone.
+    fast_refs: Vec<&'a str>,
+    /// Whether `fast_refs` dropped a name because it was full.
+    fast_refs_overflow: bool,
+    /// On the fast path, the name of the `let` or `const` binding whose initializer is being
+    /// compiled.
+    uninit_name: Option<&'a str>,
+    /// Whether the code of the initializer in `uninit_name` referenced that binding.
+    uninit_hit: Cell<bool>,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1316,6 +1390,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
             in_loop_head: false,
             derived_ctor: false,
             this_initialized: false,
+            fast_refs: Vec::new(),
+            fast_refs_overflow: false,
+            uninit_name: None,
+            uninit_hit: Cell::new(false),
+        }
+    }
+
+    /// Records, on the fast path, that code of this function referenced the variable `name`
+    /// without resolving it to a binding of this function.
+    fn note_fast_ref(&mut self, name: &'a str) {
+        if self.fast_refs.contains(&name) {
+            return;
+        }
+        if self.fast_refs.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+            self.fast_refs_overflow = true;
+        } else {
+            self.fast_refs.push(name);
+        }
+    }
+
+    /// Notes that code looked up the local binding `name`. While the initializer of that
+    /// binding is compiled, the lookup is a reference in its temporal dead zone.
+    #[inline]
+    fn note_local_lookup(&self, name: &str) {
+        if self.uninit_name == Some(name) {
+            self.uninit_hit.set(true);
         }
     }
 
@@ -1523,24 +1623,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
 
     /// Declares a lexical binding on the single-pass fast path, reusing the
     /// same-scope scan to reject duplicates and scopes exceeding the linear limit.
+    ///
+    /// The fast path does not model the temporal dead zone, so it gives up when code that was
+    /// compiled earlier in the function can have referenced the binding before this
+    /// declaration: the code resolved `name` to a global or to an enclosing function, or
+    /// the binding hides another binding of this function.
     fn declare_local_fast(
         &mut self,
         name: Cow<'a, str>,
         captured: bool,
         is_const: bool,
     ) -> CompileResult<VarStorage> {
-        let mut count = 0usize;
-        for b in self.locals.iter().rev() {
-            if b.scope_depth != self.scope_depth {
-                break;
-            }
-            if b.name == name {
-                return Err(CompileFailure::Bail);
-            }
-            count += 1;
-            if count >= FAST_ANALYZE_LINEAR_LIMIT {
-                return Err(CompileFailure::Bail);
-            }
+        if self.fast_refs_overflow || self.fast_refs.contains(&name.as_ref()) {
+            return Err(CompileFailure::Bail);
+        }
+        if self.locals.iter().any(|b| b.name == name) {
+            return Err(CompileFailure::Bail);
+        }
+        if self
+            .locals
+            .iter()
+            .rev()
+            .take_while(|b| b.scope_depth == self.scope_depth)
+            .count()
+            >= FAST_ANALYZE_LINEAR_LIMIT
+        {
+            return Err(CompileFailure::Bail);
         }
         let storage = if captured {
             self.alloc_binding_cell()
@@ -1566,6 +1674,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_depth(&self, name: &str) -> Option<(VarStorage, u32)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth));
@@ -1575,6 +1684,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, BindingKind)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth, b.kind));
@@ -1584,6 +1694,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.kind == BindingKind::Const));
@@ -1602,6 +1713,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some(b.kind == BindingKind::Const);
@@ -2798,7 +2910,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Resolves `name` across the function builder stack, creating upvalue
     /// forwarding links if found in an outer function.
-    fn resolve_variable(&mut self, name: &str) -> Option<VarStorage> {
+    /// Resolves the reference to `name` from the current function. On the fast path, records
+    /// a reference that does not resolve to a binding of the current function, see
+    /// [`FunctionBuilder::declare_local_fast`].
+    fn resolve_variable(&mut self, name: &'a str) -> Option<VarStorage> {
+        let storage = self.resolve_variable_untracked(name);
+        if self.is_fast() && matches!(storage, None | Some(VarStorage::Upvalue(_))) {
+            self.cur_mut().note_fast_ref(name);
+        }
+        storage
+    }
+
+    fn resolve_variable_untracked(&mut self, name: &str) -> Option<VarStorage> {
         let fn_idx = self.fn_stack.len() - 1;
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
@@ -3029,7 +3152,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
         let storage = self
-            .resolve_variable(name)
+            .resolve_variable_untracked(name)
             .expect("synthetic lexical variable must exist");
         match storage {
             VarStorage::LocalReg(r) => {
@@ -3307,6 +3430,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
 
+        if self.is_fast() {
+            self.cur_mut().note_fast_ref(name);
+        }
         let mut outer_match = None;
         for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
             if let Some((_, scope_depth, kind)) = fb.lookup_local_full(name) {
@@ -3423,6 +3549,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             if let Some(id) = c.id(self.ast) {
                                 let name = self.ast.get_utf8(id.name(self.ast));
                                 self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                                let init_end = self.ast.span(stmt.node_id()).end;
+                                self.predeclare_tdz_class(c, false, init_end, false);
                             }
                             None
                         }
@@ -3914,12 +4042,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().scope_depth += 1;
     }
 
-    fn register_using_resource(&mut self, reg: u16, is_async: bool) {
+    /// Registers the value in `value_reg` as a resource of the `using` scope. The
+    /// declaration checks the value and reads its dispose method at this point, and the
+    /// disposal of the scope calls that method.
+    fn register_using_resource(&mut self, value_reg: u16, is_async: bool) {
         if is_async && self.is_module && self.cur().is_top_level {
             // An `await using` declaration in the module body is a top-level `await`, also
             // when the module scope emits no disposal for it.
             self.cold_mut().module_record.has_top_level_await = true;
         }
+        let reg = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::AddDisposable {
+            dst: reg,
+            src: value_reg,
+            is_async,
+        });
         let depth = self.cur().scope_depth;
         let start_pc = self.cur().current_pc();
         let cold = self.cur_mut().cold_mut();
@@ -5272,6 +5409,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             break_jumps: Vec::new(),
                             continue_jumps: Vec::new(),
                             is_switch: true,
+                            label_only: true,
                             iter_close: None,
                         });
                         self.compile_stmt(body)?;
@@ -5291,7 +5429,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let target_idx = if let Some(lbl) = target_label {
                     self.cur().loops.iter().rposition(|c| c.label == Some(lbl))
                 } else {
-                    self.cur().loops.len().checked_sub(1)
+                    self.cur().loops.iter().rposition(|c| !c.label_only)
                 };
                 if let Some(idx) = target_idx {
                     self.emit_abrupt_cleanup(idx, idx + 1, false)?;
@@ -5529,10 +5667,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
-                    self.cur_mut().emit(Instr::SetGlobal {
-                        name: name_id,
-                        src: tmp,
-                    });
+                    // The declaration of a `let` or `const` binding initializes it.
+                    let init = if kind == VariableKind::Var {
+                        Instr::SetGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    } else {
+                        Instr::InitGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    };
+                    self.cur_mut().emit(init);
                     if is_const {
                         self.const_globals.insert(name);
                     }
@@ -5576,6 +5723,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     };
+                    if self.is_fast() {
+                        // The initializer must not reference the new binding.
+                        let cur = self.cur_mut();
+                        cur.uninit_name = Some(name);
+                        cur.uninit_hit.set(false);
+                    }
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init
@@ -5668,6 +5821,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     }
+                    if self.is_fast() {
+                        let cur = self.cur_mut();
+                        cur.uninit_name = None;
+                        if cur.uninit_hit.get() {
+                            return Err(CompileFailure::Bail);
+                        }
+                    }
                 }
                 continue;
             }
@@ -5701,6 +5861,46 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Emits the handler that closes the iterator of an array pattern when the code in
+    /// `protected` throws, and rethrows. The handler runs `IteratorClose` with a throw
+    /// completion: it skips a finished iterator and ignores an error from closing, in favor
+    /// of the original exception. The registers `done_reg` and `err_reg` are free there.
+    fn emit_array_pattern_close_handler(
+        &mut self,
+        protected: &[(u32, u32)],
+        iter_reg: u16,
+        done_reg: u16,
+        err_reg: u16,
+    ) {
+        let skip_handler = self.cur_mut().emit(Instr::Jump { target: 0 });
+        let catch_pc = self.cur().current_pc();
+        for &(try_start, try_end) in protected {
+            self.cur_mut().handlers.push(ExceptionHandler {
+                try_start,
+                try_end,
+                catch_pc,
+                catch_reg: err_reg,
+            });
+        }
+        let rethrow_jump = self.cur_mut().emit(Instr::JumpIfTrue {
+            cond: done_reg,
+            target: 0,
+        });
+        let close_start = self.cur().current_pc();
+        self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+        let close_end = self.cur().current_pc();
+        self.cur_mut().handlers.push(ExceptionHandler {
+            try_start: close_start,
+            try_end: close_end,
+            catch_pc: close_end,
+            catch_reg: done_reg,
+        });
+        self.cur_mut().patch_jump(rethrow_jump, close_end);
+        self.cur_mut().emit(Instr::Throw { val: err_reg });
+        let after = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip_handler, after);
+    }
+
     fn bind_pattern(
         &mut self,
         pat: BindingPattern<B>,
@@ -5725,10 +5925,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 if declare {
                     if is_global_top || (is_var && self.script_var_is_global(name)) {
                         let name_id = self.intern_str(name);
-                        self.cur_mut().emit(Instr::SetGlobal {
-                            name: name_id,
-                            src: val_reg,
-                        });
+                        let init = if is_var {
+                            Instr::SetGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        } else {
+                            Instr::InitGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        };
+                        self.cur_mut().emit(init);
                     } else {
                         let sync_export = self.is_module
                             && self.cur().is_top_level
@@ -5807,6 +6015,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     is_async: false,
                 });
                 self.cur_mut().emit(Instr::LoadFalse { dst: done_reg });
+                // Code that binds an element is protected by a handler that closes the
+                // iterator. A step is not, because an error from it marks the iterator done.
+                let mut protected_start = self.cur().current_pc();
+                let mut protected: Vec<(u32, u32)> = Vec::new();
                 for id in arr_pat.elements(self.ast).iter() {
                     let elem = self.ast.get_node_in_sub_range(id);
                     // ECMA-262 IteratorDestructuringAssignmentEvaluation evaluates a member
@@ -5827,11 +6039,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         cond: done_reg,
                         target: 0,
                     });
+                    let step_pc = self.cur().current_pc();
+                    protected.push((protected_start, step_pc));
                     self.cur_mut().emit(Instr::IterStep {
                         dst_val: item_reg,
                         dst_done: done_reg,
                         iter: iter_reg,
                     });
+                    protected_start = step_pc + 1;
                     let after_step = self.cur_mut().emit(Instr::JumpIfFalse {
                         cond: done_reg,
                         target: 0,
@@ -5878,11 +6093,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         cond: done_reg,
                         target: 0,
                     });
+                    let step_pc = self.cur().current_pc();
+                    protected.push((protected_start, step_pc));
                     self.cur_mut().emit(Instr::IterStep {
                         dst_val: item_reg,
                         dst_done: done_reg,
                         iter: iter_reg,
                     });
+                    protected_start = step_pc + 1;
                     let exit_rest2 = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
                         target: 0,
@@ -5906,7 +6124,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_var,
                         )?;
                     }
+                    let end_pc = self.cur().current_pc();
+                    protected.push((protected_start, end_pc));
                 } else {
+                    // The close of a completed pattern is not protected: an error from
+                    // `return` propagates, and it must not close the iterator again.
+                    let end_pc = self.cur().current_pc();
+                    protected.push((protected_start, end_pc));
                     let skip_close = self.cur_mut().emit(Instr::JumpIfTrue {
                         cond: done_reg,
                         target: 0,
@@ -5914,6 +6138,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
                     let close_end = self.cur().current_pc();
                     self.cur_mut().patch_jump(skip_close, close_end);
+                }
+                protected.retain(|&(start, end)| start < end);
+                if !protected.is_empty() {
+                    self.emit_array_pattern_close_handler(&protected, iter_reg, done_reg, item_reg);
                 }
                 if !declare {
                     self.cur_mut().next_reg = save_outer;
@@ -6095,6 +6323,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
 
@@ -6134,6 +6363,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
 
@@ -6209,6 +6439,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
 
@@ -6349,6 +6580,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: Some(LoopIterClose {
                 iter: iter_reg,
                 is_async: is_await,
@@ -6417,7 +6649,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 catch_reg: ignored_reg,
             });
         } else {
+            // `IteratorClose` with a throw completion: errors from getting or calling
+            // `return` are ignored in favor of the original exception.
+            let ignored_reg = self.cur_mut().alloc_reg();
+            let close_start = self.cur().current_pc();
             self.cur_mut().emit(Instr::IterClose { iter: iter_reg });
+            let close_end = self.cur().current_pc();
+            self.cur_mut().handlers.push(ExceptionHandler {
+                try_start: close_start,
+                try_end: close_end,
+                catch_pc: close_end,
+                catch_reg: ignored_reg,
+            });
         }
         self.cur_mut().emit(Instr::Throw { val: err_reg });
 
@@ -6525,6 +6768,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            label_only: false,
             iter_close: None,
         });
         self.compile_stmt(fin.body(self.ast))?;
@@ -6678,6 +6922,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: true,
+            label_only: false,
             iter_close: None,
         });
 
@@ -6770,6 +7015,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.reset_completion();
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
+                // The bindings of the parameter exist before its initializers run, so
+                // a reference in an initializer can use a binding that is not initialized.
+                let init_end = self.ast.span(param.node_id()).end;
+                let mut names = Vec::new();
+                self.collect_pat_idents(param, &mut names);
+                for var in names {
+                    self.predeclare_tdz_binding(var, false, init_end, &[], false);
+                }
                 self.bind_pattern(param, catch_reg, false, true)?;
             }
             self.compile_block_body(catch.body(self.ast).body(self.ast))?;
@@ -8585,7 +8838,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if bind_decl && let Some(cname) = name {
             if outer_is_global {
                 let name_id = self.intern_str(cname);
-                self.cur_mut().emit(Instr::SetGlobal {
+                self.cur_mut().emit(Instr::InitGlobal {
                     name: name_id,
                     src: dst,
                 });
@@ -10045,6 +10298,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     _ => {}
                 }
             }
+            if let AssignmentTargetData::SimpleAssignmentTarget(simple) =
+                self.ast.assignment_target_data(left)
+                && let SimpleAssignmentTargetData::MemberExpression(mem) =
+                    self.ast.simple_assignment_target_data(simple)
+            {
+                self.compile_member_assignment(mem, right, dst)?;
+                return Ok(());
+            }
             self.compile_named_expr_into(right, dst, fn_name)?;
             self.store_assignment_target(left, dst)?;
             return Ok(());
@@ -10321,6 +10582,52 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             _ => unreachable!(),
         };
         self.cur_mut().emit(instr);
+        Ok(())
+    }
+
+    /// Compiles `obj[key] = right` for a non-`super` member target into `dst`. ECMA-262
+    /// evaluates the object and the key before `right`, so a write in `right` to a local that
+    /// holds the object or the key must not change the target.
+    fn compile_member_assignment(
+        &mut self,
+        mem: MemberExpression<B>,
+        right: Expr<B>,
+        dst: u16,
+    ) -> CompileResult {
+        let save = self.cur().next_reg;
+        let right_writes = self.expr_may_write_local_reg(right);
+        // `right` is compiled into `dst`, which can be the register of a local operand.
+        let obj_start = self.cur().next_reg;
+        let obj_reg = self.compile_operand(mem.object(self.ast))?;
+        let obj_reg = if obj_reg < obj_start
+            && (obj_reg == dst || right_writes || self.member_key_may_write_local_reg(mem))
+        {
+            let copy = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::Move {
+                dst: copy,
+                src: obj_reg,
+            });
+            copy
+        } else {
+            obj_reg
+        };
+        let key_start = self.cur().next_reg;
+        let key = match self.compile_member_target_key_operand(mem)? {
+            MemberTargetKey::Computed(key_reg)
+                if key_reg < key_start && (key_reg == dst || right_writes) =>
+            {
+                let copy = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::Move {
+                    dst: copy,
+                    src: key_reg,
+                });
+                MemberTargetKey::Computed(copy)
+            }
+            key => key,
+        };
+        self.compile_expr_into(right, dst)?;
+        self.emit_member_store(obj_reg, key, dst)?;
+        self.cur_mut().next_reg = save;
         Ok(())
     }
 
@@ -12019,6 +12326,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn syntax_error_location() {
+        fn location(source: &str) -> Option<(String, u32, u32)> {
+            let l = compile_source(source, "bad.js").unwrap_err().location?;
+            Some((l.filename, l.line, l.column))
+        }
+
+        assert_eq!(location("let = ;"), Some(("bad.js".into(), 1, 7)));
+        assert_eq!(
+            location("\n\r\n\u{2028}let = ;"),
+            Some(("bad.js".into(), 4, 7))
+        );
+        assert_eq!(
+            location("'\u{1F600}'; let = ;"),
+            Some(("bad.js".into(), 1, 13))
+        );
+
+        let module = compile_module_source("export default 1;\nlet = ;", "m.mjs").unwrap_err();
+        assert_eq!(
+            module.location.map(|l| (l.filename, l.line)),
+            Some(("m.mjs".into(), 2))
+        );
+    }
+
+    #[test]
     fn const_key_preserves_float_bit_patterns() {
         let pos_zero = ConstKey::from_const(&ConstValue::Float(0.0));
         let neg_zero = ConstKey::from_const(&ConstValue::Float(-0.0));
@@ -12338,9 +12669,7 @@ mod tests {
                 };
                 let parsed = Parser::init(allocator, source, options, NoTokenParserConfig).parse();
                 if !parsed.diagnostics.is_empty() {
-                    return Err(CompileError {
-                        message: "SyntaxError".to_owned(),
-                    });
+                    return Err(CompileError::new("SyntaxError"));
                 }
                 let sem_ret = swc_next_ecma_semantic::analyze(
                     &parsed.ast,
@@ -12349,9 +12678,7 @@ mod tests {
                     },
                 );
                 if !sem_ret.diagnostics.is_empty() {
-                    return Err(CompileError {
-                        message: "SyntaxError".to_owned(),
-                    });
+                    return Err(CompileError::new("SyntaxError"));
                 }
                 let semantic = sem_ret.semantic.semantic();
                 // SAFETY: Only handles from this AST are read, and it is not mutated.
@@ -12463,6 +12790,31 @@ mod tests {
         );
 
         assert_parity("{ const g = () => x; let x = 1; g(); }", false);
+
+        assert_parity("function f() { let x = x + 1; return x; }\nf();", false);
+
+        assert_parity("function f() { x = 1; let x = 2; return x; }\nf();", false);
+
+        assert_parity(
+            "function f() { let a = z; let z = 1; return a; }\nf();",
+            false,
+        );
+
+        assert_parity("function f() { let a = 1; { let y = y; } }\nf();", false);
+
+        assert_parity("function f() { let a = 1; { a; let a = 2; } }\nf();", false);
+
+        assert_parity(
+            "function f() { const a = 1; { const b = a; return b; } }\nf();",
+            true,
+        );
+
+        assert_parity(
+            "function f() { let i = 0; { let j = i; i = j + 1; } return i; }\nf();",
+            true,
+        );
+
+        assert_parity("function f() { const g = () => g; return g; }\nf();", true);
 
         assert_parity(
             "function f() { function g() { return 1; } return g(); }\nf();",

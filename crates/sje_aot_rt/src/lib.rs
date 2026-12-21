@@ -430,6 +430,7 @@ define_runtime_symbols!(
     sje_rt_instanceof,
     sje_rt_get_global,
     sje_rt_set_global,
+    sje_rt_init_global,
     sje_rt_new_object,
     sje_rt_new_object_lit_1,
     sje_rt_new_object_lit_2,
@@ -440,6 +441,7 @@ define_runtime_symbols!(
     sje_rt_array_push_one,
     sje_rt_local_buf_grow,
     sje_rt_local_buf_free,
+    sje_rt_array_push_intact,
     sje_rt_array_spread,
     sje_rt_object_spread,
     sje_rt_get_prop,
@@ -1041,6 +1043,26 @@ unsafe extern "C" fn sje_rt_set_global(
     }
 }
 
+/// Runs `Instr::InitGlobal`, which ends the temporal dead zone of a global lexical binding.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_init_global(
+    ctx: *mut AotContext,
+    name_idx: u32,
+    val: u64,
+    strict: u32,
+) -> u64 {
+    unsafe {
+        let key = StrId(*(*ctx).str_ids_ptr.add(name_idx as usize));
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .init_global_binding(vm, key, v(val), strict != 0)
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn set_global_slow(ctx: *mut AotContext, key: StrId, val: u64, strict: bool) -> u64 {
@@ -1409,7 +1431,7 @@ unsafe extern "C" fn sje_rt_get_prop(
                     return box_usize(heap.get_array(aid).elements.len());
                 }
                 if let Some(sid) = recv.as_str_id() {
-                    return box_usize(heap.get_string(sid).utf16_len());
+                    return box_usize(heap.string_utf16_len(sid));
                 }
             }
         }
@@ -2514,6 +2536,13 @@ unsafe fn sje_rt_call_method_slow(
         };
         sje_rt_call_method_dispatch(ctx, obj, method, args_ptr, argc, true)
     }
+}
+
+/// Returns `1` while `Array.prototype.push` is the intrinsic function, which native
+/// twins that append to local arrays without a property lookup require.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_array_push_intact(ctx: *mut AotContext) -> u32 {
+    u32::from(unsafe { (*ctx).heap() }.array_push_is_intrinsic())
 }
 
 #[unsafe(no_mangle)]
