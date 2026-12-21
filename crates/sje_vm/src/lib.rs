@@ -2486,6 +2486,68 @@ mod tests {
             run_js("function f() { var a = 1; with ({ a: [2] }) { return a.join(); } }\nf();");
         assert_eq!(out, "2");
 
+        let out = run_js("function f(a, b = () => a) { var a = 2; return b(); }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(a, b = () => a) { var a; return [a, b()].join(); }\nf(1);");
+        assert_eq!(out, "1,1");
+
+        let out =
+            run_js("function f(a, b = () => a) { var a; a = 5; return [a, b()].join(); }\nf(1);");
+        assert_eq!(out, "5,1");
+
+        let out = run_js("function f(a, b = () => (a = 4)) { var a; b(); return a; }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f({ a }, b = () => a) { var a = 9; return [a, b()].join(); }\nf({ a: 1 });",
+        );
+        assert_eq!(out, "9,1");
+
+        let out =
+            run_js("function f(a, b = () => a) { function a() {} return typeof b(); }\nf(1);");
+        assert_eq!(out, "number");
+
+        let out = run_js("function f(a, b = () => a) { { var a = 7; } return b(); }\nf(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js(
+            "function f(a, b = () => a) { for (var a = 0; a < 3; a++); return b(); }\nf(1);",
+        );
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(a, b) { var a = 2; return [a, (() => a)()].join(); }\nf(1);");
+        assert_eq!(out, "2,2");
+
+        let out = run_js("function f(a = () => b, b = 2) { return a(); }\nf();");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(a = () => b, b) { return a(); }\nf(undefined, 9);");
+        assert_eq!(out, "9");
+
+        let out = run_js("function f(a = () => b, b = 4) { b = 7; return a(); }\nf();");
+        assert_eq!(out, "7");
+
+        let out = run_js("const f = (a = () => b, b = 3) => a();\nf();");
+        assert_eq!(out, "3");
+
+        let out = run_js("function f({ x } = { x: () => y }, y = 8) { return x(); }\nf();");
+        assert_eq!(out, "8");
+
+        let out =
+            run_js("function f(a = () => b, ...b) { return a().join(); }\nf(undefined, 1, 2);");
+        assert_eq!(out, "1,2");
+
+        let out =
+            run_js("globalThis.b = 'G'; function f(a = () => b, b = 2) { return a(); }\nf();");
+        assert_eq!(out, "2");
+
+        let out = run_js_err("function f(a = () => c, b = 2) { var c = 1; return a(); }\nf()");
+        assert_eq!(out, "ReferenceError");
+
+        let out = run_js_err("function f(a = b, b) {}\nf()");
+        assert_eq!(out, "ReferenceError");
+
         let out = run_js_err("var x = 0; function f(x = x) {}\nf()");
         assert_eq!(out, "ReferenceError");
 

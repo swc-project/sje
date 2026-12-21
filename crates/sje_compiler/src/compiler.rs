@@ -7105,6 +7105,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let stmts = body.body(self.ast);
 
+        if self.has_param_expressions(items, rest) && !self.is_fast() {
+            self.separate_body_bindings(stmts);
+        }
         self.hoist_var_declarations(stmts);
         if (hide_arguments || arguments_use.is_some_and(|u| u.body_var))
             && let Some(storage) = self.cur().lookup_local("arguments")
@@ -7735,6 +7738,128 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Whether the formal parameters `items` and `rest` have parameter expressions: an
+    /// initializer or a destructuring pattern, which can contain a function that sees the
+    /// parameters (ECMA-262 ContainsExpression).
+    fn has_param_expressions(
+        &self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) -> bool {
+        items.iter().any(|id| {
+            let item = self.ast.get_node_in_sub_range(id);
+            match self.ast.formal_parameter_item_data(item) {
+                FormalParameterItemData::FormalParameter(fp) => {
+                    fp.initializer(self.ast).is_some()
+                        || !matches!(
+                            self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)),
+                            FormalParameterPatternData::BindingIdentifier(_)
+                        )
+                }
+                _ => false,
+            }
+        }) || rest.is_some_and(|r| {
+            !matches!(
+                self.ast.formal_parameter_pattern_data(r.argument(self.ast)),
+                FormalParameterPatternData::BindingIdentifier(_)
+            )
+        })
+    }
+
+    /// Binds the captured parameter names of `items` and `rest` before the first initializer
+    /// runs. All parameter names are in the parameter environment before the initializers
+    /// run, so a function in an initializer sees a parameter that follows it (ECMA-262
+    /// FunctionDeclarationInstantiation step 21).
+    fn predeclare_param_bindings(
+        &mut self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) {
+        let mut idents = Vec::new();
+        let patterns = items
+            .iter()
+            .filter_map(|id| {
+                let item = self.ast.get_node_in_sub_range(id);
+                match self.ast.formal_parameter_item_data(item) {
+                    FormalParameterItemData::FormalParameter(fp) => Some(fp.pattern(self.ast)),
+                    _ => None,
+                }
+            })
+            .chain(rest.map(|r| r.argument(self.ast)));
+        for pat in patterns {
+            // SAFETY: Every formal parameter pattern node is a binding pattern node, as in
+            // `bind_formal_param_pattern`.
+            let pat = unsafe { BindingPattern::from_node_id_unchecked(pat.node_id()) };
+            self.collect_pat_idents(pat, &mut idents);
+        }
+        for HoistedVar { name, captured, .. } in idents {
+            if captured {
+                self.cur_mut().declare_local(Cow::Borrowed(name), true);
+            }
+        }
+    }
+
+    /// Gives each `var` and function of the body `stmts` that has the name of a captured
+    /// parameter its own binding, with the value of the parameter. With parameter
+    /// expressions, the declarations of the body are in a separate environment, so functions
+    /// in the parameter list keep seeing the parameter (ECMA-262
+    /// FunctionDeclarationInstantiation step 28).
+    fn separate_body_bindings(&mut self, stmts: SubRange<Stmt<B>>) {
+        let mut names = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut names);
+        // The `var` binding of an Annex B block-level function is not created for a name that
+        // is a parameter.
+        names.retain(|var| !var.annex_b);
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+                && let DeclData::Function(f) = self.ast.decl_data(decl)
+                && let Some(id) = f.id(self.ast)
+            {
+                let node = id.node_id().into_raw();
+                names.push(HoistedVar {
+                    name: self.ast.get_utf8(id.name(self.ast)),
+                    node,
+                    captured: self.is_captured(node),
+                    annex_b: false,
+                });
+            }
+        }
+        let mut seen = FxHashSet::default();
+        for HoistedVar { name, captured, .. } in names {
+            if !seen.insert(name) {
+                continue;
+            }
+            // A parameter in a register is not visible to a function of the parameter list.
+            let Some(VarStorage::LocalCell(param_slot)) = self.cur().lookup_local(name) else {
+                continue;
+            };
+            let storage = if captured {
+                VarStorage::LocalCell(self.cur_mut().num_local_cells)
+            } else {
+                VarStorage::LocalReg(self.cur_mut().alloc_reg())
+            };
+            if captured {
+                self.cur_mut().num_local_cells += 1;
+            }
+            let scope_depth = self.cur().scope_depth;
+            self.cur_mut().locals.push(LocalBinding {
+                name: Cow::Borrowed(name),
+                storage,
+                scope_depth,
+                kind: BindingKind::Mutable,
+            });
+            let save = self.cur().next_reg;
+            let tmp = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::GetLocalCell {
+                dst: tmp,
+                slot: param_slot,
+            });
+            self.emit_store_storage(storage, tmp);
+            self.cur_mut().next_reg = save;
+        }
+    }
+
     fn bind_formal_params(
         &mut self,
         items: SubRange<FormalParameterItem<B>>,
@@ -7779,25 +7904,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         let (semantic, raw_ast) = (*semantic, *raw_ast);
         // Only parameter initializers and patterns contain references.
-        let has_expressions = items.iter().any(|id| {
-            let item = self.ast.get_node_in_sub_range(id);
-            match self.ast.formal_parameter_item_data(item) {
-                FormalParameterItemData::FormalParameter(fp) => {
-                    fp.initializer(self.ast).is_some()
-                        || !matches!(
-                            self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)),
-                            FormalParameterPatternData::BindingIdentifier(_)
-                        )
-                }
-                _ => false,
-            }
-        }) || rest.is_some_and(|r| {
-            !matches!(
-                self.ast.formal_parameter_pattern_data(r.argument(self.ast)),
-                FormalParameterPatternData::BindingIdentifier(_)
-            )
-        });
-        if !has_expressions {
+        if !self.has_param_expressions(items, rest) {
             return;
         }
         let mut params: Vec<(FormalParameterPattern<B>, Option<Span>)> = Vec::new();
@@ -7912,6 +8019,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         rest: Option<FormalParameterRest<B>>,
     ) -> CompileResult {
         let is_fast = self.is_fast();
+        let predeclared = !is_fast && self.has_param_expressions(items, rest);
+        if predeclared {
+            self.predeclare_param_bindings(items, rest);
+        }
         for (i, id) in items.iter().enumerate() {
             let item = self.ast.get_node_in_sub_range(id);
             let param_reg = i as u16;
@@ -7954,7 +8065,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
 
             let has_init = fp.initializer(self.ast).is_some();
-            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg, has_init)?;
+            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg, has_init, predeclared)?;
         }
 
         if let Some(rest_param) = rest {
@@ -7962,7 +8073,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 return Err(CompileFailure::Bail);
             }
             let rest_reg = items.len() as u16;
-            self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg, false)?;
+            self.bind_formal_param_pattern(
+                rest_param.argument(self.ast),
+                rest_reg,
+                false,
+                predeclared,
+            )?;
         }
         Ok(())
     }
@@ -7972,6 +8088,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         pat: FormalParameterPattern<B>,
         param_reg: u16,
         has_init: bool,
+        predeclared: bool,
     ) -> CompileResult {
         match self.ast.formal_parameter_pattern_data(pat) {
             FormalParameterPatternData::BindingIdentifier(ident) => {
@@ -7987,8 +8104,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let captured = self.cur().param_cells_for_arguments
                     || self.is_captured(ident.node_id().into_raw());
                 if captured {
-                    let slot = self.cur().num_local_cells;
-                    self.cur_mut().num_local_cells += 1;
+                    // `predeclare_param_bindings` already bound the name to a cell.
+                    let existing = match self.cur().lookup_local(name) {
+                        Some(VarStorage::LocalCell(slot)) if predeclared => Some(slot),
+                        _ => None,
+                    };
+                    let slot = existing.unwrap_or_else(|| {
+                        let slot = self.cur().num_local_cells;
+                        self.cur_mut().num_local_cells += 1;
+                        slot
+                    });
                     if has_init {
                         // The cell must hold the value after the default initializer runs,
                         // not the argument copied at frame entry.
@@ -7999,12 +8124,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         self.cur_mut().captured_params.push((param_reg, slot));
                     }
-                    self.cur_mut().locals.push(LocalBinding {
-                        name: Cow::Borrowed(name),
-                        storage: VarStorage::LocalCell(slot),
-                        scope_depth: 0,
-                        kind: BindingKind::Mutable,
-                    });
+                    if existing.is_none() {
+                        self.cur_mut().locals.push(LocalBinding {
+                            name: Cow::Borrowed(name),
+                            storage: VarStorage::LocalCell(slot),
+                            scope_depth: 0,
+                            kind: BindingKind::Mutable,
+                        });
+                    }
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
                         name: Cow::Borrowed(name),
