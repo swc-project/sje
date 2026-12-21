@@ -10386,6 +10386,13 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             run_js("function f() { eval('{ function b() {} }'); return typeof b; } f()"),
             "function"
         );
+
+        assert_eq!(
+            run_js(
+                "function f() { return eval(\"var y = 7; function g() { return eval('y'); } g()\"); } f()"
+            ),
+            "7"
+        );
     }
 
     #[test]

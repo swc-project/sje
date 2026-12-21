@@ -2700,6 +2700,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 kind,
             });
             if binding.kind == EvalBindingKind::VarObject {
+                // The variable objects of the functions of this code must not get the name of
+                // an inherited one: the call of a nested eval resolves them by name.
+                let taken = binding
+                    .name
+                    .strip_prefix("%evalvars")
+                    .and_then(|n| n.parse::<u32>().ok());
+                if let Some(taken) = taken {
+                    self.next_synth_id = self.next_synth_id.max(taken + 1);
+                }
+                let builder = self.cur_mut();
                 let cold = builder.cold_mut();
                 cold.with_scopes.push(WithScope {
                     depth: binding.level,
