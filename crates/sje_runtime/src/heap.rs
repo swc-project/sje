@@ -1972,19 +1972,8 @@ pub struct Heap {
     /// The declarative record of the global environment: the `let`, `const`, and `class`
     /// declarations of scripts.
     pub global_lexicals: FxHashMap<StrId, GlobalLexical>,
-    /// The bindings of eval code that cannot be local to the eval code, in one environment
-    /// that all code shares, before the global environment:
-    ///
-    /// - the `var` and function bindings that non-strict direct eval code in a function
-    ///   creates in the variable environment of the function, because eval code cannot
-    ///   access the environments of the function;
-    /// - the bindings of eval code that contains a direct eval call, whose code cannot access
-    ///   the local bindings of the eval code: its lexical bindings, and its `var` and
-    ///   function bindings when it is strict mode code.
-    pub eval_bindings: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every change to the global environment: to
-    /// `global_lexicals`, to `eval_bindings`, and to any state of the global object. A cached
-    /// value of a global
+    /// `global_lexicals` and to any state of the global object. A cached value of a global
     /// binding stays valid while the counter does not change.
     pub globals_version: u64,
     /// Monotonic version counter bumped whenever any object gains a prototype-set
@@ -2340,7 +2329,6 @@ impl Heap {
             eval_fn: None,
             global_obj,
             global_lexicals: FxHashMap::default(),
-            eval_bindings: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
             for_in_empty_protos: [(ObjId(0), 0, 0); 4],
@@ -6722,7 +6710,6 @@ impl Heap {
                 + self.temp_roots.len()
                 + root_upvalues.len()
                 + self.global_lexicals.len()
-                + self.eval_bindings.len()
                 + 20,
         );
         worklist.extend_from_slice(roots);
@@ -6741,7 +6728,6 @@ impl Heap {
             }
         }
         worklist.extend(self.global_lexicals.values().map(|binding| binding.value));
-        worklist.extend(self.eval_bindings.values().copied());
         for sym in &self.symbols {
             if let Some(desc) = sym.description
                 && self.strings[desc.index()]

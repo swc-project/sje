@@ -14,11 +14,11 @@ pub use compiler::{
 pub use ir::{
     CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_ACCESSOR,
     DECORATOR_KIND_CLASS, DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER, DECORATOR_KIND_METHOD,
-    DECORATOR_KIND_SETTER, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-    FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
-    METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, MODULE_NAME_DEFERRED,
-    ModuleDep, ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord,
-    ReturnHandler, UpvalueDesc,
+    DECORATOR_KIND_SETTER, DirectEvalContext, EvalBinding, EvalBindingKind, ExceptionHandler,
+    FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations,
+    Instr, METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL,
+    MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport,
+    ModuleRecord, ReturnHandler, UpvalueDesc,
 };
 pub use serialize::{decode_module, encode_module};
 

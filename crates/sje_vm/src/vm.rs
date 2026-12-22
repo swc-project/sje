@@ -6126,7 +6126,6 @@ impl Vm {
             .collect();
         heap.declare_global_bindings(GlobalDeclarationNames {
             eval: decls.eval,
-            in_function: decls.in_function,
             lexical: &lexical,
             functions: &functions,
             vars: &vars,
@@ -6537,6 +6536,11 @@ impl Vm {
                 ctx,
             } => {
                 let callee_val = self.regs[base + callee as usize];
+                let ctx = self.direct_eval_context(heap, ctx);
+                // The first argument is the environment closure of the call site.
+                let skip = u16::from(!ctx.bindings.is_empty());
+                let args_start = args_start + skip;
+                let argc = argc - skip;
                 if !heap.is_intrinsic_eval(callee_val) {
                     return self
                         .dispatch_call_from_regs(
@@ -6555,12 +6559,13 @@ impl Vm {
                 } else {
                     self.regs[base + args_start as usize]
                 };
+                let env = (skip != 0).then(|| self.regs[base + args_start as usize - 1]);
                 // An uninitialized `this` of a derived constructor is not passed on.
                 let this_val = match self.frames[frame_idx].this_val {
                     v if v.is_empty() => JsValue::UNDEFINED,
                     v => v,
                 };
-                let result = self.perform_direct_eval(heap, arg, ctx, this_val)?;
+                let result = self.perform_direct_eval(heap, arg, &ctx, env, this_val)?;
                 self.regs[base + dst as usize] = result;
                 Ok(None)
             }
@@ -7964,35 +7969,51 @@ impl Vm {
         ctx: u32,
         this_val: JsValue,
     ) -> JsResult<JsValue> {
+        let ctx = self.direct_eval_context(heap, ctx);
+        // The first argument is the environment closure of the call site.
+        let (env, args) = match args.split_first() {
+            Some((&env, rest)) if !ctx.bindings.is_empty() => (Some(env), rest),
+            _ => (None, args),
+        };
         if !heap.is_intrinsic_eval(callee) {
             return self.invoke(heap, callee, JsValue::UNDEFINED, args);
         }
         let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-        self.perform_direct_eval(heap, arg, ctx, this_val)
+        self.perform_direct_eval(heap, arg, &ctx, env, this_val)
     }
 
-    /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
-    /// static context is the module string `ctx`. The eval code gets the `this` value
-    /// `this_val` of the call site.
+    /// Decodes the static context of the `Instr::DirectEval` call site in the module string
+    /// `ctx`. When it has bindings, the first argument of the call is the environment closure.
+    pub fn direct_eval_context(&self, heap: &Heap, ctx: u32) -> DirectEvalContext {
+        DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]))
+    }
+
+    /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site with
+    /// the static context `ctx`. The eval code gets the `this` value `this_val` of the call
+    /// site, and the bindings of the call site from the environment closure `env`.
     fn perform_direct_eval(
         &mut self,
         heap: &mut Heap,
         arg: JsValue,
-        ctx: u32,
+        ctx: &DirectEvalContext,
+        env: Option<JsValue>,
         this_val: JsValue,
     ) -> JsResult<JsValue> {
         let Some(sid) = arg.as_str_id() else {
             return Ok(arg);
         };
-        let ctx = DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]));
-        self.eval_string(heap, sid, &ctx, this_val)
+        let env = env.and_then(JsValue::as_func_id);
+        self.eval_string(heap, sid, ctx, env, this_val)
     }
 
+    /// Compiles and runs the eval code `sid`. Its main function is a closure with the
+    /// upvalues of the environment closure `env`.
     fn eval_string(
         &mut self,
         heap: &mut Heap,
         sid: StrId,
         ctx: &DirectEvalContext,
+        env: Option<FuncId>,
         this_val: JsValue,
     ) -> JsResult<JsValue> {
         heap.check_execution()?;
@@ -8002,7 +8023,14 @@ impl Vm {
         }
         .map_err(|e| JsError::syntax_error(e.message))?;
         let entry_proto = self.append_eval_module(module, heap);
-        self.call_proto(heap, entry_proto, None, this_val, &[], None)
+        let closure = env.map(|env| {
+            let mut closure = heap.get_closure(env).clone();
+            closure.proto_id = entry_proto;
+            closure.is_arrow = false;
+            closure.bound_this = None;
+            heap.alloc_closure(closure)
+        });
+        self.call_proto(heap, entry_proto, closure, this_val, &[], None)
     }
 }
 
@@ -8042,7 +8070,7 @@ impl JsInvoker for Vm {
 
     fn indirect_eval_string(&mut self, heap: &mut Heap, sid: StrId) -> JsResult<JsValue> {
         let global_this = JsValue::from_obj_id(heap.global_obj);
-        self.eval_string(heap, sid, &DirectEvalContext::default(), global_this)
+        self.eval_string(heap, sid, &DirectEvalContext::default(), None, global_this)
     }
 
     fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {

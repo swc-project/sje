@@ -1265,7 +1265,7 @@ mod tests {
 
     #[test]
     fn dynamic_eval_refreshes_aot_views() {
-        let src = "let total = 0;\nfor (let i = 0; i < 64; i++) { total += eval('(\"s\" + ' + i + ')').length + new Function('a', 'return a + ' + i)(1); }\nconst obj = { tag: 'after-eval' };\n[total, obj.tag, Math.max(1, 2)].join('|');";
+        let src = "let total = 0;\nfor (let i = 0; i < 64; i++) { total += (0, eval)('(\"s\" + ' + i + ')').length + new Function('a', 'return a + ' + i)(1); }\nconst obj = { tag: 'after-eval' };\n[total, obj.tag, Math.max(1, 2)].join('|');";
         let module = compile_source(src, "eval_refresh.js").unwrap();
         let engine = AotEngine::compile(&module).unwrap();
         assert!(engine.entry_ptr.is_some());
@@ -4554,7 +4554,7 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
-            "function f() { const out = []; for (let i = 0; i < 4; i++) { const a = { k: i }; const b = { k: i, m: i + 1 }; const c = { k: i, m: i + 1, n: i + 2 }; const d = { k: i, m: i + 1, n: i + 2, p: i + 3 }; if (i === 1) eval('const extra = { z0: 0, z1: 1 };'); out.push(Object.keys(a).length + ',' + Object.keys(b).length + ',' + Object.keys(c).length + ',' + Object.keys(d).length + ':' + d.p); } return out.join('|'); }\nf();",
+            "function f() { const out = []; for (let i = 0; i < 4; i++) { const a = { k: i }; const b = { k: i, m: i + 1 }; const c = { k: i, m: i + 1, n: i + 2 }; const d = { k: i, m: i + 1, n: i + 2, p: i + 3 }; if (i === 1) (0, eval)('const extra = { z0: 0, z1: 1 };'); out.push(Object.keys(a).length + ',' + Object.keys(b).length + ',' + Object.keys(c).length + ',' + Object.keys(d).length + ':' + d.p); } return out.join('|'); }\nf();",
         );
         assert_eq!(vm, "1,2,3,4:3|1,2,3,4:4|1,2,3,4:5|1,2,3,4:6");
         assert_eq!(vm, aot);
