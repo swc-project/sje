@@ -2184,6 +2184,9 @@ struct ModuleCompiler<'a, 's, B> {
     /// The names of the bindings in `eval_bindings` that are in the variable environment of
     /// the function that contains the call.
     eval_own_names: Vec<String>,
+    /// The export names of the bindings in `eval_bindings` that a module exports. An
+    /// assignment of the eval code to such a binding updates the exports.
+    eval_exports: FxHashMap<String, Vec<String>>,
     /// The highest [`EvalBinding::level`] of `eval_bindings`. The scope depths of the main
     /// function of the eval code start above it, and the levels of the functions of the code
     /// are above it.
@@ -2235,6 +2238,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             has_eval_ref: false,
             eval_bindings: Vec::new(),
             eval_own_names: Vec::new(),
+            eval_exports: FxHashMap::default(),
             eval_level_base: 0,
             eval_top_scope: false,
             local_var_env: false,
@@ -2289,6 +2293,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             has_eval_ref,
             eval_bindings: Vec::new(),
             eval_own_names: Vec::new(),
+            eval_exports: FxHashMap::default(),
             eval_level_base: 0,
             eval_top_scope: false,
             local_var_env: false,
@@ -2697,6 +2702,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
         if let Some(ctx) = eval_ctx {
             self.eval_bindings = ctx.bindings.clone();
+            self.eval_exports = ctx
+                .bindings
+                .iter()
+                .filter(|b| !b.exports.is_empty())
+                .map(|b| (b.name.clone(), b.exports.clone()))
+                .collect();
             self.eval_level_base = ctx.bindings.iter().map(|b| b.level).max().unwrap_or(0);
         }
     }
@@ -3758,7 +3769,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
             }
-            let sync_export = self.is_module && fn_idx == 0 && scope_depth == 1;
+            let sync_export = (self.is_module && fn_idx == 0 && scope_depth == 1)
+                || self.is_eval_exported_binding(fn_idx, name, scope_depth);
             self.emit_store_storage(storage, src);
             if sync_export {
                 self.emit_live_export_sync(name, src);
@@ -3786,7 +3798,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
             }
-            let sync_export = self.is_module && idx == 0 && scope_depth == 1;
+            let sync_export = (self.is_module && idx == 0 && scope_depth == 1)
+                || self.is_eval_exported_binding(idx, name, scope_depth);
             let (storage, _) = self
                 .resolve_upvalue_at(fn_idx, name)
                 .expect("outer local must resolve to upvalue");
@@ -3823,7 +3836,24 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Whether the binding `name` of the function `fn_idx` at the scope depth `scope_depth` is
+    /// a binding around the direct eval call of this eval code that a module exports.
+    fn is_eval_exported_binding(&self, fn_idx: usize, name: &str, scope_depth: u32) -> bool {
+        fn_idx == 0 && scope_depth <= self.eval_level_base && self.eval_exports.contains_key(name)
+    }
+
     fn emit_live_export_sync(&mut self, local_name: &str, val_reg: u16) {
+        if let Some(exp_names) = self.eval_exports.get(local_name).cloned() {
+            // Eval code in a module assigns to a binding that the module exports.
+            for exp_name in exp_names {
+                let id = self.intern_cow(Cow::Owned(exp_name));
+                self.cur_mut().emit(Instr::ExportBinding {
+                    name: id,
+                    val: val_reg,
+                });
+            }
+            return;
+        }
         let Some(cold) = self.cold.as_deref() else {
             return;
         };
@@ -13523,12 +13553,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             param,
                         )
                     };
+                let exports = if fn_idx != 0 || kind == EvalBindingKind::VarObject {
+                    Vec::new()
+                } else if binding.scope_depth <= self.eval_level_base {
+                    self.eval_exports.get(name).cloned().unwrap_or_default()
+                } else if self.is_module && binding.scope_depth == 1 {
+                    self.cold
+                        .as_deref()
+                        .and_then(|c| c.exported_locals.get(name))
+                        .map(|names| names.iter().map(|n| n.to_string()).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 bindings.push(EvalBinding {
                     name: name.to_owned(),
                     kind,
                     level,
                     own,
                     param,
+                    exports,
                 });
             }
         }

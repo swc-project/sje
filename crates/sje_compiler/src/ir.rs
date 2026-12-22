@@ -1159,6 +1159,9 @@ pub struct EvalBinding {
     /// of such a function has a separate variable environment, so the variable object of the
     /// function hides the parameter, and the binding is not `own`.
     pub param: bool,
+    /// The names under which a module exports the binding. Eval code that assigns to the
+    /// binding updates them, like the code of the module does.
+    pub exports: Vec<String>,
 }
 
 /// How eval code can use an [`EvalBinding`].
@@ -1200,6 +1203,28 @@ impl DirectEvalContext {
     const FUNCTION_VAR_ENV: u8 = 4;
     /// Prefix of a binding in the encoded context. An identifier does not start with it.
     const BINDING_PREFIX: char = '@';
+    /// Separates the export names from the name of a binding. An identifier does not contain
+    /// it.
+    const EXPORT_SEPARATOR: char = '~';
+
+    /// Appends the export name `name` to `out` without the characters that separate the
+    /// parts of the context.
+    fn escape_export(name: &str, out: &mut String) {
+        for ch in name.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                ' ' => out.push_str("%20"),
+                '~' => out.push_str("%7E"),
+                _ => out.push(ch),
+            }
+        }
+    }
+
+    fn unescape_export(name: &str) -> String {
+        name.replace("%20", " ")
+            .replace("%7E", "~")
+            .replace("%25", "%")
+    }
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
     pub fn encode(&self) -> String {
@@ -1231,6 +1256,10 @@ impl DirectEvalContext {
             out.push_str(&binding.level.to_string());
             out.push(':');
             out.push_str(&binding.name);
+            for export in &binding.exports {
+                out.push(Self::EXPORT_SEPARATOR);
+                Self::escape_export(export, &mut out);
+            }
         }
         out
     }
@@ -1263,13 +1292,17 @@ impl DirectEvalContext {
         let mut chars = encoded.chars();
         let kind = EvalBindingKind::from_char(chars.next()?)?;
         let owner = chars.next()?;
-        let (level, name) = chars.as_str().split_once(':')?;
+        let (level, rest) = chars.as_str().split_once(':')?;
+        let mut parts = rest.split(Self::EXPORT_SEPARATOR);
+        let name = parts.next()?;
+        let exports = parts.map(Self::unescape_export).collect();
         Some(EvalBinding {
             name: name.to_owned(),
             kind,
             level: level.parse().ok()?,
             own: owner == 'o',
             param: owner == 'p',
+            exports,
         })
     }
 }

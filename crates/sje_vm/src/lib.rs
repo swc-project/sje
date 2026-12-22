@@ -10570,6 +10570,27 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn eval_module_exports() {
+        let out = run_esm(
+            "import { x, update } from './m.mjs'; update(); export default x;",
+            &[(
+                "m.mjs",
+                "export let x = 1; export function update() { eval('x = 2'); return x; }",
+            )],
+        );
+        assert_eq!(out, "2");
+
+        let out = run_esm(
+            "import { y, update } from './m.mjs'; update(); export default y;",
+            &[(
+                "m.mjs",
+                "let x = 1; export { x as y }; export function update() { eval('eval(\\'x = 3\\')'); }",
+            )],
+        );
+        assert_eq!(out, "3");
+    }
+
+    #[test]
     fn direct_eval_early_errors() {
         fn error_name(src: &str) -> String {
             run_js(&format!("try {{ {src} 'none'; }} catch (e) {{ e.name; }}"))
