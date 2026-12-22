@@ -10540,6 +10540,33 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
             run_js("function f(a = 1) { eval('var a = 2'); return eval('a'); } f()"),
             "2"
         );
+
+        assert_eq!(
+            run_js("function f(a = eval('var b = 1'), c = b) { return c; } f()"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js("function f(a = eval('var b = 1'), c = () => b) { return c(); } f()"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js("function f(a = eval('var b = 1')) { return b; } f()"),
+            "1"
+        );
+
+        assert_eq!(
+            run_js(
+                "function f(a = eval('var b = 1'), c = b) { var b = 2; return [b, c].join(); } f()"
+            ),
+            "2,1"
+        );
+
+        assert_eq!(
+            run_js("function f(a = 1, g = () => typeof b) { eval('var b = 1'); return g(); } f()"),
+            "undefined"
+        );
     }
 
     #[test]

@@ -3474,9 +3474,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         && binding_depth.is_some_and(|d| d <= self.eval_level_base)
                         && cold.param_env_names.iter().any(|n| n == name));
                 for (with_idx, scope) in cold.with_scopes.iter().enumerate().rev() {
-                    if binding_depth.is_some_and(|d| scope.depth <= d)
-                        && !(param_binding && scope.implicit)
-                    {
+                    // The variable object of eval code in the parameter list of a function
+                    // with parameter expressions is outside the environment of the
+                    // parameters, so only the one of the body hides them.
+                    let hides_param = param_binding
+                        && scope.implicit
+                        && !cold.with_scopes[with_idx + 1..]
+                            .iter()
+                            .any(|s| s.implicit && s.depth == scope.depth);
+                    if binding_depth.is_some_and(|d| scope.depth <= d) && !hides_param {
                         break;
                     }
                     out.push((fn_idx, with_idx));
@@ -7866,6 +7872,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.begin_derived_ctor(fn_var);
         }
         self.capture_derived_ctor_this();
+        let outer_withs = self.active_withs;
         let has_eval_vars = self.declare_eval_var_object(fn_node);
         // ECMA-262 FunctionDeclarationInstantiation step 22: a non-strict function with a
         // simple parameter list has a mapped arguments object.
@@ -8021,7 +8028,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         self.cur_mut().finish_this_binding();
         if has_eval_vars {
-            self.active_withs -= 1;
+            self.active_withs = outer_withs;
         }
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
@@ -8077,6 +8084,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !self.has_sloppy_direct_eval(fn_node) {
             return false;
         }
+        self.push_eval_var_object();
+        true
+    }
+
+    /// Creates a variable object for the current function and makes it the innermost
+    /// environment that eval code declares its `var` and function declarations in.
+    fn push_eval_var_object(&mut self) {
         let binding = format!("%evalvars{}", self.next_synth_id);
         self.next_synth_id += 1;
         let storage =
@@ -8099,7 +8113,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         });
         cold.eval_vars = Some(binding);
         self.active_withs += 1;
-        true
     }
 
     /// Stores the arguments object of the current function in `storage`.
@@ -8633,6 +8646,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_async = is_async;
         self.capture_derived_ctor_this();
+        let outer_withs = self.active_withs;
         let has_eval_vars = self.declare_eval_var_object(fn_node);
 
         self.bind_formal_params_with_eval_vars(has_eval_vars, items, rest)?;
@@ -8642,7 +8656,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.cur_mut().emit(Instr::Return { val: dst });
 
         if has_eval_vars {
-            self.active_withs -= 1;
+            self.active_withs = outer_withs;
         }
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
@@ -8652,9 +8666,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Binds the formal parameters `items` and `rest`. With parameter expressions and a
     /// variable object for eval code (`has_eval_vars`), the declarations of the body are in an
     /// environment that is separate from the parameters (ECMA-262
-    /// FunctionDeclarationInstantiation step 28). The variable object belongs to that
-    /// environment: functions in the parameter list do not see it, and the parameter bindings
-    /// are not the ones that the `var` declarations of eval code reuse.
+    /// FunctionDeclarationInstantiation step 28). The variable object that exists while the
+    /// parameters are bound holds the variables that eval code in the parameter list declares:
+    /// the parameters and the later initializers see them, and the parameter bindings hide
+    /// them. The body gets a second variable object, which hides the parameter bindings. Eval
+    /// code in the body declares its variables there, so the functions in the parameter list
+    /// do not see them, and the parameter bindings are not the ones that its `var`
+    /// declarations reuse.
     fn bind_formal_params_with_eval_vars(
         &mut self,
         has_eval_vars: bool,
@@ -8664,14 +8682,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !has_eval_vars || !self.has_param_expressions(items, rest) {
             return self.bind_formal_params(items, rest);
         }
-        let var_scope = self.cur_mut().cold_mut().with_scopes.pop();
-        self.active_withs -= 1;
         let res = self.bind_formal_params(items, rest);
         let count = self.cur().locals.len();
-        let cold = self.cur_mut().cold_mut();
-        cold.with_scopes.extend(var_scope);
-        cold.param_env_locals = Some(count);
-        self.active_withs += 1;
+        self.cur_mut().cold_mut().param_env_locals = Some(count);
+        self.push_eval_var_object();
         res
     }
 
