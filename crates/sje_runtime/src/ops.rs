@@ -778,10 +778,10 @@ impl Heap {
         }
         if let Some(n) = val.as_i32() {
             let mut buf = [0u8; 12];
-            return self.intern(sje_value::format_i32_buf(n, &mut buf));
+            return self.intern_weak(sje_value::format_i32_buf(n, &mut buf));
         }
         let s = self.value_to_string(val);
-        self.intern(&s)
+        self.intern_weak(&s)
     }
 
     /// Evaluates ECMAScript `ToString` as a `JsValue` string handle.
@@ -1835,7 +1835,7 @@ impl Heap {
                 let len = self.get_property_invoker(invoker, src_val, self.well_known.length)?;
                 let len = self.to_number(len) as usize;
                 (0..len)
-                    .map(|i| PropKey::Str(self.intern(&i.to_string())))
+                    .map(|i| PropKey::Str(self.intern_weak(&i.to_string())))
                     .collect()
             } else {
                 self.own_property_keys_val(invoker, src_val)?

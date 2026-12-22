@@ -13042,6 +13042,87 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         assert_eq!(out, "true");
     }
 
+    /// Runs `src` with frequent collections and returns the result and the number of
+    /// shapes that the collections left.
+    fn run_js_live_shapes(src: &str) -> (String, usize) {
+        let module = compile_source(src, "test_shapes.js").unwrap();
+        let mut heap = Heap::new();
+        heap.set_gc_threshold(64);
+        let mut vm = Vm::new(module, &mut heap);
+        let val = vm.run(&mut heap).unwrap();
+        assert!(heap.gc_collections > 0);
+        (heap.value_to_string(val), heap.shapes.live_len())
+    }
+
+    #[test]
+    fn computed_key_shape_gc() {
+        let (out, shapes) = run_js_live_shapes(
+            "for (let i = 0; i < 3000; i++) { const o = {}; o['k' + i] = i; } 'done';",
+        );
+        assert_eq!(out, "done");
+        assert!(shapes < 1000);
+
+        let (out, shapes) = run_js_live_shapes(
+            "let sum = 0; for (let i = 0; i < 3000; i++) sum += JSON.parse('{\"u' + i + '\":' + i + '}')['u' + i]; sum;",
+        );
+        assert_eq!(out, "4498500");
+        assert!(shapes < 1000);
+
+        let (out, _) = run_js_live_shapes(
+            "const live = {}; for (let i = 0; i < 300; i++) live['key' + i] = i; for (let j = 0; j < 2000; j++) { const o = {}; o['t' + j] = j; } Object.keys(live).length + live.key299 + live['key' + 7];",
+        );
+        assert_eq!(out, "606");
+
+        let (out, _) = run_js_live_shapes(
+            "const o = { a: 1, b: 2 }; let seen = ''; for (const k in o) { delete o[k]; for (let j = 0; j < 500; j++) ({})['x' + j] = j; seen += k; } seen;",
+        );
+        assert_eq!(out, "ab");
+
+        let (out, _) = run_js_live_shapes(
+            "const keys = Object.keys(JSON.parse('{\"p1\":1,\"p2\":2}')); for (let j = 0; j < 2000; j++) ({})['y' + j] = j; keys.join();",
+        );
+        assert_eq!(out, "p1,p2");
+    }
+
+    #[test]
+    fn native_host_keeps_computed_keys() {
+        let src = "for (let i = 0; i < 3000; i++) { const o = {}; o['k' + i] = i; } 'done';";
+        let module = compile_source(src, "native_host.js").unwrap();
+        let mut heap = Heap::new();
+        heap.set_gc_threshold(64);
+        let mut vm = Vm::new(module, &mut heap);
+        vm.enter_native_host();
+        vm.run(&mut heap).unwrap();
+        vm.leave_native_host();
+        assert!(heap.gc_collections > 0);
+        assert!(heap.shapes.live_len() > 3000);
+    }
+
+    #[test]
+    fn host_called_builtin_keeps_computed_keys() {
+        use sje_runtime::JsInvoker;
+
+        let src = "globalThis.each = Array.prototype.forEach; globalThis.arr = [1]; globalThis.cb = function () { for (let i = 0; i < 3000; i++) { const o = {}; o['k' + i] = i; } };";
+        let module = compile_source(src, "host_builtin.js").unwrap();
+        let mut heap = Heap::new();
+        let mut vm = Vm::new(module, &mut heap);
+        vm.run(&mut heap).unwrap();
+        let global = JsValue::from_obj_id(heap.global_obj);
+        let global_get = |heap: &mut Heap, name: &str| {
+            let key = heap.intern(name);
+            heap.get_property(global, key).unwrap()
+        };
+        let (each, arr, cb) = (
+            global_get(&mut heap, "each"),
+            global_get(&mut heap, "arr"),
+            global_get(&mut heap, "cb"),
+        );
+        heap.set_gc_threshold(64);
+        vm.invoke(&mut heap, each, arr, &[cb]).unwrap();
+        assert!(heap.gc_collections > 0);
+        assert!(heap.shapes.live_len() > 3000);
+    }
+
     #[test]
     fn coerced_short_string_gc_rooting() {
         let out = run_js_with_gc(

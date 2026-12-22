@@ -313,6 +313,12 @@ const STR_FLAG_ARENA: u32 = 1 << 29;
 /// that other strings may share.
 const STR_FLAG_SHARED: u32 = 1 << 28;
 const STR_CHUNK_MASK: u32 = (1 << 28) - 1;
+/// The garbage collector may free the interned string once nothing uses it. Only an
+/// interned string with neither [`STR_FLAG_ARENA`] nor [`STR_FLAG_SHARED`] carries this
+/// flag, because those two use the low bits for an id.
+const STR_FLAG_WEAK_INTERNED: u32 = 1;
+/// Tag in the [`Heap::intern_map`] value of a weakly interned string.
+const WEAK_INTERN_TAG: u32 = 1 << 31;
 
 /// Heap-allocated JavaScript string with cached ASCII flag.
 ///
@@ -527,6 +533,29 @@ impl JsString {
     #[inline(always)]
     fn set_interned(&mut self) {
         self.meta |= STR_FLAG_INTERNED;
+    }
+
+    /// Returns whether the string is interned only weakly: the garbage collector frees it
+    /// when nothing uses it, unlike a pinned interned string.
+    #[inline(always)]
+    pub(crate) fn is_weak_interned(&self) -> bool {
+        const MASK: u32 =
+            STR_FLAG_INTERNED | STR_FLAG_ARENA | STR_FLAG_SHARED | STR_FLAG_WEAK_INTERNED;
+        self.meta & MASK == STR_FLAG_INTERNED | STR_FLAG_WEAK_INTERNED
+    }
+
+    /// Marks an owned interned string as weakly interned.
+    #[inline(always)]
+    fn set_weak_interned(&mut self) {
+        debug_assert!(self.is_interned() && !self.is_arena() && !self.is_shared());
+        self.meta |= STR_FLAG_WEAK_INTERNED;
+    }
+
+    /// Makes a weakly interned string pinned.
+    #[inline(always)]
+    fn clear_weak_interned(&mut self) {
+        debug_assert!(self.is_weak_interned());
+        self.meta &= !STR_FLAG_WEAK_INTERNED;
     }
 
     #[inline(always)]
@@ -1859,7 +1888,15 @@ pub struct Heap {
     shared_strings: crate::shared_string::SharedStringBufs,
     /// Position tables for the UTF-16 indices of long non-ASCII strings.
     pub(crate) utf16_index: crate::utf16_index::Utf16IndexCache,
+    /// Maps interned text to its string. The `StrId` of a weakly interned string carries
+    /// [`WEAK_INTERN_TAG`].
     intern_map: FxHashMap<String, StrId>,
+    /// Number of weakly interned strings.
+    weak_interned: usize,
+    /// Whether a collection may free weakly interned strings and the shapes that use them.
+    /// Native code that runs JavaScript can hold such a key in a Rust local, so the VM
+    /// turns this off while it runs nested.
+    weak_intern_sweep: bool,
     free_strings: Vec<u32>,
     /// Exact code units for strings with unpaired surrogates. Their UTF-8
     /// view has one replacement character per unpaired unit.
@@ -2217,6 +2254,8 @@ impl Heap {
             shared_strings: crate::shared_string::SharedStringBufs::default(),
             utf16_index: crate::utf16_index::Utf16IndexCache::default(),
             intern_map,
+            weak_interned: 0,
+            weak_intern_sweep: true,
             free_strings: Vec::new(),
             unpaired_strings: FxHashMap::default(),
             interned_unpaired: FxHashMap::default(),
@@ -2413,9 +2452,14 @@ impl Heap {
     }
 
     /// Interns a string slice, returning a pinned `StrId` valid for the lifetime of the heap.
+    ///
+    /// Use [`Self::intern_weak`] for text that a script computes.
     #[inline]
     pub fn intern(&mut self, s: &str) -> StrId {
         if let Some(&id) = self.intern_map.get(s) {
+            if id.0 & WEAK_INTERN_TAG != 0 {
+                return self.pin_weak_interned(s);
+            }
             return id;
         }
         let id = self.alloc_string_raw(JsString::new(s.to_owned(), true));
@@ -2423,7 +2467,48 @@ impl Heap {
         id
     }
 
-    /// Ensures an existing `StrId` is interned, returning the canonical pinned `StrId`.
+    /// Makes the weakly interned string `s` pinned.
+    #[cold]
+    fn pin_weak_interned(&mut self, s: &str) -> StrId {
+        let tagged = self.intern_map.get_mut(s).expect("weakly interned text");
+        let id = StrId(tagged.0 & !WEAK_INTERN_TAG);
+        *tagged = id;
+        self.strings[id.index()]
+            .as_mut()
+            .expect("valid StrId")
+            .clear_weak_interned();
+        self.weak_interned -= 1;
+        self.shapes.clear_weak_key(id);
+        id
+    }
+
+    /// Interns the text of a property key that a script computes, such as a JSON key.
+    ///
+    /// The string stays valid while a live string value, object property or shape uses it.
+    /// Once nothing does, a garbage collection frees it, and so it frees the shapes that
+    /// have it as a key. Native code must not keep the result in a Rust local across a call
+    /// that can run JavaScript.
+    #[inline]
+    pub fn intern_weak(&mut self, s: &str) -> StrId {
+        if let Some(&id) = self.intern_map.get(s) {
+            return StrId(id.0 & !WEAK_INTERN_TAG);
+        }
+        let mut js_str = JsString::new(s.to_owned(), true);
+        js_str.set_weak_interned();
+        let id = self.alloc_string_raw(js_str);
+        self.register_weak_interned(s.to_owned(), id);
+        id
+    }
+
+    fn register_weak_interned(&mut self, text: String, id: StrId) {
+        assert!(id.0 & WEAK_INTERN_TAG == 0, "string ids exhausted");
+        self.intern_map.insert(text, StrId(id.0 | WEAK_INTERN_TAG));
+        self.weak_interned += 1;
+        self.shapes.set_weak_key(id);
+    }
+
+    /// Ensures an existing `StrId` is interned, returning the canonical `StrId`. A string
+    /// that this call interns is weakly interned; see [`Self::intern_weak`].
     #[inline]
     pub fn intern_str_id(&mut self, sid: StrId) -> StrId {
         let s = self.get_string(sid);
@@ -2445,7 +2530,7 @@ impl Heap {
             return id;
         }
         if let Some(&id) = self.intern_map.get(s.as_str()) {
-            return id;
+            return StrId(id.0 & !WEAK_INTERN_TAG);
         }
         let key = s.as_str().to_owned();
         let is_ascii = s.is_ascii();
@@ -2456,7 +2541,7 @@ impl Heap {
             self.strings[sid.index()] = Some(owned);
             self.string_arena.release_string_live(chunk_id, len);
         } else if s.is_shared() {
-            // An interned string lives as long as the heap, so it must not pin a buffer.
+            // An interned string must not pin a shared buffer.
             let buf_id = s.shared_id();
             let owned = JsString::from_owned_with_ascii(key.clone(), is_ascii, true);
             self.strings[sid.index()] = Some(owned);
@@ -2467,8 +2552,19 @@ impl Heap {
                 .expect("valid StrId")
                 .set_interned();
         }
-        self.intern_map.insert(key, sid);
+        self.strings[sid.index()]
+            .as_mut()
+            .expect("valid StrId")
+            .set_weak_interned();
+        self.register_weak_interned(key, sid);
         sid
+    }
+
+    /// Sets whether a garbage collection may free weakly interned strings and the shapes
+    /// that use them. The VM clears it while native code that holds keys in Rust locals
+    /// can run.
+    pub fn set_weak_intern_sweep(&mut self, allowed: bool) {
+        self.weak_intern_sweep = allowed;
     }
 
     /// Returns the exact UTF-16 units when a string has unpaired surrogates.
@@ -6650,7 +6746,7 @@ impl Heap {
             if let Some(desc) = sym.description
                 && self.strings[desc.index()]
                     .as_ref()
-                    .is_some_and(|s| !s.is_interned())
+                    .is_some_and(|s| !s.is_interned() || s.is_weak_interned())
             {
                 marked.strs.insert(desc.0);
             }
@@ -7117,6 +7213,10 @@ impl Heap {
 
         let mut freed = 0usize;
 
+        let sweep_weak =
+            self.weak_intern_sweep && (self.weak_interned > 0 || self.shapes.has_collectible());
+        let mut used_shapes: Vec<u32> = Vec::new();
+        let mut seen_shapes = IdSet::default();
         for (i, slot) in self.objects.iter_mut().enumerate() {
             if slot.is_some() && !marked.objs.contains(&(i as u32)) {
                 if let Some(obj) = slot.take()
@@ -7127,6 +7227,11 @@ impl Heap {
                 self.fast_objects[i] = FastObjectView::default();
                 self.free_objects.push(i as u32);
                 freed += 1;
+            } else if sweep_weak
+                && let Some(obj) = slot
+                && seen_shapes.insert(obj.shape_id)
+            {
+                used_shapes.push(obj.shape_id);
             }
         }
         for (i, slot) in self.arrays.iter_mut().enumerate() {
@@ -7173,13 +7278,25 @@ impl Heap {
                 freed += 1;
             }
         }
+        if sweep_weak {
+            // A live shape keeps its keys alive; a shape that no live object uses is freed.
+            let strs = &mut marked.strs;
+            self.shapes.collect(&used_shapes, |key| {
+                strs.insert(key.0);
+            });
+        }
         self.string_arena.flush_current();
         let mut had_arena_frees = false;
         for (i, slot) in self.strings.iter_mut().enumerate() {
             if let Some(s) = slot
-                && !s.is_interned()
+                && (!s.is_interned() || (sweep_weak && s.is_weak_interned()))
                 && !marked.strs.contains(&(i as u32))
             {
+                if s.is_interned() {
+                    self.intern_map.remove(s.as_str());
+                    self.weak_interned -= 1;
+                    self.shapes.clear_weak_key(StrId(i as u32));
+                }
                 if s.is_arena() {
                     self.string_arena
                         .release_string_flushed(s.chunk_id(), s.len());
