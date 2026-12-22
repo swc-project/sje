@@ -767,6 +767,46 @@ mod tests {
     }
 
     #[test]
+    fn numeric_arithmetic() {
+        fn eval(expr: &str, args: &str) -> String {
+            run_js(&format!("function f(a, b) {{ return {expr}; }}\nf({args})"))
+        }
+
+        let result = eval("a + b", "1.5, -0.25");
+        assert_eq!(result, "1.25");
+
+        let result = eval("a - b", "1.5, -0.25");
+        assert_eq!(result, "1.75");
+
+        let result = eval("a + b", "1, 0.5");
+        assert_eq!(result, "1.5");
+
+        let result = eval("a * b", "1.5, -0.5");
+        assert_eq!(result, "-0.75");
+
+        let result = eval("Object.is(a * b, -0)", "-0, 0.5");
+        assert_eq!(result, "true");
+
+        let result = eval("Number.isNaN(a * b)", "Infinity, -0");
+        assert_eq!(result, "true");
+
+        let result = eval("a * b", "3, 0.5");
+        assert_eq!(result, "1.5");
+
+        let result = eval("a * b", "'4', 0.5");
+        assert_eq!(result, "2");
+
+        let result = eval("a + b", "2147483647, 1");
+        assert_eq!(result, "2147483648");
+
+        let result = eval("a - b", "-2147483648, 1");
+        assert_eq!(result, "-2147483649");
+
+        let result = eval("a + b", "'x', 0.5");
+        assert_eq!(result, "x0.5");
+    }
+
+    #[test]
     fn register_lifetimes() {
         let out = run_js("function f(x) { const k = 5; const y = x + k; return y + k; } f(1)");
         assert_eq!(out, "11");
