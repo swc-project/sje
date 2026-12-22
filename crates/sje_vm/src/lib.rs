@@ -1168,6 +1168,100 @@ mod tests {
     }
 
     #[test]
+    fn accessor_fields() {
+        let result = run_js("class A { accessor x = 1; }\nconst o = new A(); o.x = 2; o.x;");
+        assert_eq!(result, "2");
+
+        let result =
+            run_js("class A { accessor x = 1; }\nObject.getOwnPropertyNames(new A()).length;");
+        assert_eq!(result, "0");
+
+        let result = run_js(
+            "class A { accessor x = 1; }\nconst d = Object.getOwnPropertyDescriptor(A.prototype, 'x'); [d.get.name, d.set.name, d.enumerable, d.configurable].join();",
+        );
+        assert_eq!(result, "get x,set x,false,true");
+
+        let result = run_js("class A { static accessor x = 3; }\nA.x;");
+        assert_eq!(result, "3");
+
+        let result = run_js("const k = 'kk'; class A { accessor [k] = 4; }\nnew A().kk;");
+        assert_eq!(result, "4");
+
+        let result = run_js(
+            "class A { accessor x = 1; }\nconst o = new A(); const p = new A(); o.x = 5; p.x;",
+        );
+        assert_eq!(result, "1");
+
+        let result = run_js_err_name(
+            "class A { accessor x = 1; }\nObject.getOwnPropertyDescriptor(A.prototype, 'x').get.call({});",
+        );
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
+    fn accessor_decorators() {
+        let result = run_js(
+            "function d(v, x) { console.log(x.kind, x.name, x.static, typeof v.get, typeof v.set); } class A { @d accessor y = 1; @d static accessor z = 2; }",
+        );
+        assert_eq!(
+            result,
+            "accessor z true function function\naccessor y false function function"
+        );
+
+        let result = run_js(
+            "function d(v) { return { get() { return v.get.call(this) * 2; } }; } class A { @d accessor y = 3; }\nnew A().y;",
+        );
+        assert_eq!(result, "6");
+
+        let result = run_js(
+            "function d(v) { return { set(x) { v.set.call(this, x + 1); } }; } class A { @d accessor y = 3; }\nconst o = new A(); o.y = 5; o.y;",
+        );
+        assert_eq!(result, "6");
+
+        let result = run_js(
+            "function d(v) { return { init(x) { return x + 10; } }; } class A { @d accessor y = 3; @d static accessor z = 4; }\nnew A().y + A.z;",
+        );
+        assert_eq!(result, "27");
+
+        let result = run_js(
+            "function d(n) { return () => ({ init(x) { console.log('init' + n); return x; } }); } class A { @d(1) @d(2) accessor y = 1; }\nnew A();",
+        );
+        assert_eq!(result, "init1\ninit2");
+
+        let result = run_js(
+            "const l = []; function d(v, x) { x.addInitializer(function () { l.push(this instanceof A); }); } class A { @d accessor y = 1; }\nnew A(); l.join();",
+        );
+        assert_eq!(result, "true");
+
+        let result = run_js(
+            "let a; function d(v, x) { a = x.access; } class A { @d accessor y = 1; }\nconst o = new A(); a.set(o, 7); [a.has(o), a.get(o), o.y].join();",
+        );
+        assert_eq!(result, "true,7,7");
+
+        let result = run_js(
+            "function d(v, x) { console.log(x.name); } class A { @d accessor y = 1; @d get g() { return 1; } @d static m() {} @d f = 1; }",
+        );
+        assert_eq!(result, "m\ny\ng\nf");
+
+        let result = run_js(
+            "function d(_, x) { console.log(x.name); } class A { @d accessor x; @d m() {} }",
+        );
+        assert_eq!(result, "x\nm");
+
+        let result = run_js(
+            "function d(_, x) { console.log(x.name); } class A { @d f = 1; @d accessor x; @d static accessor s; @d m() {} }",
+        );
+        assert_eq!(result, "s\nx\nm\nf");
+
+        let result = run_js_err_name("function d() { return 1; } class A { @d accessor y = 1; }");
+        assert_eq!(result, "TypeError");
+
+        let result =
+            run_js_err_name("function d() { return { get: 1 }; } class A { @d accessor y = 1; }");
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
     fn decorators_under_gc() {
         let (out, collections) = run_js_gc(
             "function d(v, x) { x.addInitializer(function () {}); return v; } class A { @d m() {} @d f = 1; @d static s() {} @d get g() { return 1; } }\nlet n = 0; for (let i = 0; i < 20; i++) { n += new A().f + A.prototype.g; }\nn;",
@@ -11390,6 +11484,63 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
 
         let out = run_esm("const p = import.defer('./d.mjs'); console.log('sync'); p.then(ns => console.log(ns.x));", &[d]);
         assert_eq!(out, "sync\nd\n1");
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn dynamic_import_options() {
+        let x = ("x.mjs", "console.log('x body'); export default 1;");
+
+        let out = run_esm("import('./x.mjs', 1).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', null).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: 1 }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: { type: 1 } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: { foo: 'bar' } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { with: { type: 'css' } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("let p; try { p = import('./x.mjs', 1); } catch { console.log('thrown'); } console.log(p instanceof Promise);", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./x.mjs', { get with() { console.log('getter'); return {}; } }).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "getter\nx body\n1");
+
+        let out = run_esm("import('./x.mjs', { get with() { throw new RangeError('boom'); } }).catch(e => console.log(e.name));", &[x]);
+        assert_eq!(out, "RangeError");
+
+        let out = run_esm("import('./x.mjs', { with: { type: 'css', get extra() { throw new RangeError('boom'); } } }).catch(e => console.log(e.name));", &[x]);
+        assert_eq!(out, "RangeError");
+
+        let out = run_esm("import('./x.mjs', { with: { foo: 'bar', get extra() { console.log('getter'); return 1; } } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "getter\ntrue");
+
+        let out = run_esm("import('./x.mjs').then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import('./x.mjs', undefined).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import('./x.mjs', { foo: 1 }).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import('./x.mjs', { with: {} }).then(ns => console.log(ns.default));", &[x]);
+        assert_eq!(out, "x body\n1");
+
+        let out = run_esm("import.defer('./x.mjs', { with: { foo: 'bar' } }).catch(e => console.log(e instanceof TypeError));", &[x]);
+        assert_eq!(out, "true");
+
+        let out = run_esm("import('./d.json', { with: { type: 'json' } }).then(m => console.log(m.default.a));", &[("d.json", "{\"a\":1}")]);
+        assert_eq!(out, "1");
     }
 
     #[rustfmt::skip]

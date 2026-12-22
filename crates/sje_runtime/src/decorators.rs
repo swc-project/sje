@@ -20,6 +20,7 @@ pub enum DecoratorKind {
     Getter,
     Setter,
     Field,
+    Accessor,
 }
 
 impl DecoratorKind {
@@ -31,6 +32,7 @@ impl DecoratorKind {
             Self::Getter => "getter",
             Self::Setter => "setter",
             Self::Field => "field",
+            Self::Accessor => "accessor",
         }
     }
 }
@@ -103,9 +105,15 @@ impl Heap {
                 self.set_object_prop(key_state, k_key, name);
                 let has_get = matches!(
                     kind,
-                    DecoratorKind::Method | DecoratorKind::Getter | DecoratorKind::Field
+                    DecoratorKind::Method
+                        | DecoratorKind::Getter
+                        | DecoratorKind::Field
+                        | DecoratorKind::Accessor
                 );
-                let has_set = matches!(kind, DecoratorKind::Setter | DecoratorKind::Field);
+                let has_set = matches!(
+                    kind,
+                    DecoratorKind::Setter | DecoratorKind::Field | DecoratorKind::Accessor
+                );
                 self.define_context_fn(invoker, access_val, "has", access_has, key_state, 1)?;
                 if has_get {
                     self.define_context_fn(invoker, access_val, "get", access_get, key_state, 1)?;
@@ -350,6 +358,10 @@ mod tests {
         assert!(access.is_object_like());
         assert!(prop(&mut heap, access, "get").is_object_like());
         assert!(prop(&mut heap, access, "set").is_undefined());
+        let ctx = context(&mut heap, DecoratorKind::Accessor);
+        let access = prop(&mut heap, ctx, "access");
+        assert!(prop(&mut heap, access, "get").is_object_like());
+        assert!(prop(&mut heap, access, "set").is_object_like());
         let ctx = context(&mut heap, DecoratorKind::Class);
         assert!(prop(&mut heap, ctx, "access").is_undefined());
     }
