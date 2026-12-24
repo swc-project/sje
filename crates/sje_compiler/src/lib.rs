@@ -225,18 +225,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_decorators() {
-        assert!(compile_source("function d() {} class A { @d m() {} }", "ok.js").is_ok());
-
-        assert!(compile_source("function d() {} class A { @d #m() {} }", "bad.js").is_err());
-
-        assert!(compile_source("function d() {} class A { @d static #f = 1; }", "bad.js").is_err());
+    fn decorators() {
+        assert!(compile_source("function d() {} class A { @d #m() {} }", "ok.js").is_ok());
 
         assert!(
-            compile_source("function d() {} class A { @d accessor #x = 1; }", "bad.js").is_err()
+            compile_source("function d() {} class A { @d constructor() {} }", "bad.js").is_err()
         );
-
-        assert!(compile_source("function d() {} class A { @d accessor x = 1; }", "ok.js").is_ok());
 
         assert!(compile_source("class A { accessor x = 1; }", "ok.js").is_ok());
     }

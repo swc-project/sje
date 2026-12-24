@@ -79,6 +79,46 @@ enum ClassMember<B> {
     Accessor(PropertyDefinition<B>),
 }
 
+/// What the context object of a decorator describes.
+#[derive(Clone, Copy)]
+struct DecoratorTarget {
+    /// A `DECORATOR_KIND_*` constant, optionally combined with `DECORATOR_FLAG_STATIC`.
+    kind: u16,
+    /// The register of the `name` property.
+    name_reg: u16,
+    /// The register of the array that `addInitializer` appends to.
+    inits_reg: u16,
+    /// The functions of the `access` property when the element is private.
+    private_access: Option<PrivateAccess>,
+}
+
+/// The function prototypes of the `access` object for a private class element. They use the
+/// private name, which the runtime cannot look up by a property key.
+#[derive(Clone, Copy)]
+struct PrivateAccess {
+    has: u32,
+    get: Option<u32>,
+    set: Option<u32>,
+}
+
+/// A function that the field initializer installs as a private method or as one half of a
+/// private accessor of the new instance.
+struct InstancePrivateFn<'a> {
+    elem_idx: usize,
+    name: &'a str,
+    /// The synthetic binding that holds the function.
+    var: String,
+    /// The `Instr::DefinePrivate` kind.
+    kind: u8,
+}
+
+/// The `Instr::DefinePrivate` kind of a private method.
+const PRIVATE_KIND_METHOD: u8 = 1;
+/// The `Instr::DefinePrivate` kind of a private getter.
+const PRIVATE_KIND_GET: u8 = 2;
+/// The `Instr::DefinePrivate` kind of a private setter.
+const PRIVATE_KIND_SET: u8 = 3;
+
 /// Internal compilation failure inside `ModuleCompiler`.
 ///
 /// Boxing `CompileError` keeps `Result<T, CompileFailure>` to 16 bytes so hot
@@ -2476,9 +2516,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Returns the `Instr::DefinePrivate` kind of the private method or accessor `md`.
     fn private_method_kind(&self, md: MethodDefinition<B>) -> u8 {
         match md.kind(self.ast) {
-            MethodDefinitionKind::Get => 2,
-            MethodDefinitionKind::Set => 3,
-            _ => 1,
+            MethodDefinitionKind::Get => PRIVATE_KIND_GET,
+            MethodDefinitionKind::Set => PRIVATE_KIND_SET,
+            _ => PRIVATE_KIND_METHOD,
         }
     }
 
@@ -9275,7 +9315,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     !md.computed(self.ast) && self.private_key_name(md.key(self.ast)).is_some()
                 }
                 ClassElementData::PropertyDefinition(pd) => {
-                    self.is_public_accessor(pd)
+                    self.has_accessor_slot(pd)
                         || !pd.computed(self.ast)
                             && self.private_key_name(pd.key(self.ast)).is_some()
                 }
@@ -9337,7 +9377,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             for (elem_idx, id) in elements.iter().enumerate() {
                 let elem = self.ast.get_node_in_sub_range(id);
                 if let ClassElementData::PropertyDefinition(pd) = self.ast.class_element_data(elem)
-                    && self.is_public_accessor(pd)
+                    && self.has_accessor_slot(pd)
                 {
                     let slot = self.next_private_slot;
                     self.next_private_slot += 1;
@@ -9528,7 +9568,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else if !md.computed(self.ast)
                         && self.private_key_name(md.key(self.ast)).is_some()
                     {
-                        instance_private_methods.push(md);
+                        instance_private_methods.push((elem_idx, md));
                     } else {
                         instance_methods.push((elem_idx, md));
                     }
@@ -9624,17 +9664,33 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // The class evaluation creates each instance private method or accessor function
         // once, and every instance shares it (ECMA-262 ClassDefinitionEvaluation). The
         // functions live in synthetic bindings that the field initializer captures.
-        let instance_private_method_vars: Vec<String> = instance_private_methods
-            .iter()
-            .map(|_| {
-                let synth_id = self.next_synth_id;
-                self.next_synth_id += 1;
-                let var = format!("<priv_method:{synth_id}>");
-                self.cur_mut()
-                    .declare_local_with_const(Cow::Owned(var.clone()), true, true);
-                var
-            })
-            .collect();
+        // The getter and the setter of a decorated private `accessor` field follow them.
+        let mut instance_private_fns: Vec<InstancePrivateFn<'a>> = Vec::new();
+        for &(elem_idx, md) in &instance_private_methods {
+            instance_private_fns.push(InstancePrivateFn {
+                elem_idx,
+                name: self.private_key_name(md.key(self.ast)).unwrap(),
+                var: self.declare_synth_cell("priv_method"),
+                kind: self.private_method_kind(md),
+            });
+        }
+        for &(elem_idx, pd) in &instance_fields {
+            if accessor_storage.contains_key(&elem_idx)
+                && !pd.computed(self.ast)
+                && let Some(name) = self.private_key_name(pd.key(self.ast))
+            {
+                for kind in [PRIVATE_KIND_GET, PRIVATE_KIND_SET] {
+                    let var = self.declare_synth_cell("priv_accessor");
+                    self.create_synth_cell(&var);
+                    instance_private_fns.push(InstancePrivateFn {
+                        elem_idx,
+                        name,
+                        var,
+                        kind,
+                    });
+                }
+            }
+        }
 
         // Compile instance field + private method initializer function if needed.
         let field_init_proto_id = if !instance_fields.is_empty()
@@ -9650,14 +9706,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
 
             // Install instance private methods & accessors first.
-            for (md, var) in instance_private_methods
-                .iter()
-                .zip(&instance_private_method_vars)
-            {
-                let pname = self.private_key_name(md.key(self.ast)).unwrap();
+            for private_fn in &instance_private_fns {
                 let mreg = self.cur_mut().alloc_reg();
-                self.emit_load_lexical_var(mreg, var);
-                self.emit_define_private(this_reg, pname, mreg, self.private_method_kind(*md));
+                self.emit_load_lexical_var(mreg, &private_fn.var);
+                self.emit_define_private(this_reg, private_fn.name, mreg, private_fn.kind);
             }
 
             // The initializers that instance method decorators add run before the fields.
@@ -9754,10 +9806,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             home: proto_reg,
         });
 
-        for (md, var) in instance_private_methods
-            .iter()
-            .zip(&instance_private_method_vars)
-        {
+        for ((_, md), private_fn) in instance_private_methods.iter().zip(&instance_private_fns) {
             let mname = self.method_fn_name(*md);
             let mproto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
             self.functions[mproto as usize].is_method = true;
@@ -9771,12 +9820,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 func: fn_reg,
                 home: proto_reg,
             });
-            let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
-                unreachable!("private method binding is a local cell")
-            };
-            self.cur_mut().emit(Instr::ReboxLocalCell { slot });
-            self.cur_mut()
-                .emit(Instr::SetLocalCell { slot, src: fn_reg });
+            self.create_synth_cell(&private_fn.var);
+            self.store_synth_cell(&private_fn.var, fn_reg);
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
@@ -9824,6 +9869,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .into_iter()
                 .map(|(elem_idx, md)| (elem_idx, ClassMember::Method(md, true))),
         );
+        members.extend(
+            instance_private_methods
+                .into_iter()
+                .filter(|(elem_idx, _)| element_dec_regs.contains_key(elem_idx))
+                .map(|(elem_idx, md)| (elem_idx, ClassMember::Method(md, false))),
+        );
         for (elem_idx, id) in elements.iter().enumerate() {
             let elem = self.ast.get_node_in_sub_range(id);
             if let ClassElementData::PropertyDefinition(pd) = self.ast.class_element_data(elem) {
@@ -9845,8 +9896,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             {
                 let fn_reg = self.cur_mut().alloc_reg();
                 let keep = self.cur().next_reg;
-                let computed_key = computed_method_keys.get(&elem_idx).copied();
-                self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                let private_fn = instance_private_fns
+                    .iter()
+                    .find(|private_fn| private_fn.elem_idx == elem_idx);
+                if let Some(private_fn) = private_fn {
+                    self.emit_load_lexical_var(fn_reg, &private_fn.var);
+                } else {
+                    let computed_key = computed_method_keys.get(&elem_idx).copied();
+                    self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                }
                 self.cur_mut().next_reg = keep;
                 decorated_fn_regs.insert(elem_idx, fn_reg);
             }
@@ -9898,9 +9956,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             self.emit_load_lexical_var(inits_reg, var);
                             inits_reg
                         };
-                        self.emit_apply_decorators(
-                            dec_regs, kind, fn_reg, name_reg, inits_reg, None,
-                        );
+                        let target = DecoratorTarget {
+                            kind,
+                            name_reg,
+                            inits_reg,
+                            private_access: self.compile_private_access(
+                                md.key(self.ast),
+                                md.computed(self.ast),
+                                kind,
+                            )?,
+                        };
+                        self.emit_apply_decorators(dec_regs, target, fn_reg, None);
                         self.cur_mut().next_reg = members_base;
                     }
                     ClassMember::DecoratedField(pd)
@@ -9932,7 +9998,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
-        // Define the methods and getters/setters in source order.
+        // The field initializer installs the private functions that the decorators returned.
+        for private_fn in &instance_private_fns {
+            let elem_idx = &private_fn.elem_idx;
+            if let Some(&fn_reg) = decorated_fn_regs.get(elem_idx) {
+                self.store_synth_cell(&private_fn.var, fn_reg);
+            } else if let Some(&(get_reg, set_reg)) = decorated_accessor_regs.get(elem_idx) {
+                let is_getter = private_fn.kind == PRIVATE_KIND_GET;
+                self.store_synth_cell(&private_fn.var, if is_getter { get_reg } else { set_reg });
+            }
+        }
+
+        // Define the methods and getters/setters in source order. The field initializer
+        // defines the private ones of an instance.
         for &(elem_idx, ref member) in &members {
             if let ClassMember::Accessor(pd) = *member {
                 let (get_reg, set_reg) = match decorated_accessor_regs.get(&elem_idx) {
@@ -9952,6 +10030,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 } else {
                     proto_reg
                 };
+                if !pd.computed(self.ast)
+                    && let Some(pname) = self.private_key_name(pd.key(self.ast))
+                {
+                    if pd.r#static(self.ast) {
+                        self.emit_define_private(dst, pname, get_reg, PRIVATE_KIND_GET);
+                        self.emit_define_private(dst, pname, set_reg, PRIVATE_KIND_SET);
+                    }
+                    self.cur_mut().next_reg = members_base;
+                    continue;
+                }
                 let key_reg = self.emit_field_key(pd, computed_field_keys.get(&elem_idx))?;
                 for (func, kind) in [(get_reg, METHOD_KIND_GET), (set_reg, METHOD_KIND_SET)] {
                     self.cur_mut().emit(Instr::DefineMethod {
@@ -9977,11 +10065,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     fn_reg
                 }
             };
-            if is_static
-                && !md.computed(self.ast)
+            if !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
             {
-                self.emit_define_private(dst, pname, fn_reg, self.private_method_kind(md));
+                if is_static {
+                    self.emit_define_private(dst, pname, fn_reg, self.private_method_kind(md));
+                }
             } else {
                 self.emit_install_class_method(home, fn_reg, md, computed_key)?;
             }
@@ -10019,14 +10108,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
             }
             let inits_reg = class_inits_reg.expect("a decorated class has an initializer list");
-            self.emit_apply_decorators(
-                &class_dec_regs,
-                DECORATOR_KIND_CLASS,
-                dst,
+            let target = DecoratorTarget {
+                kind: DECORATOR_KIND_CLASS,
                 name_reg,
                 inits_reg,
-                None,
-            );
+                private_access: None,
+            };
+            self.emit_apply_decorators(&class_dec_regs, target, dst, None);
             self.cur_mut().next_reg = proto_reg + 1;
             if let Some(binding) = inner_binding {
                 self.emit_store_storage(binding, dst);
@@ -10220,31 +10308,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         )
     }
 
-    /// Rejects the decorated class elements that the compiler cannot decorate yet, so that
-    /// no decorator is ignored silently.
+    /// Rejects decorators on a constructor, which are an early error.
     fn check_decorated_elements(&self, cls: Class<B>) -> CompileResult {
         for id in cls.body(self.ast).body(self.ast).iter() {
             let elem = self.ast.get_node_in_sub_range(id);
-            if self.element_decorators(elem).is_none() {
-                continue;
-            }
-            let (key, computed) = match self.ast.class_element_data(elem) {
-                ClassElementData::MethodDefinition(md) => {
-                    if md.kind(self.ast) == MethodDefinitionKind::Constructor {
-                        return Err(CompileFailure::error(
-                            "Decorators cannot decorate a constructor",
-                        ));
-                    }
-                    (md.key(self.ast), md.computed(self.ast))
-                }
-                ClassElementData::PropertyDefinition(pd) => {
-                    (pd.key(self.ast), pd.computed(self.ast))
-                }
-                _ => continue,
-            };
-            if !computed && self.private_key_name(key).is_some() {
+            if let ClassElementData::MethodDefinition(md) = self.ast.class_element_data(elem)
+                && md.kind(self.ast) == MethodDefinitionKind::Constructor
+                && !md.decorators(self.ast).is_empty()
+            {
                 return Err(CompileFailure::error(
-                    "Decorators on private class elements are not supported",
+                    "Decorators cannot decorate a constructor",
                 ));
             }
         }
@@ -10301,9 +10374,124 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(reg);
         }
         let reg = self.cur_mut().alloc_reg();
-        self.compile_property_key_expr(key, reg)?;
-        self.cur_mut().emit(Instr::ToPropKey { dst: reg, src: reg });
+        self.compile_element_key_into(key, reg)?;
         Ok(reg)
+    }
+
+    /// Evaluates the key of a class element to a property key in `dst`. The key of a private
+    /// element is its description, such as `"#x"`.
+    fn compile_element_key_into(&mut self, key: PropertyKey<B>, dst: u16) -> CompileResult {
+        if let Some(pname) = self.private_key_name(key) {
+            let sid = self.intern_cow(Cow::Owned(format!("#{pname}")));
+            let idx = self.add_const(ConstValue::Str(sid));
+            self.cur_mut().emit(Instr::LoadConst { dst, idx });
+            return Ok(());
+        }
+        self.compile_property_key_expr(key, dst)?;
+        self.cur_mut().emit(Instr::ToPropKey { dst, src: dst });
+        Ok(())
+    }
+
+    /// Compiles the functions of the `access` object for the decorators of the element `key`,
+    /// or returns `None` when the element is not private. `kind` is the kind of its
+    /// decorators.
+    fn compile_private_access(
+        &mut self,
+        key: PropertyKey<B>,
+        computed: bool,
+        kind: u16,
+    ) -> CompileResult<Option<PrivateAccess>> {
+        let Some(pname) = self.private_key_name(key).filter(|_| !computed) else {
+            return Ok(None);
+        };
+        let kind = kind & !DECORATOR_FLAG_STATIC;
+        let has = self.begin_private_access_fn("has", 1);
+        let result = self.cur_mut().alloc_reg();
+        self.emit_has_private(result, 0, pname)?;
+        self.end_private_access_fn(has, result);
+        let get = if kind == DECORATOR_KIND_SETTER {
+            None
+        } else {
+            let get = self.begin_private_access_fn("get", 1);
+            let result = self.cur_mut().alloc_reg();
+            self.emit_get_private(result, 0, pname)?;
+            self.end_private_access_fn(get, result);
+            Some(get)
+        };
+        let set = if matches!(kind, DECORATOR_KIND_METHOD | DECORATOR_KIND_GETTER) {
+            None
+        } else {
+            let set = self.begin_private_access_fn("set", 2);
+            self.emit_set_private(0, pname, 1)?;
+            let result = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: result });
+            self.end_private_access_fn(set, result);
+            Some(set)
+        };
+        Ok(Some(PrivateAccess { has, get, set }))
+    }
+
+    fn begin_private_access_fn(&mut self, name: &'a str, arity: u16) -> u32 {
+        let proto_id = self.reserve_proto();
+        let name = self.intern_str(name);
+        self.push_builder(name, arity, false, false, false);
+        proto_id
+    }
+
+    fn end_private_access_fn(&mut self, proto_id: u32, result: u16) {
+        self.cur_mut().emit(Instr::Return { val: result });
+        let mut proto = self.pop_builder();
+        proto.is_method = true;
+        self.functions[proto_id as usize] = proto;
+    }
+
+    /// Creates in `ctx` the context object that a decorator of `target` receives.
+    fn emit_new_decorator_context(&mut self, ctx: u16, target: DecoratorTarget) {
+        self.cur_mut().emit(Instr::NewDecoratorContext {
+            dst: ctx,
+            name: target.name_reg,
+            inits: target.inits_reg,
+            kind: target.kind,
+        });
+        let Some(PrivateAccess { has, get, set }) = target.private_access else {
+            return;
+        };
+        // The instruction describes a public element. Replace the two properties that differ.
+        let save = self.cur().next_reg;
+        let access = self.cur_mut().alloc_reg();
+        let value = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::NewObject {
+            dst: access,
+            cap: 3,
+        });
+        for (name, proto_id) in [("has", Some(has)), ("get", get), ("set", set)] {
+            if let Some(proto_id) = proto_id {
+                self.cur_mut().emit(Instr::MakeClosure {
+                    dst: value,
+                    proto_id,
+                });
+                let key = self.intern_str(name);
+                self.cur_mut().emit(Instr::DefineOwnProp {
+                    obj: access,
+                    key,
+                    val: value,
+                });
+            }
+        }
+        let access_key = self.intern_str("access");
+        self.cur_mut().emit(Instr::DefineOwnProp {
+            obj: ctx,
+            key: access_key,
+            val: access,
+        });
+        self.cur_mut().emit(Instr::LoadTrue { dst: value });
+        let private_key = self.intern_str("private");
+        self.cur_mut().emit(Instr::DefineOwnProp {
+            obj: ctx,
+            key: private_key,
+            val: value,
+        });
+        self.cur_mut().next_reg = save;
     }
 
     /// Evaluates the expression of a decorator and returns the registers of the decorator
@@ -10324,27 +10512,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Calls each decorator in `dec_regs` (the registers of a decorator and of its
     /// receiver), last first, with the value in `value_reg` and a
-    /// new context object for an element of `kind`. A function that a decorator returns
+    /// new context object for `target`. A function that a decorator returns
     /// replaces `value_reg`, or is appended to the array in `collect_into`. The decorator
     /// has to return `undefined` or a function.
     fn emit_apply_decorators(
         &mut self,
         dec_regs: &[(u16, u16)],
-        kind: u16,
+        target: DecoratorTarget,
         value_reg: u16,
-        name_reg: u16,
-        inits_reg: u16,
         collect_into: Option<u16>,
     ) {
         for &(dec_reg, dec_this) in dec_regs.iter().rev() {
             let save = self.cur().next_reg;
             let ctx = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::NewDecoratorContext {
-                dst: ctx,
-                name: name_reg,
-                inits: inits_reg,
-                kind,
-            });
+            self.emit_new_decorator_context(ctx, target);
             let args = self.cur_mut().alloc_regs(2);
             self.cur_mut().emit(Instr::Move {
                 dst: args,
@@ -10428,21 +10609,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         match key_var {
             Some(var) => self.emit_load_lexical_var(key_reg, var),
             None => {
-                self.compile_property_key_expr(pd.key(self.ast), key_reg)?;
-                self.cur_mut().emit(Instr::ToPropKey {
-                    dst: key_reg,
-                    src: key_reg,
-                });
+                self.compile_element_key_into(pd.key(self.ast), key_reg)?;
             }
         }
         Ok(key_reg)
     }
 
-    /// Returns whether `pd` is an `accessor` field with a public key. An `accessor` field
-    /// with a private key stays a private field.
-    fn is_public_accessor(&self, pd: PropertyDefinition<B>) -> bool {
+    /// Returns whether `pd` is an `accessor` field that defines a getter and a setter over a
+    /// separate private slot. An `accessor` field with a private key and no decorators stays
+    /// a private field, because no code can observe the difference.
+    fn has_accessor_slot(&self, pd: PropertyDefinition<B>) -> bool {
         pd.accessor(self.ast)
-            && (pd.computed(self.ast) || self.private_key_name(pd.key(self.ast)).is_none())
+            && (pd.computed(self.ast)
+                || self.private_key_name(pd.key(self.ast)).is_none()
+                || !pd.decorators(self.ast).is_empty())
     }
 
     /// Creates in `fn_reg` the getter or setter of the `accessor` field `pd`. The function
@@ -10530,18 +10710,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             } else {
                 0
             };
+        let target = DecoratorTarget {
+            kind,
+            name_reg,
+            inits_reg: extra_inits,
+            private_access: self.compile_private_access(
+                pd.key(self.ast),
+                pd.computed(self.ast),
+                kind,
+            )?,
+        };
         let get_key = self.intern_str("get");
         let set_key = self.intern_str("set");
         let init_key = self.intern_str("init");
         for &(dec_reg, dec_this) in dec_regs.iter().rev() {
             let save = self.cur().next_reg;
             let ctx = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::NewDecoratorContext {
-                dst: ctx,
-                name: name_reg,
-                inits: extra_inits,
-                kind,
-            });
+            self.emit_new_decorator_context(ctx, target);
             let value = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::NewObject { dst: value, cap: 2 });
             self.cur_mut().emit(Instr::DefineOwnProp {
@@ -10649,17 +10834,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         cells: &(String, String),
         key_var: Option<&String>,
     ) -> CompileResult {
-        let name_reg = self.cur_mut().alloc_reg();
-        match key_var {
-            Some(var) => self.emit_load_lexical_var(name_reg, var),
-            None => {
-                self.compile_property_key_expr(pd.key(self.ast), name_reg)?;
-                self.cur_mut().emit(Instr::ToPropKey {
-                    dst: name_reg,
-                    src: name_reg,
-                });
-            }
-        }
+        let name_reg = self.emit_field_key(pd, key_var)?;
         let value_inits = self.emit_new_empty_array();
         self.store_synth_cell(&cells.0, value_inits);
         let extra_inits = self.emit_new_empty_array();
@@ -10672,14 +10847,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             } else {
                 0
             };
-        self.emit_apply_decorators(
-            dec_regs,
+        let target = DecoratorTarget {
             kind,
-            undef,
             name_reg,
-            extra_inits,
-            Some(value_inits),
-        );
+            inits_reg: extra_inits,
+            private_access: self.compile_private_access(
+                pd.key(self.ast),
+                pd.computed(self.ast),
+                kind,
+            )?,
+        };
+        self.emit_apply_decorators(dec_regs, target, undef, Some(value_inits));
         Ok(())
     }
 
