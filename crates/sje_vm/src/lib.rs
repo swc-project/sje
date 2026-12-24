@@ -581,6 +581,79 @@ mod tests {
     }
 
     #[test]
+    fn console_binary_data() {
+        let out = run_js("console.log(new Uint8Array([1, 2, 3]), new Uint8Array(0))");
+        assert_eq!(out, "Uint8Array(3) [ 1, 2, 3 ] Uint8Array(0) []");
+
+        let out = run_js("console.log(new Int8Array([-1]), new Uint8ClampedArray([300]))");
+        assert_eq!(out, "Int8Array(1) [ -1 ] Uint8ClampedArray(1) [ 255 ]");
+
+        let out = run_js("console.log(new Int16Array([-2]), new Uint16Array([65535]))");
+        assert_eq!(out, "Int16Array(1) [ -2 ] Uint16Array(1) [ 65535 ]");
+
+        let out = run_js("console.log(new Int32Array([-3]), new Uint32Array([4294967295]))");
+        assert_eq!(out, "Int32Array(1) [ -3 ] Uint32Array(1) [ 4294967295 ]");
+
+        let out = run_js(
+            "console.log(new Float16Array([0.5]), new Float32Array([1.5, -0]), new Float64Array([NaN]))",
+        );
+        assert_eq!(
+            out,
+            "Float16Array(1) [ 0.5 ] Float32Array(2) [ 1.5, -0 ] Float64Array(1) [ NaN ]"
+        );
+
+        let out = run_js("console.log(new BigInt64Array([-1n]), new BigUint64Array([1n]))");
+        assert_eq!(out, "BigInt64Array(1) [ -1n ] BigUint64Array(1) [ 1n ]");
+
+        let out = run_js("console.log([new Uint8Array([1, 2])], { a: new Uint8Array([1]) })");
+        assert_eq!(out, "[ Uint8Array(2) [ 1, 2 ] ] { a: Uint8Array(1) [ 1 ] }");
+
+        let out = run_js("const t = new Uint8Array(1); t.tag = 'x'; console.log(t)");
+        assert_eq!(out, "Uint8Array(1) [ 0, tag: 'x' ]");
+
+        let out = run_js("console.log(new Uint8Array([1, 2, 3, 4]).subarray(1, 3))");
+        assert_eq!(out, "Uint8Array(2) [ 2, 3 ]");
+
+        let out = run_js("class Sub extends Uint8Array {} console.log(new Sub(1))");
+        assert_eq!(out, "Sub(1) [Uint8Array] [ 0 ]");
+
+        let out = run_js("console.log(Object.setPrototypeOf(new Uint8Array(1), null))");
+        assert_eq!(out, "[Uint8Array(1): null prototype] [ 0 ]");
+
+        let out = run_js("console.log(new Uint8Array([1, 255]).buffer, new ArrayBuffer(0))");
+        assert_eq!(
+            out,
+            "ArrayBuffer { [Uint8Contents]: <01 ff>, [byteLength]: 2 } ArrayBuffer { [Uint8Contents]: <>, [byteLength]: 0 }"
+        );
+
+        let out = run_js("console.log(new SharedArrayBuffer(1))");
+        assert_eq!(
+            out,
+            "SharedArrayBuffer { [Uint8Contents]: <00>, [byteLength]: 1 }"
+        );
+
+        let out = run_js("console.log(new DataView(new ArrayBuffer(2), 1))");
+        assert_eq!(
+            out,
+            "DataView { [byteLength]: 1, [byteOffset]: 1, [buffer]: ArrayBuffer { [Uint8Contents]: <00 00>, [byteLength]: 2 } }"
+        );
+
+        let out = run_js(
+            "const b = new ArrayBuffer(1); const t = new Uint8Array(b); b.transfer(); console.log(b, t)",
+        );
+        assert_eq!(
+            out,
+            "ArrayBuffer { (detached), [byteLength]: 0 } Uint8Array(0) []"
+        );
+
+        let out = run_js("console.log(new Uint8Array(101))");
+        assert!(out.ends_with(" 0, ... 1 more item ]"));
+
+        let out = run_js("console.log(new ArrayBuffer(102))");
+        assert!(out.ends_with(" 00 ... 2 more bytes>, [byteLength]: 102 }"));
+    }
+
+    #[test]
     fn console_error_accessors() {
         let out = run_js(
             "class V extends Error { get name() { return 'V'; } }; console.log(new V('bad'))",
