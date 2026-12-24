@@ -7600,6 +7600,51 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn date_parsing_iso_date_with_zone_name() {
+        let result = run_js("Date.parse('2021-06-15 10:00:00 UTC')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00 GMT')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00.000 ut')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('2021-06-15 UTC')");
+        assert_eq!(result, "1623715200000");
+
+        let result = run_js("Date.parse('2021-06-15 24:00 UTC')");
+        assert_eq!(result, "1623801600000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00 GMT+0900')");
+        assert_eq!(result, "1623718800000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00 GMT-05:00')");
+        assert_eq!(result, "1623769200000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00 +0000 UTC')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00 +0900 UTC')");
+        assert_eq!(result, "1623751200000");
+
+        let result = run_js("Date.parse('2021-06-15T10:00:00 UTC')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2021-13-15 10:00:00 UTC')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2021-06-15 10:00:00 UTC foo')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("Date.parse('2021-06-15 +0900')");
+        assert_eq!(result, "NaN");
+
+        let result = run_js("new Date('2021-06-15 10:00:00 UTC').toISOString()");
+        assert_eq!(result, "2021-06-15T10:00:00.000Z");
+    }
+
+    #[test]
     fn date_parsing_hyphenated_layouts() {
         let result = run_js("Date.parse('15-Jun-2021') === new Date(2021, 5, 15).getTime()");
         assert_eq!(result, "true");
