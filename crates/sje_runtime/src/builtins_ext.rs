@@ -506,7 +506,8 @@ fn legacy_time(s: &str) -> Option<(u32, u32, u32, u32)> {
             }
         },
     };
-    (fields.next().is_none() && hour <= 23 && min <= 59 && sec <= 59)
+    let end_of_day = hour == 24 && min == 0 && sec == 0 && ms == 0;
+    (fields.next().is_none() && (hour <= 23 || end_of_day) && min <= 59 && sec <= 59)
         .then_some((hour, min, sec, ms))
 }
 
@@ -535,11 +536,20 @@ fn split_hyphenated_date(token: &str) -> Vec<&str> {
     if hyphenated_date { fields } else { vec![token] }
 }
 
+/// Returns whether `token` is a hyphenated date that starts with a year, such as `2021-06-15`.
+fn is_year_first_date(token: &str) -> bool {
+    token
+        .split_once('-')
+        .is_some_and(|(year, _)| year.len() >= 4 && ascii_number(year, 6).is_some())
+}
+
 /// Parses the date layouts that ECMA-262 leaves implementation-defined and that other engines
 /// accept: the output of `Date.prototype.toString` and `toUTCString`, month names in either
-/// order (`Jun 15, 2021`, `15 June 2021`), slash dates (`6/15/2021`, `2021/06/15`), an optional
-/// weekday and `(comment)`, a 12-hour clock with `AM`/`PM`, and a `UTC`, `GMT`, `Z`, or numeric
-/// zone (`GMT+0900`, `+02:00`). Without a zone the time is local.
+/// order (`Jun 15, 2021`, `15 June 2021`), slash dates (`6/15/2021`, `2021/06/15`), a
+/// year-first date (`2021-06-15`) that the ISO parser rejects because of the text after it, an
+/// optional weekday and `(comment)`, a 12-hour clock with `AM`/`PM`, and a `UTC`, `GMT`, `Z`, or
+/// numeric zone (`GMT+0900`, `+02:00`). A zone name can follow a numeric
+/// zone, as in `10:00 +0000 UTC`, and then applies instead of it. Without a zone the time is local.
 fn parse_legacy_date_string(s: &str) -> Option<f64> {
     let mut text = String::with_capacity(s.len());
     let mut depth = 0u32;
@@ -565,8 +575,9 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
         .flat_map(split_hyphenated_date);
     for token in tokens {
         let first = token.as_bytes()[0];
-        if token.contains('/') {
-            let mut parts = token.split('/');
+        let slash_date = token.contains('/');
+        if slash_date || is_year_first_date(token) {
+            let mut parts = token.split(if slash_date { '/' } else { '-' });
             let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
             if parts.next().is_some() {
                 return None;
@@ -610,7 +621,7 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
                 }
                 set_once(&mut offset_ms, legacy_offset_ms(rest)?)?;
             } else if matches!(word.as_str(), "z" | "gmt" | "utc" | "ut") {
-                set_once(&mut offset_ms, 0.0)?;
+                offset_ms = Some(0.0);
             } else if matches!(word.as_str(), "am" | "pm") {
                 set_once(&mut pm, word == "pm")?;
             } else if let Some(index) = named(&MONTH_FULL_NAMES) {
@@ -628,6 +639,8 @@ fn parse_legacy_date_string(s: &str) -> Option<f64> {
             {
                 set_once(&mut year, -i64::from(ascii_number(digits, 6)?))?;
             } else {
+                // A bare offset belongs to a clock; `2021-06-15 +0900` is not a date.
+                time?;
                 set_once(&mut offset_ms, legacy_offset_ms(token)?)?;
             }
         } else if token.len() >= 3 || day.is_some() {
