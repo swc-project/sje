@@ -3502,7 +3502,9 @@ fn match_atom(atom: &CharClassAtom, ch: u32, fold: Fold) -> bool {
         }
         CharClassAtom::Digit(pos) => (ch < 128 && (ch as u8).is_ascii_digit()) == *pos,
         CharClassAtom::Word(pos) => is_word_char(ch, fold) == *pos,
-        CharClassAtom::Space(pos) => char::from_u32(ch).is_some_and(char::is_whitespace) == *pos,
+        CharClassAtom::Space(pos) => {
+            char::from_u32(ch).is_some_and(crate::string_proto::is_js_whitespace) == *pos
+        }
         CharClassAtom::UnicodeProp {
             set,
             negated,

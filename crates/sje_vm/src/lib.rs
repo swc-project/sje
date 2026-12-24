@@ -16449,6 +16449,29 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         let out = run_js("'\\u0085a'.trim().length");
         assert_eq!(out, "2");
 
+        assert_eq!(run_js("parseFloat('\\uFEFF1.5')"), "1.5");
+
+        assert_eq!(run_js("parseFloat('\\u00851.5')"), "NaN");
+
+        assert_eq!(run_js("BigInt('\\uFEFF12\\u3000')"), "12");
+
+        assert_eq!(run_js("BigInt.asIntN(64, '\\uFEFF12')"), "12");
+
+        assert_eq!(run_js("12n == '\\uFEFF12'"), "true");
+
+        assert_eq!(
+            run_js("try { BigInt('\\u008512'); } catch (e) { e.name; }"),
+            "SyntaxError"
+        );
+
+        assert_eq!(run_js("/^\\s+x/.test('\\uFEFFx')"), "true");
+
+        assert_eq!(run_js("/[\\S]/.test('\\uFEFF')"), "false");
+
+        assert_eq!(run_js("/\\s/.test('\\u0085')"), "false");
+
+        assert_eq!(run_js("/\\S/.test('\\u0085')"), "true");
+
         let out = run_js("'ABC'.toLocaleLowerCase()");
         assert_eq!(out, "abc");
 

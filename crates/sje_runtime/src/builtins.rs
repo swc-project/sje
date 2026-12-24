@@ -773,7 +773,9 @@ fn global_parse_float(
 ) -> JsResult<JsValue> {
     let raw =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let s = heap.get_str(raw).trim_start();
+    let s = heap
+        .get_str(raw)
+        .trim_start_matches(crate::string_proto::is_js_whitespace);
     if s.starts_with("Infinity") || s.starts_with("+Infinity") {
         return Ok(JsValue::from_f64(f64::INFINITY));
     }

@@ -3826,7 +3826,7 @@ pub fn parse_js_number_str(raw: &str) -> f64 {
 
 /// Parses a JavaScript string into a `BigInt` per ECMA-262 `StringToBigInt`.
 pub fn parse_js_bigint_str(raw: &str) -> Option<BigInt> {
-    let s = raw.trim();
+    let s = raw.trim_matches(crate::string_proto::is_js_whitespace);
     if s.is_empty() {
         return Some(BigInt::zero());
     }
