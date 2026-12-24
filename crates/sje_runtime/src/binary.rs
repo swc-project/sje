@@ -405,11 +405,8 @@ impl Heap {
             return Ok(BigInt::from(if b { 1 } else { 0 }));
         }
         if let Some(sid) = prim.as_str_id() {
-            let s = self.get_str(sid).trim().to_owned();
-            if s.is_empty() {
-                return Ok(BigInt::from(0));
-            }
-            return crate::ops::parse_js_bigint_str(&s)
+            let s = self.get_str(sid);
+            return crate::ops::parse_js_bigint_str(s)
                 .ok_or_else(|| JsError::syntax_error(format!("Cannot convert '{s}' to a BigInt")));
         }
         Err(JsError::type_error("Cannot convert value to a BigInt"))
