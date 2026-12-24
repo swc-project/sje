@@ -7,6 +7,7 @@ use num_traits::{Signed, ToPrimitive as NumToPrimitive, Zero};
 use sje_value::{JsValue, ObjId, StrId, format_js_i32, format_js_number, to_int32, to_uint32};
 
 use crate::{
+    binary::{TypedArrayKind, f16_bits_to_f64},
     error::{JsError, JsResult},
     exotic::{ExoticObject, PromiseStatus},
     heap::{FnNameSlot, Heap, JsInvoker, MAX_STRING_BYTES, NoopInvoker, PropKey, PropKind},
@@ -31,6 +32,15 @@ fn join_error_header(name: String, msg: String) -> String {
         return name;
     }
     format!("{name}: {msg}")
+}
+
+/// The number of typed array elements or buffer bytes that the console shows, as in Node.js.
+const CONSOLE_BINARY_ITEMS: usize = 100;
+
+/// Returns `... 2 more items` for the `hidden` items that the console leaves out, if any.
+fn console_more_items(hidden: usize, unit: &str) -> Option<String> {
+    let plural = if hidden == 1 { "" } else { "s" };
+    (hidden > 0).then(|| format!("... {hidden} more {unit}{plural}"))
 }
 
 /// Joins `items` as `prefix { a, b }`, or `prefix {}` when there are none.
@@ -624,8 +634,8 @@ impl Heap {
         format!("[ {} ]", items.join(", "))
     }
 
-    /// Formats a `Date`, `RegExp`, `Promise`, or primitive wrapper object with its own
-    /// enumerable properties, or returns `None` for any other object.
+    /// Formats a `Date`, `RegExp`, `Promise`, primitive wrapper, or binary data object with
+    /// its own enumerable properties, or returns `None` for any other object.
     fn format_console_exotic(&self, oid: ObjId, depth: usize) -> Option<String> {
         let obj = self.get_object(oid);
         if !obj.has_exotic() {
@@ -675,7 +685,110 @@ impl Heap {
                     self.format_console_nested(*prim, depth + 1)
                 )))
             }
+            ExoticObject::TypedArray(state) => {
+                let len = self.typed_array_len(oid);
+                let shown = len.min(CONSOLE_BINARY_ITEMS);
+                let mut items = Vec::with_capacity(shown + 1 + props.len());
+                if let Some(ExoticObject::ArrayBuffer(buffer)) =
+                    self.get_object(state.buffer).exotic()
+                    && shown > 0
+                {
+                    let size = state.kind.elem_size();
+                    let bytes = &buffer.data[state.byte_offset..][..shown * size];
+                    items.extend(
+                        bytes
+                            .chunks_exact(size)
+                            .map(|elem| self.console_typed_array_elem(state.kind, elem)),
+                    );
+                }
+                items.extend(console_more_items(len - shown, "item"));
+                items.extend(props);
+                let prefix = self.console_class_prefix(oid, state.kind.name(), Some(len));
+                Some(if items.is_empty() {
+                    format!("{prefix} []")
+                } else {
+                    format!("{prefix} [ {} ]", items.join(", "))
+                })
+            }
+            ExoticObject::ArrayBuffer(state) => {
+                let len = state.data.len();
+                let mut items = vec![if state.detached {
+                    "(detached)".to_owned()
+                } else {
+                    let shown = len.min(CONSOLE_BINARY_ITEMS);
+                    let bytes = state.data[..shown]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .chain(console_more_items(len - shown, "byte"))
+                        .collect::<Vec<_>>();
+                    format!("[Uint8Contents]: <{}>", bytes.join(" "))
+                }];
+                items.push(format!("[byteLength]: {len}"));
+                items.extend(props);
+                let class = if state.shared {
+                    "SharedArrayBuffer"
+                } else {
+                    "ArrayBuffer"
+                };
+                Some(console_braced(
+                    &self.console_class_prefix(oid, class, None),
+                    &items,
+                ))
+            }
+            ExoticObject::DataView(state) => {
+                let byte_len = self.data_view_byte_len(oid);
+                // The `byteOffset` getter throws for a view that is out of bounds.
+                let byte_offset = byte_len
+                    .map_or_else(|| "undefined".to_owned(), |_| state.byte_offset.to_string());
+                let mut items = vec![
+                    format!("[byteLength]: {}", byte_len.unwrap_or(0)),
+                    format!("[byteOffset]: {byte_offset}"),
+                    format!(
+                        "[buffer]: {}",
+                        self.format_console_nested(JsValue::from_obj_id(state.buffer), depth + 1)
+                    ),
+                ];
+                items.extend(props);
+                Some(console_braced(
+                    &self.console_class_prefix(oid, "DataView", None),
+                    &items,
+                ))
+            }
             _ => None,
+        }
+    }
+
+    /// Formats the stored bytes of one typed array element. This does not allocate a
+    /// heap value, so it also works for `BigInt` elements.
+    fn console_typed_array_elem(&self, kind: TypedArrayKind, bytes: &[u8]) -> String {
+        fn read<const N: usize>(bytes: &[u8]) -> [u8; N] {
+            bytes.try_into().unwrap()
+        }
+        let number = match kind {
+            TypedArrayKind::BigInt64 => return format!("{}n", i64::from_ne_bytes(read(bytes))),
+            TypedArrayKind::BigUint64 => return format!("{}n", u64::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Int8 => f64::from(i8::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => f64::from(bytes[0]),
+            TypedArrayKind::Int16 => f64::from(i16::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Uint16 => f64::from(u16::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Int32 => f64::from(i32::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Uint32 => f64::from(u32::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Float16 => f16_bits_to_f64(u16::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Float32 => f64::from(f32::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Float64 => f64::from_ne_bytes(read(bytes)),
+        };
+        self.format_console_value(JsValue::from_number(number), 0)
+    }
+
+    /// Returns the console prefix of an instance of the built-in `class`, with its element
+    /// count if it has one: `Uint8Array(2)`, `Sub(2) [Uint8Array]` for a subclass, or
+    /// `[Uint8Array(2): null prototype]`.
+    fn console_class_prefix(&self, oid: ObjId, class: &str, len: Option<usize>) -> String {
+        let len = len.map(|len| format!("({len})")).unwrap_or_default();
+        match self.console_constructor_name(oid) {
+            None => format!("[{class}{len}: null prototype]"),
+            Some(name) if name == class => format!("{class}{len}"),
+            Some(name) => format!("{name}{len} [{class}]"),
         }
     }
 
