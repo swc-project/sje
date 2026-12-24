@@ -1375,9 +1375,100 @@ mod tests {
     }
 
     #[test]
+    fn private_element_decorators() {
+        let result = run_js(
+            "function d(v, x) { console.log(x.kind, x.name, x.static, x.private, Object.keys(x.access).join()); } class A { @d #m() {} @d get #g() { return 1; } @d set #g(v) {} @d #f = 1; @d accessor #a = 1; }",
+        );
+        assert_eq!(
+            result,
+            "method #m false true has,get\ngetter #g false true has,get\nsetter #g false true has,set\naccessor #a false true has,get,set\nfield #f false true has,get,set"
+        );
+
+        let result = run_js(
+            "function d(v, x) { console.log(x.kind, x.name, x.static); } class A { @d static #f; @d static accessor #a; @d static #m() {} }",
+        );
+        assert_eq!(result, "accessor #a true\nmethod #m true\nfield #f true");
+
+        let result = run_js(
+            "function d(v) { return function () { return 'r' + v.call(this); }; } class A { @d @d #m() { return 'm'; } t() { return this.#m(); } }\nnew A().t();",
+        );
+        assert_eq!(result, "rrm");
+
+        let result = run_js(
+            "function d(v) { return () => v() + 1; } class A { @d static #m() { return 1; } static t() { return A.#m(); } }\nA.t();",
+        );
+        assert_eq!(result, "2");
+
+        let result = run_js(
+            "function d(v, x) { return x.kind === 'getter' ? function () { return v.call(this) + 1; } : function (n) { v.call(this, n * 10); }; } class A { @d get #v() { return this.n; } @d set #v(n) { this.n = n; } t() { this.#v = 2; return this.#v; } }\nnew A().t();",
+        );
+        assert_eq!(result, "21");
+
+        let result = run_js(
+            "function d() { return v => v * 10; } class A { @d #f = 1; @d static #s = 2; t() { return this.#f + A.#s; } }\nnew A().t();",
+        );
+        assert_eq!(result, "30");
+
+        let result = run_js(
+            "function d(v) { return { init: n => n + 1, get() { return v.get.call(this) * 2; }, set(n) { v.set.call(this, n + 5); } }; } class A { @d accessor #a = 1; @d static accessor #s = 2; t() { const r = [this.#a, A.#s]; this.#a = 1; return r.concat(this.#a).join(); } }\nnew A().t();",
+        );
+        assert_eq!(result, "4,6,12");
+
+        let result = run_js(
+            "let a; function d(v, x) { a = x.access; } class A { @d #f = 1; t() { return this.#f; } }\nconst o = new A(); a.set(o, 7); [a.has(o), a.has({}), a.get(o), o.t()].join();",
+        );
+        assert_eq!(result, "true,false,7,7");
+
+        let result = run_js(
+            "let a; function d(v, x) { a = x.access; } class A { @d accessor #a = 1; t() { return this.#a; } }\nconst o = new A(); a.set(o, 7); [a.has(o), a.has({}), a.get(o), o.t()].join();",
+        );
+        assert_eq!(result, "true,false,7,7");
+
+        let result = run_js(
+            "function d(v, x) { x.addInitializer(function () { this.f = v.bind(this); }); } class A { n = 'n'; @d #m() { return this.n; } }\nconst { f } = new A(); f();",
+        );
+        assert_eq!(result, "n");
+
+        let result = run_js(
+            "const l = []; for (let i = 0; i < 2; i++) l.push(class { @(() => () => i) #m() {} t() { return this.#m(); } });\nl.map(C => new C().t()).join();",
+        );
+        assert_eq!(result, "0,1");
+
+        let result = run_js(
+            "class B { m() { return 'b'; } } function d(v) { return function () { return v.call(this) + '!'; }; } class A extends B { @d #m() { return super.m(); } t() { return this.#m(); } }\nnew A().t();",
+        );
+        assert_eq!(result, "b!");
+
+        let result = run_js_err_name(
+            "let a; function d(v, x) { a = x.access; } class A { @d #f = 1; }\na.get({});",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "let a; function d(v, x) { a = x.access; } class A { @d #m() {} }\na.has(1);",
+        );
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name("function d() { return 1; } class A { @d #m() {} }");
+        assert_eq!(result, "TypeError");
+
+        let result = run_js_err_name(
+            "function d() { return () => 1; } class A { @d #m() {} t() { this.#m = 1; } }\nnew A().t();",
+        );
+        assert_eq!(result, "TypeError");
+    }
+
+    #[test]
     fn decorators_under_gc() {
         let (out, collections) = run_js_gc(
             "function d(v, x) { x.addInitializer(function () {}); return v; } class A { @d m() {} @d f = 1; @d static s() {} @d get g() { return 1; } }\nlet n = 0; for (let i = 0; i < 20; i++) { n += new A().f + A.prototype.g; }\nn;",
+            1,
+        );
+        assert_eq!(out, "40");
+        assert!(collections > 0);
+
+        let (out, collections) = run_js_gc(
+            "function d(v, x) { x.access.has({}); return v; } class A { @d #m() { return 1; } @d accessor #a = 1; t() { return this.#m() + this.#a; } }\nlet n = 0; for (let i = 0; i < 20; i++) n += new A().t();\nn;",
             1,
         );
         assert_eq!(out, "40");
