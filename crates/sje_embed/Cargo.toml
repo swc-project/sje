@@ -14,8 +14,8 @@ sje_compiler = { workspace = true }
 sje_runtime  = { workspace = true }
 sje_value    = { workspace = true }
 sje_vm       = { workspace = true }
-serde        = { version = "1", optional = true }
-serde_json   = { version = "1", optional = true }
+serde        = { version = "1.0.230", optional = true }
+serde_json   = { version = "1.0.157", optional = true }
 
 [features]
 serde = ["dep:serde", "dep:serde_json"]
