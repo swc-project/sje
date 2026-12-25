@@ -15,11 +15,11 @@ use sje_runtime::{
     JsInvoker, JsResult, NativeRootFrame, PropKey, ShapeIc,
 };
 use sje_value::{FuncId, JsValue, ObjId, StrId};
-use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc};
+use sje_vm::{GlobalCacheEntry, NO_PURE_CTOR, Vm, VmIc, class_constructor_call_error};
 
 pub use crate::linked::{
     AOT_ABI_VERSION, LINKED_MODULE_SYMBOL, LinkedModule, execute_native, run_linked_module,
-    run_linked_module_with_limits,
+    run_linked_module_in_heap, run_linked_module_with_limits,
 };
 
 /// Maximum fixed parameter count for direct-register native ABI.
@@ -317,6 +317,9 @@ pub struct AotContext {
     pub native_stack_bytes: u32,
     pub global_cache_ptr: *const GlobalCacheEntry,
     pub globals_version_ptr: *const u64,
+    /// Base pointer to `PreparedModule::known_guard`: for each function, the
+    /// `globals_version` at which the global binding of its name last held the function.
+    pub known_guard_ptr: *const u64,
     /// Pointer to `Heap::proto_set_version`, which the inline fast path of
     /// `ForInHas` reads.
     pub proto_set_version_ptr: *const u64,
@@ -362,6 +365,7 @@ impl AotContext {
         self.fast_objects_ptr = heap.fast_objects.as_ptr();
         self.upvalues_ptr = heap.upvalues.as_mut_ptr() as *mut u64;
         self.global_cache_ptr = vm.prepared().global_cache().as_ptr();
+        self.known_guard_ptr = vm.prepared().known_guard_ptr();
     }
 
     #[inline(always)]
@@ -430,6 +434,7 @@ define_runtime_symbols!(
     sje_rt_instanceof,
     sje_rt_get_global,
     sje_rt_set_global,
+    sje_rt_init_global,
     sje_rt_new_object,
     sje_rt_new_object_lit_1,
     sje_rt_new_object_lit_2,
@@ -440,6 +445,7 @@ define_runtime_symbols!(
     sje_rt_array_push_one,
     sje_rt_local_buf_grow,
     sje_rt_local_buf_free,
+    sje_rt_array_push_intact,
     sje_rt_array_spread,
     sje_rt_object_spread,
     sje_rt_get_prop,
@@ -462,6 +468,8 @@ define_runtime_symbols!(
     sje_rt_call_method,
     sje_rt_call_method_1,
     sje_rt_call_known,
+    sje_rt_call_known_by_name,
+    sje_rt_known_bound,
     sje_rt_call_spread,
     sje_rt_construct_spread,
     sje_rt_construct,
@@ -549,12 +557,13 @@ unsafe extern "C" fn sje_rt_add_str(ctx: *mut AotContext, a: u64, b: u64) -> u64
         if let Some(sa_id) = va.as_str_id() {
             let heap = (*ctx).heap();
             if let Some(n) = vb.as_i32() {
-                return JsValue::from_str_id(heap.alloc_concat_str_i32_no_limits(sa_id, n))
-                    .raw_bits();
-            }
-            if let Some(sb_id) = vb.as_str_id() {
-                return JsValue::from_str_id(heap.concat_str_str_no_limits(sa_id, sb_id))
-                    .raw_bits();
+                if let Some(id) = heap.alloc_concat_str_i32_no_limits(sa_id, n) {
+                    return JsValue::from_str_id(id).raw_bits();
+                }
+            } else if let Some(sb_id) = vb.as_str_id()
+                && let Some(id) = heap.concat_str_str_no_limits(sa_id, sb_id)
+            {
+                return JsValue::from_str_id(id).raw_bits();
             }
         }
         sje_rt_add_slow(ctx, va, vb)
@@ -1041,6 +1050,26 @@ unsafe extern "C" fn sje_rt_set_global(
     }
 }
 
+/// Runs `Instr::InitGlobal`, which ends the temporal dead zone of a global lexical binding.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_init_global(
+    ctx: *mut AotContext,
+    name_idx: u32,
+    val: u64,
+    strict: u32,
+) -> u64 {
+    unsafe {
+        let key = StrId(*(*ctx).str_ids_ptr.add(name_idx as usize));
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = heap
+            .init_global_binding(vm, key, v(val), strict != 0)
+            .map(|()| JsValue::UNDEFINED);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn set_global_slow(ctx: *mut AotContext, key: StrId, val: u64, strict: bool) -> u64 {
@@ -1409,7 +1438,7 @@ unsafe extern "C" fn sje_rt_get_prop(
                     return box_usize(heap.get_array(aid).elements.len());
                 }
                 if let Some(sid) = recv.as_str_id() {
-                    return box_usize(heap.get_string(sid).utf16_len());
+                    return box_usize(heap.string_utf16_len(sid));
                 }
             }
         }
@@ -1766,6 +1795,7 @@ unsafe extern "C" fn sje_rt_make_closure(
             bound_this,
             is_arrow,
             is_constructor,
+            is_class_constructor: child.is_class_constructor,
             has_prototype,
             generator,
             extra_props: None,
@@ -1781,6 +1811,19 @@ unsafe extern "C" fn sje_rt_make_closure(
 
 #[inline(always)]
 unsafe fn lookup_native_entry_from_closure(
+    ctx: *mut AotContext,
+    cl: &JsClosure,
+) -> Option<NativeFnEntry> {
+    if cl.is_class_constructor {
+        return None;
+    }
+    unsafe { lookup_native_construct_entry_from_closure(ctx, cl) }
+}
+
+/// Like [`lookup_native_entry_from_closure`], but it also accepts a class constructor,
+/// which `new` runs and a plain call rejects.
+#[inline(always)]
+unsafe fn lookup_native_construct_entry_from_closure(
     ctx: *mut AotContext,
     cl: &JsClosure,
 ) -> Option<NativeFnEntry> {
@@ -1819,10 +1862,10 @@ unsafe fn lookup_native_construct_entry(
     callee_fid: FuncId,
 ) -> Option<(NativeFnEntry, Option<ObjId>)> {
     let cl = unsafe { (*(*ctx).heap).get_closure(callee_fid) };
-    if cl.is_derived || cl.field_init.is_some() {
+    if cl.is_derived || cl.field_init.is_some() || cl.prototype_value.is_some() {
         return None;
     }
-    let entry = unsafe { lookup_native_entry_from_closure(ctx, cl) }?;
+    let entry = unsafe { lookup_native_construct_entry_from_closure(ctx, cl) }?;
     Some((entry, cl.prototype))
 }
 
@@ -2239,7 +2282,11 @@ unsafe fn sje_rt_call_closure_vm(
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
         let vm = (*ctx).vm();
-        let res = vm.call_proto(heap, proto_id, Some(fid), effective_this, args, None);
+        let res = if heap.get_closure(fid).is_class_constructor {
+            Err(class_constructor_call_error(heap, fid))
+        } else {
+            vm.call_proto(heap, proto_id, Some(fid), effective_this, args, None)
+        };
         (*ctx).refresh_views();
         (*ctx).finish(res)
     }
@@ -2401,7 +2448,14 @@ unsafe extern "C" fn sje_rt_direct_eval(
     unsafe {
         let callee_val = v(callee);
         if !(*(*ctx).heap).is_intrinsic_eval(callee_val) {
-            return sje_rt_call(ctx, callee, args_ptr, argc);
+            // The first argument is the environment closure of the call site, when it has one.
+            let has_env = !(*ctx)
+                .vm()
+                .direct_eval_context((*ctx).heap(), eval_ctx)
+                .bindings
+                .is_empty();
+            let skip = u32::from(has_env);
+            return sje_rt_call(ctx, callee, args_ptr.add(skip as usize), argc - skip);
         }
         let args = args_slice(args_ptr, argc);
         let heap = (*ctx).heap();
@@ -2496,6 +2550,13 @@ unsafe fn sje_rt_call_method_slow(
         };
         sje_rt_call_method_dispatch(ctx, obj, method, args_ptr, argc, true)
     }
+}
+
+/// Returns `1` while `Array.prototype.push` is the intrinsic function, which native
+/// twins that append to local arrays without a property lookup require.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_array_push_intact(ctx: *mut AotContext) -> u32 {
+    u32::from(unsafe { (*ctx).heap() }.array_push_is_intrinsic())
 }
 
 #[unsafe(no_mangle)]
@@ -2860,6 +2921,35 @@ unsafe extern "C" fn sje_rt_call_known(
     }
 }
 
+/// Calls the top-level script function `proto_id` by its name, so that a call site whose
+/// guard found the global binding changed runs the current value of the binding.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_call_known_by_name(
+    ctx: *mut AotContext,
+    proto_id: u32,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    unsafe {
+        let args = args_slice(args_ptr, argc);
+        let heap = (*ctx).heap();
+        let vm = (*ctx).vm();
+        let res = vm.call_known_by_name(heap, proto_id, args);
+        (*ctx).refresh_views();
+        (*ctx).finish(res)
+    }
+}
+
+/// Returns `1` while the global binding of the name of the top-level function `proto_id`
+/// holds that function, and records the check in the guard that native call sites read.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_known_bound(ctx: *mut AotContext, proto_id: u32) -> u32 {
+    unsafe {
+        let heap = (*ctx).heap();
+        u32::from((*ctx).vm().prepared().known_function_bound(heap, proto_id))
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_call_spread(
     ctx: *mut AotContext,
@@ -2933,6 +3023,7 @@ unsafe fn try_construct_pure_ctor_fast(
                 || cl.bound_this.is_some()
                 || cl.module_exports.is_some()
                 || !cl.upvalues.is_empty()
+                || cl.prototype_value.is_some()
             {
                 return None;
             }

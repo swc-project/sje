@@ -828,7 +828,7 @@ mod tests {
         let engine = AotEngine::compile(&module).unwrap();
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = 1;
+        heap.set_gc_threshold(1);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -839,7 +839,7 @@ mod tests {
         assert_eq!(engine.compiled_count, engine.total_count);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = threshold;
+        heap.set_gc_threshold(threshold);
         let val = engine.execute(&mut vm, &mut heap).unwrap();
         (heap.value_to_string(val), heap)
     }
@@ -886,6 +886,49 @@ mod tests {
         assert_eq!(out, "42");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn object_spread_keeps_live_values() {
+        let churn = "function churn() { let x; for (let i = 0; i < 100; i++) x = { v: [i] }; return x.v[0]; }\n";
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = {{ get g() {{ churn(); return 1; }} }}; const o = {{ ...src }}; return keep.y.length + ':' + typeof o; }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:object");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = new Proxy({{ a: 1 }}, {{ get(t, k) {{ churn(); return 1; }} }}); const o = {{ ...src }}; return keep.y.length + ':' + o.a; }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:1");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let src = format!(
+            "{churn}function f() {{ const keep = {{ y: [1, 2, 3] }}; const src = {{ get g() {{ churn(); throw 1; }} }}; try {{ ({{ ...src }}); }} catch (e) {{ return keep.y.length + ':' + e; }} }}\nf();"
+        );
+        let (out, mut heap) = run_aot_with_eager_gc(&src);
+        assert_eq!(out, "3:1");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn completion_value_survives_microtask_gc() {
+        let churn = "Promise.resolve().then(() => { for (let i = 0; i < 64; i++) globalThis.sink = { i }; });";
+
+        let (out, heap) = run_all_native_with_gc_threshold(&format!("{churn} [1, 2, 3];"), 8);
+        assert_eq!(out, "1,2,3");
+        assert!(heap.gc_collections > 0);
+
+        let (out, heap) =
+            run_all_native_with_gc_threshold(&format!("{churn} ({{ marker: 1 }});"), 8);
+        assert_eq!(out, "[object Object]");
+        assert!(heap.gc_collections > 0);
     }
 
     #[test]
@@ -1222,7 +1265,7 @@ mod tests {
 
     #[test]
     fn dynamic_eval_refreshes_aot_views() {
-        let src = "let total = 0;\nfor (let i = 0; i < 64; i++) { total += eval('(\"s\" + ' + i + ')').length + new Function('a', 'return a + ' + i)(1); }\nconst obj = { tag: 'after-eval' };\n[total, obj.tag, Math.max(1, 2)].join('|');";
+        let src = "let total = 0;\nfor (let i = 0; i < 64; i++) { total += (0, eval)('(\"s\" + ' + i + ')').length + new Function('a', 'return a + ' + i)(1); }\nconst obj = { tag: 'after-eval' };\n[total, obj.tag, Math.max(1, 2)].join('|');";
         let module = compile_source(src, "eval_refresh.js").unwrap();
         let engine = AotEngine::compile(&module).unwrap();
         assert!(engine.entry_ptr.is_some());
@@ -1344,7 +1387,7 @@ mod tests {
         assert_all_native(&module, &engine);
         let mut heap = Heap::new();
         let mut vm = Vm::new(module, &mut heap);
-        heap.gc_threshold = usize::MAX;
+        heap.set_gc_threshold(usize::MAX);
         let capacity = heap.fast_objects.capacity();
         // Leave one slot for the object literal. Boxing the string then grows the slab.
         while heap.fast_objects.len() + 1 < capacity {
@@ -2125,6 +2168,62 @@ mod tests {
 
         let (vm, aot) = run_both_pure_i32("function f(i) { while (i < 5) i++; return i; } f(0)");
         assert_eq!(vm, "5");
+        assert_eq!(aot, vm);
+    }
+
+    #[test]
+    fn replaced_global_function_binding() {
+        let (vm, aot) = run_both(
+            "function f() { return 1; } globalThis.f = function () { return 2; }; console.log(f());",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function g() { return 'g1'; } var g = function () { return 'g2'; }; console.log(g());",
+        );
+        assert_eq!(vm, "g2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function log(x) { return 'real:' + x; } function work() { return log('a'); } globalThis.log = function (x) { return 'mock:' + x; }; console.log(work());",
+        );
+        assert_eq!(vm, "mock:a");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function f() { return 1; } var s = 0; for (var i = 0; i < 3; i++) s += f(); globalThis.f = function () { return 2; }; for (i = 0; i < 3; i++) s += f(); console.log(s);",
+        );
+        assert_eq!(vm, "9");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function f(a) { return a * 100; } globalThis.f = function (a) { return a; }; console.log(f(5, 6));",
+        );
+        assert_eq!(vm, "5");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } globalThis.fib = function (n) { return 7; }; console.log(fib(5));",
+        );
+        assert_eq!(vm, "7");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } var old = fib; globalThis.fib = function (n) { return 1; }; console.log(old(5));",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) = run_both(
+            "function f() { return 1; } function g() { return f(); } console.log(g() + g());",
+        );
+        assert_eq!(vm, "2");
+        assert_eq!(aot, vm);
+
+        let (vm, aot) =
+            run_both("function f() { return 1; } f = function () { return 2; }; console.log(f());");
+        assert_eq!(vm, "2");
         assert_eq!(aot, vm);
     }
 
@@ -3545,6 +3644,17 @@ mod tests {
         })
     }
 
+    /// Like `run_both_i32_array`, for sources whose entry code is not native.
+    fn run_both_i32_array_function(src: &str) -> (String, String) {
+        run_both_with(src, |module, _| {
+            assert!(codegen::is_i32_array_eligible(
+                module,
+                1,
+                &module.functions[1]
+            ));
+        })
+    }
+
     fn i32_array_ir(src: &str) -> String {
         let module = compile_source(src, "i32_array_ir.js").unwrap();
         codegen::lower_i32_array_ir(&module, 1)
@@ -3704,6 +3814,24 @@ mod tests {
             "function negStep(n, step) { const a = []; for (let i = 0; i < 5; i++) a.push(i + 1); let s = 0; for (let i = 0; i < n; i += step) { s += a[i]; if (i < 0) break; } return s; }\n[negStep(5, 2), negStep(0, -1), String(negStep(5, -1))].join(',');",
         );
         assert_eq!(vm, "9,0,NaN");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\nvar hits = 0; Array.prototype.push = function(x) { hits++; return 7; };\n[fill(5), hits].join(',');",
+        );
+        assert_eq!(vm, "0,5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\ndelete Array.prototype.push;\nlet err = ''; try { fill(5); } catch (e) { err = e.name; }\nerr;",
+        );
+        assert_eq!(vm, "TypeError");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_i32_array_function(
+            "function fill(n) { const a = []; for (let i = 0; i < n; i++) a.push(i); return a.length; }\nconst before = fill(5); Array.prototype.extra = 1; const after = fill(6); Array.prototype.push = function(x) { return 7; };\n[before, after, fill(7)].join(',');",
+        );
+        assert_eq!(vm, "5,6,0");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_i32_array(
@@ -3877,7 +4005,7 @@ mod tests {
         let (vm, aot) = run_both(
             "function Point(x, y) { this.x = x; this.y = y; }\nconst p1 = new Point(1, 2);\nlet sets = 0;\nPoint.prototype = new Proxy({}, { set(t, k, v) { sets++; return true; } });\nconst p2 = new Point(3, 4);\n[p1.x, p2.x, p2.y, sets].join(',');",
         );
-        assert_eq!(vm, "1,3,4,0");
+        assert_eq!(vm, "1,,,2");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
@@ -4147,8 +4275,20 @@ mod tests {
         let (vm, aot) = run_both_native(
             "function doPush(target, x) { return target.push(x); }\nArray.prototype.push = function(x) { this.last = x; return 200 + x; };\nconst protoObj = Object.create(Array.prototype); const arr = [1];\n[doPush(protoObj, 5), protoObj.last, doPush(arr, 8), arr.length].join(',');",
         );
+        assert_eq!(vm, "205,5,208,1");
         assert_eq!(vm, aot);
-        assert!(vm.starts_with("205,5,"));
+
+        let (vm, aot) = run_both(
+            "function doPush(target, x) { return target.push(x); }\ndelete Array.prototype.push;\nconst a = [];\nlet err = ''; try { doPush(a, 1); } catch (e) { err = e.name; }\n[err, a.length].join(',');",
+        );
+        assert_eq!(vm, "TypeError,0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function doPush(target, x) { return target.push(x); }\nconst a = [1]; Object.setPrototypeOf(a, { push(x) { return 77; } });\n[doPush(a, 2), a.length].join(',');",
+        );
+        assert_eq!(vm, "77,1");
+        assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
             "function doPush(target, x) { return target.push(x); }\nconst arr = [1]; arr.push = function(x) { return 300 + x; };\nconst obj = { push(x) { return 400 + x; } };\n[doPush(arr, 2), arr.length, doPush(obj, 3)].join(',');",
@@ -4414,7 +4554,7 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_native(
-            "function f() { const out = []; for (let i = 0; i < 4; i++) { const a = { k: i }; const b = { k: i, m: i + 1 }; const c = { k: i, m: i + 1, n: i + 2 }; const d = { k: i, m: i + 1, n: i + 2, p: i + 3 }; if (i === 1) eval('const extra = { z0: 0, z1: 1 };'); out.push(Object.keys(a).length + ',' + Object.keys(b).length + ',' + Object.keys(c).length + ',' + Object.keys(d).length + ':' + d.p); } return out.join('|'); }\nf();",
+            "function f() { const out = []; for (let i = 0; i < 4; i++) { const a = { k: i }; const b = { k: i, m: i + 1 }; const c = { k: i, m: i + 1, n: i + 2 }; const d = { k: i, m: i + 1, n: i + 2, p: i + 3 }; if (i === 1) (0, eval)('const extra = { z0: 0, z1: 1 };'); out.push(Object.keys(a).length + ',' + Object.keys(b).length + ',' + Object.keys(c).length + ',' + Object.keys(d).length + ':' + d.p); } return out.join('|'); }\nf();",
         );
         assert_eq!(vm, "1,2,3,4:3|1,2,3,4:4|1,2,3,4:5|1,2,3,4:6");
         assert_eq!(vm, aot);
@@ -4800,6 +4940,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: false,
             mapped_arguments: false,
             strict: false,
@@ -4815,6 +4956,7 @@ mod tests {
                 catch_reg: 1,
             }],
             return_handlers: Vec::new(),
+            source: Default::default(),
             code: vec![
                 Instr::LoadInt { dst: 0, imm: 0 },
                 Instr::JumpIfFalse { cond: 0, target: 5 },

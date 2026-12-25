@@ -129,6 +129,8 @@ fn may_run_js(instr: Instr) -> bool {
             | Instr::In { .. }
             | Instr::InstanceOf { .. }
             | Instr::ArraySpread { .. }
+            // Copying the source properties runs its getters and `Proxy` traps.
+            | Instr::ObjectSpread { .. }
             | Instr::GetProp { .. }
             | Instr::SetProp { .. }
             | Instr::GetElem { .. }
@@ -144,6 +146,7 @@ fn may_run_js(instr: Instr) -> bool {
             // A global binding can be an accessor property of the global object.
             | Instr::GetGlobal { .. }
             | Instr::SetGlobal { .. }
+            | Instr::InitGlobal { .. }
             | Instr::CallKnown { .. }
             | Instr::Call { .. }
             | Instr::DirectEval { .. }
@@ -478,6 +481,9 @@ pub fn is_native_eligible(module: &CompiledModule, proto: &FunctionProto) -> boo
             | Instr::AddDisposable { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
+            | Instr::NewDecoratorContext { .. }
+            | Instr::RunInitializers { .. }
+            | Instr::CloseDecoratorContext { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }
@@ -2334,6 +2340,7 @@ fn transfer_known_val(instr: Instr, constants: &[ConstValue], state: &mut [Known
         | Instr::InstanceOf { dst, .. }
         | Instr::ForInHas { state: dst, .. } => set(state, dst, KnownVal::OtherPrim),
         Instr::SetGlobal { .. }
+        | Instr::InitGlobal { .. }
         | Instr::SetUpval { .. }
         | Instr::Jump { .. }
         | Instr::JumpIfFalse { .. }
@@ -2434,7 +2441,7 @@ fn instr_touches_reg(instr: Instr, reg: u16) -> bool {
         | Instr::GetProp { dst, obj: src, .. }
         | Instr::ObjectKeys { dst, obj: src } => dst == reg || src == reg,
 
-        Instr::SetGlobal { src, .. } => src == reg,
+        Instr::SetGlobal { src, .. } | Instr::InitGlobal { src, .. } => src == reg,
 
         Instr::Add { dst, lhs, rhs }
         | Instr::Sub { dst, lhs, rhs }
@@ -2696,6 +2703,7 @@ enum Helper {
     InstanceOf,
     GetGlobal,
     SetGlobal,
+    InitGlobal,
     NewObject,
     NewObjectLit1,
     NewObjectLit2,
@@ -2706,6 +2714,7 @@ enum Helper {
     ArrayPushOne,
     LocalBufGrow,
     LocalBufFree,
+    ArrayPushIntact,
     ArraySpread,
     ObjectSpread,
     GetProp,
@@ -2738,9 +2747,11 @@ enum Helper {
     DirectEval,
     CoerceThis,
     DeclareGlobals,
+    CallKnownByName,
+    KnownBound,
 }
 
-const HELPER_COUNT: usize = 74;
+const HELPER_COUNT: usize = 78;
 
 /// Object-safe bridge over [`cranelift_module::Module`] so codegen lowering
 /// compiles once instead of monomorphizing separately for `JITModule` and
@@ -2890,6 +2901,11 @@ impl HelperTable {
             Helper::CoerceThis => ("sje_rt_coerce_this", &[ptr_ty, i64t], Some(i64t)),
             Helper::DeclareGlobals => ("sje_rt_declare_globals", &[ptr_ty, i32t], Some(i64t)),
             Helper::SetGlobal => ("sje_rt_set_global", &[ptr_ty, i32t, i64t, i32t], Some(i64t)),
+            Helper::InitGlobal => (
+                "sje_rt_init_global",
+                &[ptr_ty, i32t, i64t, i32t],
+                Some(i64t),
+            ),
             Helper::NewObject => ("sje_rt_new_object", &[ptr_ty, i32t], Some(i64t)),
             Helper::NewObjectLit1 => ("sje_rt_new_object_lit_1", &[ptr_ty, i32t, i64t], Some(i64t)),
             Helper::NewObjectLit2 => (
@@ -2912,6 +2928,7 @@ impl HelperTable {
             Helper::ArrayPushOne => ("sje_rt_array_push_one", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::LocalBufGrow => ("sje_rt_local_buf_grow", &[ptr_ty, i32t], Some(i64t)),
             Helper::LocalBufFree => ("sje_rt_local_buf_free", &[ptr_ty, ptr_ty, i32t], None),
+            Helper::ArrayPushIntact => ("sje_rt_array_push_intact", &[ptr_ty], Some(i32t)),
             Helper::ArraySpread => ("sje_rt_array_spread", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::ObjectSpread => ("sje_rt_object_spread", &[ptr_ty, i64t, i64t], Some(i64t)),
             Helper::GetProp => (
@@ -2982,6 +2999,12 @@ impl HelperTable {
                 &[ptr_ty, i32t, ptr_ty, i32t],
                 Some(i64t),
             ),
+            Helper::CallKnownByName => (
+                "sje_rt_call_known_by_name",
+                &[ptr_ty, i32t, ptr_ty, i32t],
+                Some(i64t),
+            ),
+            Helper::KnownBound => ("sje_rt_known_bound", &[ptr_ty, i32t], Some(i32t)),
             Helper::CallSpread => (
                 "sje_rt_call_spread",
                 &[ptr_ty, i64t, i64t, i64t],
@@ -3029,6 +3052,9 @@ impl HelperTable {
 struct I32Twin {
     id: ClFuncId,
     recursive: bool,
+    /// The twin appends to a local array as `Array.prototype.push` would, so its
+    /// callers must first check that `push` is still the intrinsic function.
+    guard_push: bool,
 }
 
 impl I32Twin {
@@ -3825,6 +3851,7 @@ fn compile_to_cranelift_inner(
             let twin = I32Twin {
                 id: ifid,
                 recursive,
+                guard_push: false,
             };
             i32_twins[proto_id] = Some(twin);
             if allow_direct_twin {
@@ -3847,6 +3874,7 @@ fn compile_to_cranelift_inner(
                 sig.params.push(AbiParam::new(types::I32));
             }
             sig.returns.push(AbiParam::new(types::I64));
+            let has_push = plan.has_push;
             let afid = cl_module
                 .declare_anonymous_function(&sig)
                 .map_err(|e| e.to_string())?;
@@ -3858,6 +3886,7 @@ fn compile_to_cranelift_inner(
                 direct_twins[proto_id] = Some(DirectTwin::I32(I32Twin {
                     id: afid,
                     recursive: false,
+                    guard_push: has_push,
                 }));
             }
         }
@@ -4073,7 +4102,7 @@ fn compile_to_cranelift_inner(
                     ptr_ty,
                 )?;
                 CompileProfile::Fast
-            } else if let Some((cl_afid, _)) =
+            } else if let Some((cl_afid, plan)) =
                 i32_array_twins.get(proto_id).and_then(Option::as_ref)
             {
                 lower_pure_i32_wrapper(
@@ -4082,6 +4111,7 @@ fn compile_to_cranelift_inner(
                     I32Twin {
                         id: *cl_afid,
                         recursive: false,
+                        guard_push: plan.has_push,
                     },
                     &mut helpers,
                     cl_module,
@@ -5846,6 +5876,23 @@ fn lower_pure_i32_wrapper(
     entry_params[..params_slice.len()].copy_from_slice(params_slice);
     let ctx_val = entry_params[0];
 
+    // A self-call by name inside the twin runs the twin again, which is right only while
+    // the global binding still holds this function. The VM re-checks it at each call.
+    if pure_i32_has_self_call(proto) {
+        let known_bound_id = helpers.get_or_declare(cl_module, Helper::KnownBound)?;
+        let known_bound = cl_module.declare_func_in_func(known_bound_id, b.func);
+        let args_blk = b.create_block();
+        emit_known_bound_guard(
+            &mut b,
+            known_bound,
+            ctx_val,
+            ptr_ty,
+            proto_id,
+            args_blk,
+            fallback_blk,
+        );
+        b.switch_to_block(args_blk);
+    }
     let mut all_int = emit_is_i32(&mut b, entry_params[2]);
     for i in 1..proto.arity as usize {
         let ok = emit_is_i32(&mut b, entry_params[2 + i]);
@@ -5854,6 +5901,15 @@ fn lower_pure_i32_wrapper(
     b.ins().brif(all_int, fast_call_blk, &[], fallback_blk, &[]);
 
     b.switch_to_block(fast_call_blk);
+    if i32_twin.guard_push {
+        let guard_id = helpers.get_or_declare(cl_module, Helper::ArrayPushIntact)?;
+        let guard = cl_module.declare_func_in_func(guard_id, b.func);
+        let call = b.ins().call(guard, &[ctx_val]);
+        let intact = b.inst_results(call)[0];
+        let push_blk = b.create_block();
+        b.ins().brif(intact, push_blk, &[], fallback_blk, &[]);
+        b.switch_to_block(push_blk);
+    }
     let mut i32_args = [ctx_val; MAX_DIRECT_ARITY as usize];
     for i in 0..proto.arity as usize {
         i32_args[i] = b.ins().ireduce(types::I32, entry_params[2 + i]);
@@ -9313,6 +9369,16 @@ fn lower_function(
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
             }
+            Instr::InitGlobal { name, src } => {
+                let h = refs.helper(b.func, Helper::InitGlobal)?;
+                let name_v = b.ins().iconst(types::I32, name as i64);
+                let val = b.use_var(vars[src as usize]);
+                let strict = b.ins().iconst(types::I32, i64::from(proto.strict));
+                roots.spill(&mut b);
+                let call = b.ins().call(h, &[ctx_val, name_v, val, strict]);
+                let res = b.inst_results(call)[0];
+                emit_exc_check(&mut b, res, &mut exc_block);
+            }
             Instr::DeclareGlobals { decls } => {
                 let h = refs.helper(b.func, Helper::DeclareGlobals)?;
                 let decls_v = b.ins().iconst(types::I32, decls as i64);
@@ -10379,6 +10445,7 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::ObjectSpread)?;
                 let o = b.use_var(vars[obj as usize]);
                 let s = b.use_var(vars[src as usize]);
+                roots.spill(&mut b);
                 let call = b.ins().call(h, &[ctx_val, o, s]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -10674,6 +10741,36 @@ fn lower_function(
                     emit_gc_poll_jump(&mut b, ctx_val, ptr_ty, &roots, &mut refs, ready)?;
                     b.switch_to_block(ready);
                 }
+                // The global binding of the function name can change at run time, so the
+                // direct paths below run only while it still holds the function.
+                let bound_blk = b.create_block();
+                let unbound_blk = b.create_block();
+                let done_blk = b.create_block();
+                b.set_cold_block(unbound_blk);
+                let known_bound = refs.helper(b.func, Helper::KnownBound)?;
+                emit_known_bound_guard(
+                    &mut b,
+                    known_bound,
+                    ctx_val,
+                    ptr_ty,
+                    target_proto,
+                    bound_blk,
+                    unbound_blk,
+                );
+                b.switch_to_block(unbound_blk);
+                {
+                    let h = refs.helper(b.func, Helper::CallKnownByName)?;
+                    let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
+                    let pid = b.ins().iconst(types::I32, target_proto as i64);
+                    let cnt = b.ins().iconst(types::I32, argc as i64);
+                    roots.spill(&mut b);
+                    let call = b.ins().call(h, &[ctx_val, pid, ptr, cnt]);
+                    let res = b.inst_results(call)[0];
+                    emit_exc_check(&mut b, res, &mut exc_block);
+                    b.def_var(vars[dst as usize], res);
+                    b.ins().jump(done_blk, &[]);
+                }
+                b.switch_to_block(bound_blk);
                 let target_proto_fn = &compiled.functions[target_proto as usize];
                 let target_arity = target_proto_fn.arity;
                 if target_proto_fn.upvalues.is_empty()
@@ -10742,6 +10839,8 @@ fn lower_function(
                     emit_exc_check(&mut b, res, &mut exc_block);
                     b.def_var(vars[dst as usize], res);
                 }
+                b.ins().jump(done_blk, &[]);
+                b.switch_to_block(done_blk);
             }
             Instr::Call {
                 dst,
@@ -11000,6 +11099,9 @@ fn lower_function(
             | Instr::AddDisposable { .. }
             | Instr::MakeSuppressedError { .. }
             | Instr::ObjectRest { .. }
+            | Instr::NewDecoratorContext { .. }
+            | Instr::RunInitializers { .. }
+            | Instr::CloseDecoratorContext { .. }
             | Instr::ThrowTypeError { .. }
             | Instr::ThrowReferenceError { .. }
             | Instr::CallWithThis { .. }
@@ -13281,6 +13383,51 @@ fn local_arg_known_val(
     KnownVal::Any
 }
 
+/// Branches to `bound_blk` while the global binding of the name of the top-level function
+/// `proto_id` holds that function, and otherwise to `unbound_blk`. The binding is checked
+/// only when the global version differs from the version that the last check recorded.
+fn emit_known_bound_guard(
+    b: &mut FunctionBuilder<'_>,
+    known_bound: FuncRef,
+    ctx_val: Value,
+    ptr_ty: types::Type,
+    proto_id: u32,
+    bound_blk: Block,
+    unbound_blk: Block,
+) {
+    let check_blk = b.create_block();
+    b.set_cold_block(check_blk);
+    let ver_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx_val,
+        core::mem::offset_of!(AotContext, globals_version_ptr) as i32,
+    );
+    let ver = b
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), ver_ptr, 0);
+    let guard_ptr = b.ins().load(
+        ptr_ty,
+        MachMemFlags::trusted(),
+        ctx_val,
+        core::mem::offset_of!(AotContext, known_guard_ptr) as i32,
+    );
+    let guard = b.ins().load(
+        types::I64,
+        MachMemFlags::trusted(),
+        guard_ptr,
+        (proto_id as i32) * 8,
+    );
+    let same = b.ins().icmp(IntCC::Equal, ver, guard);
+    b.ins().brif(same, bound_blk, &[], check_blk, &[]);
+
+    b.switch_to_block(check_blk);
+    let pid = b.ins().iconst(types::I32, i64::from(proto_id));
+    let call = b.ins().call(known_bound, &[ctx_val, pid]);
+    let bound = b.inst_results(call)[0];
+    b.ins().brif(bound, bound_blk, &[], unbound_blk, &[]);
+}
+
 /// Emits an inline direct call to an unboxed twin at a single-site
 /// `Instr::CallKnown` whose NaN-boxed wrapper was skipped.
 #[allow(clippy::too_many_arguments)]
@@ -13333,6 +13480,14 @@ fn emit_inline_direct_twin_call(
                 b.switch_to_block(fast_call_blk);
             }
 
+            if twin.guard_push {
+                let h = refs.helper(b.func, Helper::ArrayPushIntact)?;
+                let call = b.ins().call(h, &[ctx_val]);
+                let intact = b.inst_results(call)[0];
+                let push_blk = b.create_block();
+                b.ins().brif(intact, push_blk, &[], fallback_blk, &[]);
+                b.switch_to_block(push_blk);
+            }
             let mut i32_args = [ctx_val; MAX_DIRECT_ARITY as usize];
             for i in 0..arity {
                 i32_args[i] = match arg_known[i].const_i32() {

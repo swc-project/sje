@@ -150,6 +150,10 @@ impl Engine {
 /// Evaluation and function calls drain queued JavaScript microtasks before returning.
 /// Drive pending Rust futures with
 /// [`Self::await_promise`], [`Self::run_jobs`] or [`Self::poll_jobs`].
+///
+/// By default, a context expects a thread with at least 8 MiB of stack. Call
+/// [`Self::set_native_stack_limit`] on a thread with a smaller stack, such as a
+/// [`std::thread::spawn`] thread, which has 2 MiB.
 pub struct Context {
     heap: Heap,
     vm: Vm,
@@ -161,6 +165,32 @@ impl Context {
     /// exceptions cannot set or clear the reason.
     pub fn termination_reason(&self) -> Option<TerminationReason> {
         self.heap.termination_reason()
+    }
+
+    /// Sets how many bytes of the thread stack JavaScript may use when it re-enters the
+    /// interpreter from native code, for example in a getter, a `map` callback or a Proxy
+    /// trap. A call above the limit throws a `RangeError`. The default is 7 MiB.
+    ///
+    /// The limit counts from the outermost JavaScript call. Runaway recursion overflows the
+    /// stack and aborts the process if the thread has less stack left than the limit. Set
+    /// the limit below the stack size, with room for the frames of the host and for native
+    /// functions. Half of the stack size is a safe start.
+    ///
+    /// ```
+    /// use sje_embed::Engine;
+    ///
+    /// // A spawned thread has 2 MiB of stack by default.
+    /// std::thread::spawn(|| {
+    ///     let mut cx = Engine::new().context();
+    ///     cx.set_native_stack_limit(1024 * 1024);
+    ///     let name = cx.eval("function f() { [1].map(f) } try { f() } catch (e) { e.name }").unwrap();
+    ///     assert_eq!(cx.display(&name).unwrap(), "RangeError");
+    /// })
+    /// .join()
+    /// .unwrap();
+    /// ```
+    pub fn set_native_stack_limit(&mut self, bytes: usize) {
+        self.vm.set_native_stack_limit(bytes);
     }
 
     fn check_execution(&mut self) -> Result<()> {
@@ -219,11 +249,14 @@ impl Context {
     /// inside the module resolve relative to that file. The context caches the
     /// module and returns its namespace. Read exports with [`Self::get`].
     pub fn import_module(&mut self, path: &str) -> Result<Value> {
-        let result = self
-            .vm
-            .import_module(&mut self.heap, path)
-            .map(JsValue::from_obj_id);
-        self.finish_execution(result)
+        let loaded = self.vm.import_module(&mut self.heap, path);
+        let namespace = loaded.as_ref().ok().copied();
+        let value = self.finish_execution(loaded.map(JsValue::from_obj_id))?;
+        // A module with a top-level `await` can fail while the checkpoint drains jobs.
+        match namespace.and_then(|ns| self.vm.module_evaluation_error(ns)) {
+            Some(error) => finish(&mut self.heap, Err(error)),
+            None => Ok(value),
+        }
     }
 
     /// Calls a function with an undefined receiver.
@@ -288,6 +321,41 @@ mod tests {
         Engine::new().context()
     }
 
+    fn eval_on_stack(stack_size: usize, limit: Option<usize>, source: &'static str) -> String {
+        std::thread::Builder::new()
+            .stack_size(stack_size)
+            .spawn(move || {
+                let mut cx = context();
+                if let Some(limit) = limit {
+                    cx.set_native_stack_limit(limit);
+                }
+                let value = cx.eval(source).unwrap();
+                cx.display(&value).unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn native_stack_limit() {
+        const MIB: usize = 1024 * 1024;
+        let small = |source| eval_on_stack(2 * MIB, Some(MIB), source);
+
+        let map = "function f() { [1].map(f) } try { f() } catch (e) { e.name }";
+        assert_eq!(small(map), "RangeError");
+        assert_eq!(eval_on_stack(16 * MIB, None, map), "RangeError");
+
+        let getter = "var o = { get a() { return this.a } }; try { o.a } catch (e) { e.name }";
+        assert_eq!(small(getter), "RangeError");
+
+        let proxy = "var p = new Proxy({}, { get(t, k, r) { return r[k] } }); try { p.a } catch (e) { e.name }";
+        assert_eq!(small(proxy), "RangeError");
+
+        let bounded = "function f(n) { return n === 0 ? 0 : [n].map(() => f(n - 1))[0] + 1 } f(20)";
+        assert_eq!(small(bounded), "20");
+    }
+
     #[test]
     fn modules() -> Result<()> {
         let mut cx = context();
@@ -303,6 +371,24 @@ mod tests {
 
         let result = cx.import_module(&format!("{path}.missing"));
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn async_modules() -> Result<()> {
+        let mut cx = context();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/async-value.mjs");
+        let module = cx.import_module(path)?;
+        let value = cx.get(&module, "default")?;
+        assert_eq!(cx.read::<i32>(&value)?, 7);
+
+        let mut cx = context();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/async-failure.mjs");
+        let result = cx.import_module(path);
+        assert!(matches!(result, Err(Error::Exception { .. })));
+
+        let result = cx.import_module(path);
+        assert!(matches!(result, Err(Error::Exception { .. })));
         Ok(())
     }
 
@@ -363,7 +449,7 @@ mod tests {
         assert_eq!(cx.display(&n)?, "1");
 
         let start = cx.eval("() => { queueMicrotask(() => { n++ }); return () => n }")?;
-        cx.heap.gc_threshold = 1;
+        cx.heap.set_gc_threshold(1);
         let read = cx.call(&start, &[])?;
         let n = cx.call(&read, &[])?;
         assert_eq!(cx.display(&n)?, "2");
@@ -460,7 +546,7 @@ mod tests {
         let object = cx.eval("({ n: 42 })")?;
         let copy = object.clone();
         drop(object);
-        cx.heap.gc_threshold = 1;
+        cx.heap.set_gc_threshold(1);
         let read = cx.eval("o => { for (let i = 0; i < 64; ++i) ({}); return o.n }")?;
         let result = cx.call(&read, std::slice::from_ref(&copy))?;
         assert!(cx.heap.gc_collections > 0);

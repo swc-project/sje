@@ -52,6 +52,11 @@ impl ShapeIc {
 #[derive(Clone, Debug)]
 pub struct Shape {
     pub id: u32,
+    /// Id of the shape this one was reached from, or [`NO_PARENT`] for the root.
+    parent: u32,
+    /// Whether the shape may hold a key that is interned only weakly, so the garbage
+    /// collector can free the shape when no live object uses it.
+    collectible: bool,
     pub keys: Vec<StrId>,
     /// Whether `keys` holds an array index key, or `None` until a caller computes it.
     /// `keys` never changes, so the answer stays valid.
@@ -62,12 +67,72 @@ pub struct Shape {
     transitions: FxHashMap<StrId, u32>,
 }
 
+/// Sets bit `id` of `bits`, and returns whether it was clear.
+#[inline]
+fn set_bit(bits: &mut [u64], id: u32) -> bool {
+    let word = &mut bits[(id >> 6) as usize];
+    let bit = 1u64 << (id & 63);
+    let was_clear = *word & bit == 0;
+    *word |= bit;
+    was_clear
+}
+
+/// Panics because the code used the shape `id` after the garbage collector freed it.
+#[cold]
+#[inline(never)]
+fn freed_shape(id: u32) -> ! {
+    panic!("shape {id} was freed by the garbage collector")
+}
+
+/// Parent id of the root shape.
+const NO_PARENT: u32 = u32::MAX;
+
+impl Shape {
+    /// Removes the outgoing transition for `key`.
+    fn remove_transition(&mut self, key: StrId) {
+        let sentinel = (StrId(u32::MAX), 0);
+        if self.transitions.is_empty() {
+            let len = self.inline_transitions_len as usize;
+            if let Some(i) = self.inline_transitions[..len]
+                .iter()
+                .position(|e| e.0 == key)
+            {
+                self.inline_transitions[i] = self.inline_transitions[len - 1];
+                self.inline_transitions[len - 1] = sentinel;
+                self.inline_transitions_len -= 1;
+            }
+            return;
+        }
+        self.transitions.remove(&key);
+        for entry in &mut self.inline_transitions {
+            if entry.0 == key {
+                *entry = sentinel;
+            }
+        }
+        if self.transitions.is_empty() {
+            // Back to the inline layout, which holds every edge.
+            self.inline_transitions = [sentinel; INLINE_TRANSITIONS];
+            self.inline_transitions_len = 0;
+        }
+    }
+}
+
 /// Arena of immutable transition-tree shapes.
+///
+/// Shape ids are never reused, so an id that a cache still holds never names a different
+/// shape. The garbage collector frees a shape that has a weakly interned key and that no
+/// live object uses, and a freed shape keeps only an empty table entry.
 #[derive(Debug)]
 pub struct ShapeTable {
-    shapes: Vec<Shape>,
+    shapes: Vec<Option<Box<Shape>>>,
     last_lit_keys: [StrId; 4],
     last_lit_shape: u32,
+    /// Ids of the shapes that the garbage collector may free.
+    collectible: Vec<u32>,
+    /// Bit set of the weakly interned string ids; see [`Self::set_weak_key`].
+    weak_keys: Vec<u64>,
+    /// Number of freed shapes.
+    freed: usize,
 }
 
 impl Default for ShapeTable {
@@ -83,18 +148,130 @@ impl ShapeTable {
     /// Creates a new shape table containing the empty root shape (`id = 0`).
     pub fn new() -> Self {
         Self {
-            shapes: vec![Shape {
+            shapes: vec![Some(Box::new(Shape {
                 id: 0,
+                parent: NO_PARENT,
+                collectible: false,
                 keys: Vec::new(),
                 has_index_key: Cell::new(Some(false)),
                 key_to_slot: FxHashMap::default(),
                 inline_transitions: [(StrId(u32::MAX), 0); INLINE_TRANSITIONS],
                 inline_transitions_len: 0,
                 transitions: FxHashMap::default(),
-            }],
+            }))],
             last_lit_keys: [StrId(u32::MAX); 4],
             last_lit_shape: 0,
+            collectible: Vec::new(),
+            weak_keys: Vec::new(),
+            freed: 0,
         }
+    }
+
+    /// Returns the live shape `id`.
+    #[inline(always)]
+    fn shape(&self, id: u32) -> &Shape {
+        match &self.shapes[id as usize] {
+            Some(shape) => shape,
+            None => freed_shape(id),
+        }
+    }
+
+    /// Returns the live shape `id` for mutation.
+    #[inline(always)]
+    fn shape_mut(&mut self, id: u32) -> &mut Shape {
+        match &mut self.shapes[id as usize] {
+            Some(shape) => shape,
+            None => freed_shape(id),
+        }
+    }
+
+    /// Records that `key` is a weakly interned string, so a shape that gets `key` as a key
+    /// is collectible.
+    pub fn set_weak_key(&mut self, key: StrId) {
+        let word = (key.0 >> 6) as usize;
+        if word >= self.weak_keys.len() {
+            self.weak_keys.resize(word + 1, 0);
+        }
+        self.weak_keys[word] |= 1 << (key.0 & 63);
+    }
+
+    /// Records that `key` is no longer a weakly interned string.
+    pub fn clear_weak_key(&mut self, key: StrId) {
+        if let Some(word) = self.weak_keys.get_mut((key.0 >> 6) as usize) {
+            *word &= !(1 << (key.0 & 63));
+        }
+    }
+
+    #[inline]
+    fn is_weak_key(&self, key: StrId) -> bool {
+        self.weak_keys
+            .get((key.0 >> 6) as usize)
+            .is_some_and(|word| word & (1 << (key.0 & 63)) != 0)
+    }
+
+    /// Returns the number of shapes that the garbage collector has not freed.
+    pub fn live_len(&self) -> usize {
+        self.shapes.len() - self.freed
+    }
+
+    /// Returns whether the garbage collector may free some shape.
+    #[inline]
+    pub fn has_collectible(&self) -> bool {
+        !self.collectible.is_empty()
+    }
+
+    /// Frees the collectible shapes that no live shape needs, and returns how many it freed.
+    ///
+    /// `used` lists the distinct shapes of the live objects. A shape stays when it is in
+    /// `used` or is an ancestor of such a shape, because a transition reaches a shape through
+    /// its parent. `mark_key` is called for each key of a live shape. A collectible shape
+    /// whose keys are all pinned by now stays and stops being collectible.
+    pub fn collect(&mut self, used: &[u32], mut mark_key: impl FnMut(StrId)) -> usize {
+        let mut live = vec![0u64; self.shapes.len().div_ceil(64)];
+        for &id in used {
+            if !set_bit(&mut live, id) {
+                continue;
+            }
+            let shape = self.shape(id);
+            for &key in &shape.keys {
+                mark_key(key);
+            }
+            let mut parent = shape.parent;
+            while parent != NO_PARENT && set_bit(&mut live, parent) {
+                parent = self.shape(parent).parent;
+            }
+        }
+        let mut freed = 0;
+        let mut kept = Vec::new();
+        for id in core::mem::take(&mut self.collectible) {
+            let word = live[(id >> 6) as usize];
+            if word & (1 << (id & 63)) != 0 {
+                kept.push(id);
+                continue;
+            }
+            if !self.shape(id).keys.iter().any(|&key| self.is_weak_key(key)) {
+                self.shape_mut(id).collectible = false;
+                continue;
+            }
+            let (parent, key) = {
+                let shape = self.shape(id);
+                (
+                    shape.parent,
+                    *shape.keys.last().expect("collectible shape has a key"),
+                )
+            };
+            if let Some(Some(parent)) = self.shapes.get_mut(parent as usize) {
+                parent.remove_transition(key);
+            }
+            self.shapes[id as usize] = None;
+            freed += 1;
+        }
+        self.collectible = kept;
+        self.freed += freed;
+        // A cached literal key can name a string that the collector frees next.
+        self.last_lit_keys = [StrId(u32::MAX); 4];
+        self.last_lit_shape = 0;
+        freed
     }
 
     /// Resolves (or creates) the hidden-class shape reached from `EMPTY_SHAPE_ID`
@@ -132,7 +309,7 @@ impl ShapeTable {
     /// Returns whether the shape `id` has a key for which `is_index` returns `true`,
     /// and caches the answer in the shape.
     pub fn has_index_key(&self, id: u32, is_index: impl Fn(StrId) -> bool) -> bool {
-        let shape = &self.shapes[id as usize];
+        let shape = self.shape(id);
         if let Some(known) = shape.has_index_key.get() {
             return known;
         }
@@ -143,13 +320,13 @@ impl ShapeTable {
 
     #[inline(always)]
     pub fn get(&self, id: u32) -> &Shape {
-        &self.shapes[id as usize]
+        self.shape(id)
     }
 
     /// Looks up the slot index of `key` in `shape_id`.
     #[inline]
     pub fn lookup_slot(&self, shape_id: u32, key: StrId) -> Option<u32> {
-        let shape = &self.shapes[shape_id as usize];
+        let shape = self.shape(shape_id);
         let len = shape.keys.len();
         if len == 0 {
             return None;
@@ -168,7 +345,7 @@ impl ShapeTable {
     /// Looks up an existing outgoing transition from `shape_id` for `key` without creating one.
     #[inline]
     pub fn lookup_transition(&self, shape_id: u32, key: StrId) -> Option<u32> {
-        let shape = &self.shapes[shape_id as usize];
+        let shape = self.shape(shape_id);
         let inline_len = shape.inline_transitions_len as usize;
         if inline_len > 0 {
             if shape.inline_transitions[0].0 == key {
@@ -188,7 +365,7 @@ impl ShapeTable {
     /// Returns `None` if adding `key` exceeds `MAX_SHAPE_PROPERTIES`.
     #[inline]
     pub fn transition(&mut self, shape_id: u32, key: StrId) -> Option<(u32, u32)> {
-        let shape = &mut self.shapes[shape_id as usize];
+        let shape = self.shape_mut(shape_id);
         let slot = shape.keys.len() as u32;
         let inline_len = shape.inline_transitions_len as usize;
         if inline_len > 0 {
@@ -211,19 +388,20 @@ impl ShapeTable {
 
     #[cold]
     fn transition_slow(&mut self, shape_id: u32, key: StrId) -> Option<(u32, u32)> {
-        let current_len = self.shapes[shape_id as usize].keys.len();
-        if current_len >= MAX_SHAPE_PROPERTIES {
+        let current_len = self.shape(shape_id).keys.len();
+        // Ids are never reused, so the table can run out of them.
+        if current_len >= MAX_SHAPE_PROPERTIES || self.shapes.len() >= NO_PARENT as usize {
             return None;
         }
 
         let new_id = self.shapes.len() as u32;
         let slot = current_len as u32;
         let mut keys = Vec::with_capacity(current_len + 1);
-        keys.extend_from_slice(&self.shapes[shape_id as usize].keys);
+        keys.extend_from_slice(&self.shape(shape_id).keys);
         keys.push(key);
 
         let key_to_slot = if keys.len() > SMALL_SHAPE_LINEAR_LIMIT {
-            let parent = &self.shapes[shape_id as usize];
+            let parent = self.shape(shape_id);
             if parent.key_to_slot.is_empty() {
                 let mut map = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
                 for (i, &k) in keys.iter().enumerate() {
@@ -239,17 +417,23 @@ impl ShapeTable {
             FxHashMap::default()
         };
 
-        self.shapes.push(Shape {
+        let collectible = self.shape(shape_id).collectible || self.is_weak_key(key);
+        if collectible {
+            self.collectible.push(new_id);
+        }
+        self.shapes.push(Some(Box::new(Shape {
             id: new_id,
+            parent: shape_id,
+            collectible,
             keys,
             has_index_key: Cell::new(None),
             key_to_slot,
             inline_transitions: [(StrId(u32::MAX), 0); INLINE_TRANSITIONS],
             inline_transitions_len: 0,
             transitions: FxHashMap::default(),
-        });
+        })));
 
-        let parent = &mut self.shapes[shape_id as usize];
+        let parent = self.shape_mut(shape_id);
         let inline_len = parent.inline_transitions_len as usize;
         if parent.transitions.is_empty() && inline_len < INLINE_TRANSITIONS {
             parent.inline_transitions[inline_len] = (key, new_id);

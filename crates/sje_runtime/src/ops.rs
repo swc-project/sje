@@ -7,10 +7,55 @@ use num_traits::{Signed, ToPrimitive as NumToPrimitive, Zero};
 use sje_value::{JsValue, ObjId, StrId, format_js_i32, format_js_number, to_int32, to_uint32};
 
 use crate::{
+    binary::{TypedArrayKind, f16_bits_to_f64},
     error::{JsError, JsResult},
-    heap::{FnNameSlot, Heap, JsInvoker, NoopInvoker, PropKey, PropKind},
+    exotic::{ExoticObject, PromiseStatus},
+    heap::{FnNameSlot, Heap, JsInvoker, MAX_STRING_BYTES, NoopInvoker, PropKey, PropKind},
     shape::ShapeIc,
 };
+
+/// Formats the function value named `name` the way `console.log` shows it.
+fn console_function_text(name: &str) -> String {
+    if name.is_empty() {
+        "[Function (anonymous)]".to_owned()
+    } else {
+        format!("[Function: {name}]")
+    }
+}
+
+/// Joins the `name` and `message` of an error as `name: message`.
+fn join_error_header(name: String, msg: String) -> String {
+    if name.is_empty() {
+        return msg;
+    }
+    if msg.is_empty() {
+        return name;
+    }
+    format!("{name}: {msg}")
+}
+
+/// The number of typed array elements or buffer bytes that the console shows, as in Node.js.
+const CONSOLE_BINARY_ITEMS: usize = 100;
+
+/// Returns `... 2 more items` for the `hidden` items that the console leaves out, if any.
+fn console_more_items(hidden: usize, unit: &str) -> Option<String> {
+    let plural = if hidden == 1 { "" } else { "s" };
+    (hidden > 0).then(|| format!("... {hidden} more {unit}{plural}"))
+}
+
+/// Joins `items` as `prefix { a, b }`, or `prefix {}` when there are none.
+fn console_braced(prefix: &str, items: &[String]) -> String {
+    let prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix} ")
+    };
+    if items.is_empty() {
+        format!("{prefix}{{}}")
+    } else {
+        format!("{prefix}{{ {} }}", items.join(", "))
+    }
+}
 
 /// Boxes a non-negative length or index without an `f64` round-trip when it
 /// fits in an inline `i32`.
@@ -48,7 +93,7 @@ impl PrimitiveHint {
 fn concat_two_strs(a: &str, b: &str) -> String {
     let a_len = a.len();
     let b_len = b.len();
-    let total = a_len.checked_add(b_len).expect("string length overflow");
+    let total = a_len + b_len;
     let mut out = String::with_capacity(total);
     // SAFETY: `a` and `b` are valid UTF-8 and `out` has capacity >= `total`.
     unsafe {
@@ -386,13 +431,7 @@ impl Heap {
                 self.value_to_string_inner(msg_val, visited, depth + 1)
             };
             visited.pop();
-            if name.is_empty() {
-                return msg;
-            }
-            if msg.is_empty() {
-                return name;
-            }
-            return format!("{name}: {msg}");
+            return join_error_header(name, msg);
         }
         if let Some(prim) = self.convertible_wrapper_value(val) {
             return self.value_to_string_inner(prim, visited, depth);
@@ -462,55 +501,386 @@ impl Heap {
         if let Some(bid) = val.as_bigint_id() {
             return format!("{}n", self.get_bigint(bid));
         }
+        if let Some(n) = val.as_number() {
+            return if n == 0.0 && n.is_sign_negative() {
+                "-0".to_owned()
+            } else {
+                self.value_to_string(val)
+            };
+        }
+        if let Some(fid) = val.as_func_id() {
+            return console_function_text(self.get_str(self.get_closure(fid).name));
+        }
+        if let Some(nid) = val.as_native_fn_id() {
+            return console_function_text(self.get_str(self.native_fn(nid).name));
+        }
         if depth > 4 {
             return "[Object]".to_owned();
         }
         if let Some(aid) = val.as_arr_id() {
-            let elems = &self.get_array(aid).elements;
-            let mut out = String::from("[ ");
-            for (idx, &el) in elems.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                if let Some(sid) = el.as_str_id() {
-                    out.push('\'');
-                    out.push_str(self.get_str(sid));
-                    out.push('\'');
-                } else {
-                    out.push_str(&self.format_console_value(el, depth + 1));
-                }
-            }
-            out.push_str(" ]");
-            return out;
+            return self.format_console_array(self.get_array(aid).elements.as_slice(), depth);
+        }
+        if let Some(mid) = val.as_map_id() {
+            let items = self
+                .get_map(mid)
+                .entries
+                .iter()
+                .flatten()
+                .map(|&(k, v)| {
+                    format!(
+                        "{} => {}",
+                        self.format_console_nested(k, depth + 1),
+                        self.format_console_nested(v, depth + 1)
+                    )
+                })
+                .collect::<Vec<_>>();
+            return console_braced(&format!("Map({})", items.len()), &items);
+        }
+        if let Some(sid) = val.as_set_id() {
+            let items = self
+                .get_set(sid)
+                .entries
+                .iter()
+                .flatten()
+                .map(|&v| self.format_console_nested(v, depth + 1))
+                .collect::<Vec<_>>();
+            return console_braced(&format!("Set({})", items.len()), &items);
         }
         if let Some(oid) = val.as_obj_id() {
             if self.is_branded_error(oid) {
                 return self.value_to_string(val);
             }
-            let keys = self.object_own_keys(oid);
-            if keys.is_empty() {
-                return "{}".to_owned();
+            if let Some(name) = self.builtin_constructor_name(oid) {
+                return console_function_text(&name);
             }
-            let mut out = String::from("{ ");
-            for (idx, key) in keys.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(self.get_str(key));
-                out.push_str(": ");
-                let v = self.get_object_prop(oid, key);
-                if let Some(sid) = v.as_str_id() {
-                    out.push('\'');
-                    out.push_str(self.get_str(sid));
-                    out.push('\'');
-                } else {
-                    out.push_str(&self.format_console_value(v, depth + 1));
-                }
+            if let Some(text) = self.format_console_exotic(oid, depth) {
+                return text;
             }
-            out.push_str(" }");
-            return out;
+            return self.format_console_object(oid, depth);
         }
         self.value_to_string(val)
+    }
+
+    /// Formats `val` like [`Heap::format_console_value`], and reads the `name` and
+    /// `message` of an error object through its accessors.
+    ///
+    /// The `&self` formatter cannot run JavaScript, so it reads the stored
+    /// placeholder of an accessor property. A getter that throws leaves the
+    /// result of [`Heap::format_console_value`]. Errors nested in other values
+    /// still use the `&self` formatter.
+    pub fn format_console_value_invoking(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        val: JsValue,
+    ) -> String {
+        if let Some(oid) = val.as_obj_id()
+            && self.is_branded_error(oid)
+        {
+            let mark = self.push_gc_roots(&[val]);
+            let header = self.error_header_invoking(invoker, val);
+            self.truncate_gc_roots(mark);
+            if let Ok(header) = header {
+                return header;
+            }
+        }
+        self.format_console_value(val, 0)
+    }
+
+    fn error_header_invoking(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        err: JsValue,
+    ) -> JsResult<String> {
+        let name_val = self.get_property_invoker(invoker, err, self.well_known.name)?;
+        let name = if name_val.is_undefined() {
+            "Error".to_owned()
+        } else {
+            self.value_to_string(name_val)
+        };
+        let msg_val = self.get_property_invoker(invoker, err, self.well_known.message)?;
+        let msg = if msg_val.is_undefined() {
+            String::new()
+        } else {
+            self.value_to_string(msg_val)
+        };
+        Ok(join_error_header(name, msg))
+    }
+
+    /// Formats `val` as a child of an array, object, or collection: strings are quoted.
+    fn format_console_nested(&self, val: JsValue, depth: usize) -> String {
+        match val.as_str_id() {
+            Some(sid) => format!("'{}'", self.get_str(sid)),
+            None => self.format_console_value(val, depth),
+        }
+    }
+
+    fn format_console_array(&self, elems: &[JsValue], depth: usize) -> String {
+        let mut items = Vec::new();
+        let mut idx = 0;
+        while idx < elems.len() {
+            if elems[idx].is_empty() {
+                let holes = elems[idx..].iter().take_while(|e| e.is_empty()).count();
+                let plural = if holes == 1 { "" } else { "s" };
+                items.push(format!("<{holes} empty item{plural}>"));
+                idx += holes;
+            } else {
+                items.push(self.format_console_nested(elems[idx], depth + 1));
+                idx += 1;
+            }
+        }
+        if items.is_empty() {
+            return "[]".to_owned();
+        }
+        format!("[ {} ]", items.join(", "))
+    }
+
+    /// Formats a `Date`, `RegExp`, `Promise`, primitive wrapper, or binary data object with
+    /// its own enumerable properties, or returns `None` for any other object.
+    fn format_console_exotic(&self, oid: ObjId, depth: usize) -> Option<String> {
+        let obj = self.get_object(oid);
+        if !obj.has_exotic() {
+            return None;
+        }
+        let props = self.format_console_properties(oid, depth);
+        let with_props = |base: String| {
+            if props.is_empty() {
+                base
+            } else {
+                console_braced(&base, &props)
+            }
+        };
+        match obj.exotic()? {
+            ExoticObject::Date(ms) => Some(with_props(
+                crate::builtins_ext::format_iso(*ms).unwrap_or_else(|_| "Invalid Date".to_owned()),
+            )),
+            ExoticObject::RegExp(state) => Some(with_props(crate::regexp::regexp_literal_text(
+                &state.compiled,
+            ))),
+            ExoticObject::Promise(state) => {
+                let state_text = match state.status {
+                    PromiseStatus::Pending => "<pending>".to_owned(),
+                    PromiseStatus::Fulfilled(v) => self.format_console_nested(v, depth + 1),
+                    PromiseStatus::Rejected(v) => {
+                        format!("<rejected> {}", self.format_console_nested(v, depth + 1))
+                    }
+                };
+                let mut items = vec![state_text];
+                items.extend(props);
+                Some(console_braced("Promise", &items))
+            }
+            ExoticObject::PrimitiveWrapper(prim) => {
+                let kind = if prim.is_string() {
+                    "String"
+                } else if prim.is_bool() {
+                    "Boolean"
+                } else if prim.is_bigint() {
+                    "BigInt"
+                } else if prim.is_symbol() {
+                    "Symbol"
+                } else {
+                    "Number"
+                };
+                Some(with_props(format!(
+                    "[{kind}: {}]",
+                    self.format_console_nested(*prim, depth + 1)
+                )))
+            }
+            ExoticObject::TypedArray(state) => {
+                let len = self.typed_array_len(oid);
+                let shown = len.min(CONSOLE_BINARY_ITEMS);
+                let mut items = Vec::with_capacity(shown + 1 + props.len());
+                if let Some(ExoticObject::ArrayBuffer(buffer)) =
+                    self.get_object(state.buffer).exotic()
+                    && shown > 0
+                {
+                    let size = state.kind.elem_size();
+                    let bytes = &buffer.data[state.byte_offset..][..shown * size];
+                    items.extend(
+                        bytes
+                            .chunks_exact(size)
+                            .map(|elem| self.console_typed_array_elem(state.kind, elem)),
+                    );
+                }
+                items.extend(console_more_items(len - shown, "item"));
+                items.extend(props);
+                let prefix = self.console_class_prefix(oid, state.kind.name(), Some(len));
+                Some(if items.is_empty() {
+                    format!("{prefix} []")
+                } else {
+                    format!("{prefix} [ {} ]", items.join(", "))
+                })
+            }
+            ExoticObject::ArrayBuffer(state) => {
+                let len = state.data.len();
+                let mut items = vec![if state.detached {
+                    "(detached)".to_owned()
+                } else {
+                    let shown = len.min(CONSOLE_BINARY_ITEMS);
+                    let bytes = state.data[..shown]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .chain(console_more_items(len - shown, "byte"))
+                        .collect::<Vec<_>>();
+                    format!("[Uint8Contents]: <{}>", bytes.join(" "))
+                }];
+                items.push(format!("[byteLength]: {len}"));
+                items.extend(props);
+                let class = if state.shared {
+                    "SharedArrayBuffer"
+                } else {
+                    "ArrayBuffer"
+                };
+                Some(console_braced(
+                    &self.console_class_prefix(oid, class, None),
+                    &items,
+                ))
+            }
+            ExoticObject::DataView(state) => {
+                let byte_len = self.data_view_byte_len(oid);
+                // The `byteOffset` getter throws for a view that is out of bounds.
+                let byte_offset = byte_len
+                    .map_or_else(|| "undefined".to_owned(), |_| state.byte_offset.to_string());
+                let mut items = vec![
+                    format!("[byteLength]: {}", byte_len.unwrap_or(0)),
+                    format!("[byteOffset]: {byte_offset}"),
+                    format!(
+                        "[buffer]: {}",
+                        self.format_console_nested(JsValue::from_obj_id(state.buffer), depth + 1)
+                    ),
+                ];
+                items.extend(props);
+                Some(console_braced(
+                    &self.console_class_prefix(oid, "DataView", None),
+                    &items,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Formats the stored bytes of one typed array element. This does not allocate a
+    /// heap value, so it also works for `BigInt` elements.
+    fn console_typed_array_elem(&self, kind: TypedArrayKind, bytes: &[u8]) -> String {
+        fn read<const N: usize>(bytes: &[u8]) -> [u8; N] {
+            bytes.try_into().unwrap()
+        }
+        let number = match kind {
+            TypedArrayKind::BigInt64 => return format!("{}n", i64::from_ne_bytes(read(bytes))),
+            TypedArrayKind::BigUint64 => return format!("{}n", u64::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Int8 => f64::from(i8::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => f64::from(bytes[0]),
+            TypedArrayKind::Int16 => f64::from(i16::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Uint16 => f64::from(u16::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Int32 => f64::from(i32::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Uint32 => f64::from(u32::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Float16 => f16_bits_to_f64(u16::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Float32 => f64::from(f32::from_ne_bytes(read(bytes))),
+            TypedArrayKind::Float64 => f64::from_ne_bytes(read(bytes)),
+        };
+        self.format_console_value(JsValue::from_number(number), 0)
+    }
+
+    /// Returns the console prefix of an instance of the built-in `class`, with its element
+    /// count if it has one: `Uint8Array(2)`, `Sub(2) [Uint8Array]` for a subclass, or
+    /// `[Uint8Array(2): null prototype]`.
+    fn console_class_prefix(&self, oid: ObjId, class: &str, len: Option<usize>) -> String {
+        let len = len.map(|len| format!("({len})")).unwrap_or_default();
+        match self.console_constructor_name(oid) {
+            None => format!("[{class}{len}: null prototype]"),
+            Some(name) if name == class => format!("{class}{len}"),
+            Some(name) => format!("{name}{len} [{class}]"),
+        }
+    }
+
+    /// Formats each own enumerable property of `oid` as `key: value`, showing an accessor
+    /// as `[Getter]`, `[Setter]`, or `[Getter/Setter]` without calling it.
+    fn format_console_properties(&self, oid: ObjId, depth: usize) -> Vec<String> {
+        let attrs = self.get_object(oid).attrs();
+        self.object_own_keys(oid)
+            .into_iter()
+            .map(|key| {
+                let accessor = attrs
+                    .and_then(|a| a.get(&PropKey::Str(key)))
+                    .and_then(|a| match a.kind {
+                        PropKind::Accessor { get, set } => Some((get, set)),
+                        PropKind::Data { .. } => None,
+                    });
+                let text = match accessor {
+                    Some((get, set)) => match (get.is_undefined(), set.is_undefined()) {
+                        (false, false) => "[Getter/Setter]".to_owned(),
+                        (true, false) => "[Setter]".to_owned(),
+                        _ => "[Getter]".to_owned(),
+                    },
+                    None => self.format_console_nested(self.get_object_prop(oid, key), depth + 1),
+                };
+                format!("{}: {text}", self.get_str(key))
+            })
+            .collect()
+    }
+
+    fn format_console_object(&self, oid: ObjId, depth: usize) -> String {
+        let items = self.format_console_properties(oid, depth);
+        let prefix = match self.console_constructor_name(oid) {
+            None => "[Object: null prototype]".to_owned(),
+            Some(name) if name == "Object" => String::new(),
+            Some(name) => name,
+        };
+        console_braced(&prefix, &items)
+    }
+
+    /// Returns the name of the nearest `constructor` function on the prototype chain of
+    /// `oid`, or `None` when the chain has none.
+    fn console_constructor_name(&self, oid: ObjId) -> Option<String> {
+        let proto = self.get_object(oid).prototype.as_obj_id()?;
+        let ctor = self.get_object_prop(proto, self.well_known.constructor);
+        let name = if let Some(fid) = ctor.as_func_id() {
+            self.get_closure(fid).name
+        } else if let Some(nid) = ctor.as_native_fn_id() {
+            self.native_fn(nid).name
+        } else {
+            return self.builtin_constructor_name(ctor.as_obj_id()?);
+        };
+        Some(self.get_str(name).to_owned())
+    }
+
+    /// Returns the `name` of the built-in function object `oid`, or `None` if `oid` is
+    /// not a built-in function object.
+    fn builtin_constructor_name(&self, oid: ObjId) -> Option<String> {
+        self.get_object(oid).rare()?.native_call?;
+        let name = self
+            .get_object_prop(oid, self.well_known.name)
+            .as_str_id()?;
+        Some(self.get_str(name).to_owned())
+    }
+
+    /// Formats an uncaught exception for a host to print.
+    ///
+    /// A thrown value prints as `Uncaught ` followed by its console form, such as
+    /// `Uncaught Error: boom` or `Uncaught 5`. A native runtime error prints as
+    /// `Kind: message`.
+    pub fn format_uncaught(&self, err: &JsError) -> String {
+        match err {
+            JsError::Thrown(val) => format!("Uncaught {}", self.format_console_value(*val, 0)),
+            JsError::Runtime { .. } => err.to_string(),
+        }
+    }
+
+    /// Formats an uncaught exception like [`Heap::format_uncaught`], and reads the
+    /// `name` and `message` of a thrown error through its accessors with `invoker`.
+    pub fn format_uncaught_invoking(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        err: &JsError,
+    ) -> String {
+        match err {
+            JsError::Thrown(val) => {
+                format!(
+                    "Uncaught {}",
+                    self.format_console_value_invoking(invoker, *val)
+                )
+            }
+            JsError::Runtime { .. } => err.to_string(),
+        }
     }
 
     /// Converts a `JsValue` into an interned property key `StrId`.
@@ -521,10 +891,10 @@ impl Heap {
         }
         if let Some(n) = val.as_i32() {
             let mut buf = [0u8; 12];
-            return self.intern(sje_value::format_i32_buf(n, &mut buf));
+            return self.intern_weak(sje_value::format_i32_buf(n, &mut buf));
         }
         let s = self.value_to_string(val);
-        self.intern(&s)
+        self.intern_weak(&s)
     }
 
     /// Evaluates ECMAScript `ToString` as a `JsValue` string handle.
@@ -751,16 +1121,19 @@ impl Heap {
         &mut self,
         sa_id: StrId,
         sb_id: StrId,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let sa = self.get_string(sa_id);
         let sb = self.get_string(sb_id);
         let a_len = sa.len();
         if a_len == 0 {
-            return sb_id;
+            return Some(sb_id);
         }
         let b_len = sb.len();
         if b_len == 0 {
-            return sa_id;
+            return Some(sa_id);
+        }
+        if a_len + b_len > MAX_STRING_BYTES {
+            return None;
         }
         let is_ascii = sa.is_ascii() && sb.is_ascii();
         if !is_ascii
@@ -768,20 +1141,23 @@ impl Heap {
         {
             let mut units = self.string_units(sa_id);
             units.extend(self.string_units(sb_id));
-            return self.alloc_utf16(&units);
+            return Some(self.alloc_utf16(&units));
         }
         let a_ptr = sa.as_bytes().as_ptr();
         let b_ptr = sb.as_bytes().as_ptr();
         // SAFETY: Both `a_ptr` and `b_ptr` point into fixed owned/arena buffers that
         // remain valid while allocating the destination string.
-        unsafe {
-            self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(a_ptr, a_len, b_ptr, b_len, is_ascii)
-        }
+        Some(unsafe {
+            self.alloc_concat_two_raw_inner::<CHECK_LIMITS>(
+                sa_id, a_ptr, a_len, b_ptr, b_len, is_ascii,
+            )
+        })
     }
 
-    /// No-limits AOT fast path for concatenating two strings.
+    /// No-limits AOT fast path for concatenating two strings. Returns `None`
+    /// when the result is longer than [`MAX_STRING_BYTES`].
     #[inline]
-    pub fn concat_str_str_no_limits(&mut self, sa_id: StrId, sb_id: StrId) -> StrId {
+    pub fn concat_str_str_no_limits(&mut self, sa_id: StrId, sb_id: StrId) -> Option<StrId> {
         self.concat_str_str_inner::<false>(sa_id, sb_id)
     }
 
@@ -793,19 +1169,19 @@ impl Heap {
     ) -> Option<JsValue> {
         if let Some(sa_id) = a.as_str_id() {
             if let Some(n) = b.as_i32() {
-                return Some(JsValue::from_str_id(
-                    self.alloc_concat_str_i32_inner::<CHECK_LIMITS>(sa_id, n),
-                ));
+                return self
+                    .alloc_concat_str_i32_inner::<CHECK_LIMITS>(sa_id, n)
+                    .map(JsValue::from_str_id);
             }
             if let Some(sb_id) = b.as_str_id() {
-                return Some(JsValue::from_str_id(
-                    self.concat_str_str_inner::<CHECK_LIMITS>(sa_id, sb_id),
-                ));
+                return self
+                    .concat_str_str_inner::<CHECK_LIMITS>(sa_id, sb_id)
+                    .map(JsValue::from_str_id);
             }
         } else if let (Some(n), Some(sb_id)) = (a.as_i32(), b.as_str_id()) {
-            return Some(JsValue::from_str_id(
-                self.alloc_concat_i32_str_inner::<CHECK_LIMITS>(n, sb_id),
-            ));
+            return self
+                .alloc_concat_i32_str_inner::<CHECK_LIMITS>(n, sb_id)
+                .map(JsValue::from_str_id);
         }
         None
     }
@@ -858,8 +1234,17 @@ impl Heap {
             if let Some(res) = self.add_str_fast(a, b) {
                 return Ok(res);
             }
+            // Reject an over-long string operand before `value_to_string` copies it.
+            let str_len =
+                |heap: &Self, v: JsValue| v.as_str_id().map_or(0, |id| heap.get_string(id).len());
+            if str_len(self, a) + str_len(self, b) > MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
+            }
             let sa = self.value_to_string(a);
             let sb = self.value_to_string(b);
+            if sa.len() + sb.len() > MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
+            }
             let out = concat_two_strs(&sa, &sb);
             let id = self.alloc_string(out);
             return Ok(JsValue::from_str_id(id));
@@ -1407,6 +1792,10 @@ impl Heap {
         let mut is_own = true;
         while let Some(oid) = cur {
             let obj = self.get_object(oid);
+            if !is_own && obj.has_exotic() && self.is_proxy_obj(oid) {
+                // An inherited property of a Proxy prototype is read by its `[[Get]]`.
+                return self.proxy_get(invoker, oid, pkey, receiver);
+            }
             if obj.has_exotic()
                 && let Some(cell) = self.mapped_argument_cell(oid, pkey)
             {
@@ -1559,7 +1948,7 @@ impl Heap {
                 let len = self.get_property_invoker(invoker, src_val, self.well_known.length)?;
                 let len = self.to_number(len) as usize;
                 (0..len)
-                    .map(|i| PropKey::Str(self.intern(&i.to_string())))
+                    .map(|i| PropKey::Str(self.intern_weak(&i.to_string())))
                     .collect()
             } else {
                 self.own_property_keys_val(invoker, src_val)?
@@ -1813,7 +2202,7 @@ impl Heap {
 
         if let Some(sid) = target.as_str_id() {
             if key == self.well_known.length {
-                let len = self.get_string(sid).utf16_len();
+                let len = self.string_utf16_len(sid);
                 return Ok(from_usize_len(len));
             }
             if let Ok(idx) = self.get_str(key).parse::<usize>() {
@@ -1950,11 +2339,8 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
                 return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
-            if key == self.well_known.size {
-                return Ok(from_usize_len(self.get_map(mid).len));
-            }
-            if let Some(&method) = self.map_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.map_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -1974,11 +2360,8 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
                 return self.get_inherited_prop(invoker, proto, pkey, receiver);
             }
-            if key == self.well_known.size {
-                return Ok(from_usize_len(self.get_set(sid).len));
-            }
-            if let Some(&method) = self.set_methods.get(&key) {
-                return Ok(JsValue::from_native_fn_id(method));
+            if let Some(value) = self.proto_own_data_prop(self.protos.set_proto, key) {
+                return Ok(value);
             }
             return self.get_object_prop_invoker(
                 invoker,
@@ -2214,6 +2597,10 @@ impl Heap {
         } else {
             let mut proto = self.get_object(obj_id).prototype;
             while let Some(pid) = proto.as_obj_id() {
+                if self.is_proxy_obj(pid) {
+                    // A Proxy prototype handles the write with its `[[Set]]`.
+                    return self.ordinary_set(invoker, proto, pkey, value, receiver);
+                }
                 proto = self.get_object(pid).prototype;
             }
             if !proto.is_null() {
@@ -2395,6 +2782,17 @@ impl Heap {
         }
 
         if let Some(mid) = target.as_map_id() {
+            let extra = self.get_map(mid).extra_props;
+            if let Some(done) = self.set_inherited_collection_prop(
+                invoker,
+                extra,
+                self.protos.map_proto,
+                target,
+                pkey,
+                value,
+            )? {
+                return Ok(done);
+            }
             let extra = match self.get_map(mid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2407,6 +2805,17 @@ impl Heap {
         }
 
         if let Some(sid) = target.as_set_id() {
+            let extra = self.get_set(sid).extra_props;
+            if let Some(done) = self.set_inherited_collection_prop(
+                invoker,
+                extra,
+                self.protos.set_proto,
+                target,
+                pkey,
+                value,
+            )? {
+                return Ok(done);
+            }
             let extra = match self.get_set(sid).extra_props {
                 Some(id) => id,
                 None => {
@@ -2460,7 +2869,7 @@ impl Heap {
             if let PropKey::Str(key) = pkey
                 && (key == self.well_known.length
                     || crate::proxy_reflect::parse_canonical_array_index(self.get_str(key))
-                        .is_some_and(|idx| idx < self.get_string(sid).utf16_len()))
+                        .is_some_and(|idx| idx < self.string_utf16_len(sid)))
             {
                 // The `length` and index properties of a string are not writable.
                 return Ok(false);
@@ -2478,6 +2887,47 @@ impl Heap {
             return Ok(false);
         };
         self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, target)
+    }
+
+    /// Applies an inherited setter or non-writable data property for a write of `pkey`
+    /// to the `Map` or `Set` `receiver`, whose ordinary own properties are in `extra`.
+    /// A collection without a prototype override inherits from `proto`, but `extra`
+    /// inherits from `Object.prototype`. For example, `map.size = 1` must respect the
+    /// setter-less `Map.prototype.size` accessor. Returns the result of the write when it
+    /// is done here, and `None` when the caller must write an own property.
+    fn set_inherited_collection_prop(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        extra: Option<ObjId>,
+        proto: ObjId,
+        receiver: JsValue,
+        pkey: PropKey,
+        value: JsValue,
+    ) -> JsResult<Option<bool>> {
+        if self.collection_proto_override(extra).is_some()
+            || extra.is_some_and(|extra| self.get_own_prop_attrs(extra, pkey).is_some())
+        {
+            return Ok(None);
+        }
+        let mut cur = Some(proto);
+        let mut may_intercept = false;
+        while let Some(pid) = cur {
+            let obj = self.get_object(pid);
+            if obj.may_intercept_proto_set_of(pkey) {
+                may_intercept = true;
+                break;
+            }
+            if !obj.prototype.is_object() && !obj.prototype.is_null() {
+                may_intercept = true;
+                break;
+            }
+            cur = obj.prototype.as_obj_id();
+        }
+        if !may_intercept {
+            return Ok(None);
+        }
+        self.ordinary_set(invoker, JsValue::from_obj_id(proto), pkey, value, receiver)
+            .map(Some)
     }
 
     /// Reads `pkey` from `proto`, the prototype override of a function or collection.
@@ -2893,9 +3343,6 @@ impl Heap {
             if let Some(proto) = self.collection_proto_override(self.get_map(mid).extra_props) {
                 return self.has_inherited_prop(invoker, proto, key);
             }
-            if key_id == self.well_known.size || self.map_methods.contains_key(&key_id) {
-                return Ok(true);
-            }
             return Ok(self.has_object_prop(self.protos.map_proto, key_id));
         }
         if let Some(sid) = target.as_set_id() {
@@ -2906,9 +3353,6 @@ impl Heap {
             }
             if let Some(proto) = self.collection_proto_override(self.get_set(sid).extra_props) {
                 return self.has_inherited_prop(invoker, proto, key);
-            }
-            if key_id == self.well_known.size || self.set_methods.contains_key(&key_id) {
-                return Ok(true);
             }
             return Ok(self.has_object_prop(self.protos.set_proto, key_id));
         }
@@ -2981,6 +3425,9 @@ impl Heap {
                 }
                 return self.has_property_invoker(invoker, proto, self.prop_key_to_js(key));
             };
+            if self.is_proxy_obj(next) {
+                return self.proxy_has(invoker, next, key);
+            }
             oid = next;
         }
     }
@@ -3177,7 +3624,7 @@ impl Heap {
             // The `length` and index properties of a string are not configurable.
             return key_id != self.well_known.length
                 && !crate::proxy_reflect::parse_canonical_array_index(self.get_str(key_id))
-                    .is_some_and(|idx| idx < self.get_string(sid).utf16_len());
+                    .is_some_and(|idx| idx < self.string_utf16_len(sid));
         }
         true
     }
@@ -3330,7 +3777,7 @@ impl Heap {
         }
         let unit = match self.unpaired_units(sid) {
             Some(units) => units.get(idx).copied(),
-            None => s.as_str().encode_utf16().nth(idx),
+            None => self.string_code_unit_at(sid, idx),
         };
         match unit {
             Some(u) => JsValue::from_str_id(self.alloc_utf16(&[u])),
@@ -3379,7 +3826,7 @@ pub fn parse_js_number_str(raw: &str) -> f64 {
 
 /// Parses a JavaScript string into a `BigInt` per ECMA-262 `StringToBigInt`.
 pub fn parse_js_bigint_str(raw: &str) -> Option<BigInt> {
-    let s = raw.trim();
+    let s = raw.trim_matches(crate::string_proto::is_js_whitespace);
     if s.is_empty() {
         return Some(BigInt::zero());
     }

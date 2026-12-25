@@ -1,7 +1,7 @@
 //! SWC Next AST & semantic analysis lowering to SJE register bytecode IR.
 
 use std::borrow::Cow;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use swc_next_allocator::{Allocator, Idx};
@@ -13,11 +13,13 @@ use swc_next_ecma_semantic::{
 
 use crate::{
     ir::{
-        CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-        FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
-        METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL,
-        MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport,
-        ModuleLocalExport, ModuleRecord, ReturnHandler, UpvalueDesc,
+        CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_ACCESSOR,
+        DECORATOR_KIND_CLASS, DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER, DECORATOR_KIND_METHOD,
+        DECORATOR_KIND_SETTER, DirectEvalContext, EvalBinding, EvalBindingKind, ExceptionHandler,
+        FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto,
+        GlobalDeclarations, Instr, METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET,
+        MODULE_NAME_ALL, MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport,
+        ModuleLocalExport, ModuleRecord, ReturnHandler, SourceRange, UpvalueDesc,
     },
     optimizer::optimize_module,
 };
@@ -64,6 +66,58 @@ impl std::fmt::Display for CompileError {
 }
 
 impl std::error::Error for CompileError {}
+
+/// A class element that the class definition defines or decorates after it creates the
+/// class constructor and its prototype.
+#[derive(Clone, Copy)]
+enum ClassMember<B> {
+    /// A method, getter, or setter, and whether it is static.
+    Method(MethodDefinition<B>, bool),
+    /// A field with decorators.
+    DecoratedField(PropertyDefinition<B>),
+    /// An `accessor` field, which defines a getter and a setter.
+    Accessor(PropertyDefinition<B>),
+}
+
+/// What the context object of a decorator describes.
+#[derive(Clone, Copy)]
+struct DecoratorTarget {
+    /// A `DECORATOR_KIND_*` constant, optionally combined with `DECORATOR_FLAG_STATIC`.
+    kind: u16,
+    /// The register of the `name` property.
+    name_reg: u16,
+    /// The register of the array that `addInitializer` appends to.
+    inits_reg: u16,
+    /// The functions of the `access` property when the element is private.
+    private_access: Option<PrivateAccess>,
+}
+
+/// The function prototypes of the `access` object for a private class element. They use the
+/// private name, which the runtime cannot look up by a property key.
+#[derive(Clone, Copy)]
+struct PrivateAccess {
+    has: u32,
+    get: Option<u32>,
+    set: Option<u32>,
+}
+
+/// A function that the field initializer installs as a private method or as one half of a
+/// private accessor of the new instance.
+struct InstancePrivateFn<'a> {
+    elem_idx: usize,
+    name: &'a str,
+    /// The synthetic binding that holds the function.
+    var: String,
+    /// The `Instr::DefinePrivate` kind.
+    kind: u8,
+}
+
+/// The `Instr::DefinePrivate` kind of a private method.
+const PRIVATE_KIND_METHOD: u8 = 1;
+/// The `Instr::DefinePrivate` kind of a private getter.
+const PRIVATE_KIND_GET: u8 = 2;
+/// The `Instr::DefinePrivate` kind of a private setter.
+const PRIVATE_KIND_SET: u8 = 3;
 
 /// Internal compilation failure inside `ModuleCompiler`.
 ///
@@ -298,12 +352,15 @@ fn fast_prefilter_script<B>(ast: &Ast<'_, B>) -> Option<usize> {
 }
 
 /// How the code of a function references its implicit `arguments` object.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ArgumentsUse {
-    /// Only the code of the function itself references it.
-    Direct,
+#[derive(Clone, Copy, Default)]
+struct ArgumentsUse {
     /// An arrow function in the function references it.
-    InArrow,
+    in_arrow: bool,
+    /// The code of the function, or an arrow function in it, assigns to the binding.
+    assigned: bool,
+    /// The body declares a `var arguments`, which redeclares the binding without a new
+    /// value.
+    body_var: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -495,12 +552,17 @@ fn compile_with_source_type(
         // only when a nested closure is encountered. Direct eval code with
         // call-site early errors needs the full semantic model.
         let needs_eval_checks = eval_ctx.is_some_and(|ctx| {
-            ctx.in_class_field_initializer || (!ctx.strict && !ctx.lexical_names.is_empty())
+            ctx.in_class_field_initializer
+                || (!ctx.strict && !ctx.lexical_names.is_empty())
+                || !ctx.bindings.is_empty()
         });
         if !is_module && !needs_eval_checks {
             let fast_result: Option<CompiledModule> = parsed.ast.with(|ast| {
                 let total_fn_count = fast_prefilter_script(ast)?;
                 let mut ctx = ModuleCompiler::new_fast(ast, total_fn_count);
+                if !typescript {
+                    ctx.set_source(source);
+                }
                 ctx.set_eval_context(eval_ctx, unpaired);
                 ctx.compile_program(ast.root_program())
                     .ok()
@@ -530,6 +592,9 @@ fn compile_with_source_type(
         parsed.ast.with(|ast| {
             let mut ctx =
                 ModuleCompiler::new(ast, raw_ast, semantic, is_module, eval_ctx.is_some());
+            if !typescript {
+                ctx.set_source(source);
+            }
             ctx.set_eval_context(eval_ctx, unpaired);
             ctx.compile_program(ast.root_program())
                 .map_err(CompileFailure::into_error)?;
@@ -1153,6 +1218,9 @@ struct LoopContext<'a> {
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
     is_switch: bool,
+    /// Scope depth that encloses the scopes which `break` and `continue` leave. They dispose
+    /// the `using` scopes deeper than this.
+    scope_depth: u32,
     /// The context of a labeled statement that is not a loop or `switch`. Only `break label`
     /// targets it; an unlabeled `break` skips it.
     label_only: bool,
@@ -1200,6 +1268,10 @@ struct WithScope {
     depth: u32,
     /// Name of the hidden local binding. It is not an identifier, so code cannot refer to it.
     binding: String,
+    /// Whether the object holds the variables that direct eval code declared in a function,
+    /// not the binding object of a `with` statement. A call of a function that it holds
+    /// has an `undefined` this value.
+    implicit: bool,
 }
 
 struct UsingScope {
@@ -1248,6 +1320,16 @@ struct ColdFnStacks<B> {
     /// in the `<this>` binding and its `new.target` value in the `<new.target>` binding, so
     /// that its arrow functions can read `this` and call `super()`.
     derived_ctor_fn_var: Option<String>,
+    /// The hidden binding that holds the object with the variables that direct eval code
+    /// declares in this function (see [`ModuleCompiler::declare_eval_var_object`]).
+    eval_vars: Option<String>,
+    /// The number of locals that belong to the parameter environment, when the function has
+    /// parameter expressions and eval variables. The body then has a separate variable
+    /// environment, so these bindings are not the ones that eval code declares.
+    param_env_locals: Option<usize>,
+    /// The names of the imported bindings of eval code that are parameters of a function with
+    /// parameter expressions ([`EvalBinding::param`]).
+    param_env_names: Vec<String>,
 }
 
 impl<B> Default for ColdFnStacks<B> {
@@ -1259,6 +1341,9 @@ impl<B> Default for ColdFnStacks<B> {
             using_scopes: Vec::new(),
             with_scopes: Vec::new(),
             derived_ctor_fn_var: None,
+            eval_vars: None,
+            param_env_locals: None,
+            param_env_names: Vec::new(),
         }
     }
 }
@@ -1267,6 +1352,34 @@ impl<B> Default for ColdFnStacks<B> {
 #[inline(never)]
 fn alloc_cold_fn_stacks<B>() -> Box<ColdFnStacks<B>> {
     Box::new(ColdFnStacks::default())
+}
+
+/// Returns the parts of `start..end` that the `exclusions` do not cover.
+fn ranges_excluding(start: u32, end: u32, exclusions: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut excluded: Vec<(u32, u32)> = exclusions
+        .iter()
+        .filter_map(|&(ex_s, ex_e)| {
+            let s = ex_s.max(start);
+            let e = ex_e.min(end);
+            (s < e).then_some((s, e))
+        })
+        .collect();
+    excluded.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut cursor = start;
+    for (ex_s, ex_e) in excluded {
+        if ex_s > cursor {
+            ranges.push((cursor, ex_s));
+        }
+        cursor = cursor.max(ex_e);
+    }
+    if cursor < end {
+        ranges.push((cursor, end));
+    }
+    ranges
 }
 
 struct FunctionBuilder<'a, B> {
@@ -1320,6 +1433,17 @@ struct FunctionBuilder<'a, B> {
     /// Whether the `this` binding of this derived class constructor is initialized at the
     /// current position, because a top-level statement `super(...)` ran before it.
     this_initialized: bool,
+    /// On the fast path, the names of the variables that code of this function resolved to
+    /// a global or an enclosing function. A `let` or `const` declaration of one of these names
+    /// later in the function means that the reference ran in the temporal dead zone.
+    fast_refs: Vec<&'a str>,
+    /// Whether `fast_refs` dropped a name because it was full.
+    fast_refs_overflow: bool,
+    /// On the fast path, the name of the `let` or `const` binding whose initializer is being
+    /// compiled.
+    uninit_name: Option<&'a str>,
+    /// Whether the code of the initializer in `uninit_name` referenced that binding.
+    uninit_hit: Cell<bool>,
 }
 
 impl<'a, B> FunctionBuilder<'a, B> {
@@ -1379,6 +1503,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
             in_loop_head: false,
             derived_ctor: false,
             this_initialized: false,
+            fast_refs: Vec::new(),
+            fast_refs_overflow: false,
+            uninit_name: None,
+            uninit_hit: Cell::new(false),
+        }
+    }
+
+    /// Records, on the fast path, that code of this function referenced the variable `name`
+    /// without resolving it to a binding of this function.
+    fn note_fast_ref(&mut self, name: &'a str) {
+        if self.fast_refs.contains(&name) {
+            return;
+        }
+        if self.fast_refs.len() >= FAST_ANALYZE_LINEAR_LIMIT {
+            self.fast_refs_overflow = true;
+        } else {
+            self.fast_refs.push(name);
+        }
+    }
+
+    /// Notes that code looked up the local binding `name`. While the initializer of that
+    /// binding is compiled, the lookup is a reference in its temporal dead zone.
+    #[inline]
+    fn note_local_lookup(&self, name: &str) {
+        if self.uninit_name == Some(name) {
+            self.uninit_hit.set(true);
         }
     }
 
@@ -1457,56 +1607,31 @@ impl<'a, B> FunctionBuilder<'a, B> {
         catch_reg: u16,
         exclusions: &[(u32, u32)],
     ) {
-        if start >= end {
-            return;
-        }
-        if exclusions.is_empty() {
+        for (try_start, try_end) in ranges_excluding(start, end, exclusions) {
             self.handlers.push(ExceptionHandler {
-                try_start: start,
-                try_end: end,
+                try_start,
+                try_end,
                 catch_pc,
                 catch_reg,
             });
-            return;
         }
-        let mut ranges: Vec<(u32, u32)> = exclusions
-            .iter()
-            .filter_map(|&(ex_s, ex_e)| {
-                let s = ex_s.max(start);
-                let e = ex_e.min(end);
-                (s < e).then_some((s, e))
-            })
-            .collect();
-        if ranges.is_empty() {
-            self.handlers.push(ExceptionHandler {
-                try_start: start,
-                try_end: end,
-                catch_pc,
-                catch_reg,
-            });
-            return;
-        }
-        ranges.sort_unstable();
-        let mut cursor = start;
-        for (ex_s, ex_e) in ranges {
-            if ex_s > cursor {
-                self.handlers.push(ExceptionHandler {
-                    try_start: cursor,
-                    try_end: ex_s,
-                    catch_pc,
-                    catch_reg,
-                });
-            }
-            if ex_e > cursor {
-                cursor = ex_e;
-            }
-        }
-        if cursor < end {
-            self.handlers.push(ExceptionHandler {
-                try_start: cursor,
-                try_end: end,
-                catch_pc,
-                catch_reg,
+    }
+
+    /// Like [`Self::push_handlers_excluding`], for a handler of a return completion.
+    fn push_return_handlers_excluding(
+        &mut self,
+        start: u32,
+        end: u32,
+        handler_pc: u32,
+        ret_reg: u16,
+        exclusions: &[(u32, u32)],
+    ) {
+        for (try_start, try_end) in ranges_excluding(start, end, exclusions) {
+            self.return_handlers.push(ReturnHandler {
+                try_start,
+                try_end,
+                handler_pc,
+                ret_reg,
             });
         }
     }
@@ -1586,24 +1711,32 @@ impl<'a, B> FunctionBuilder<'a, B> {
 
     /// Declares a lexical binding on the single-pass fast path, reusing the
     /// same-scope scan to reject duplicates and scopes exceeding the linear limit.
+    ///
+    /// The fast path does not model the temporal dead zone, so it gives up when code that was
+    /// compiled earlier in the function can have referenced the binding before this
+    /// declaration: the code resolved `name` to a global or to an enclosing function, or
+    /// the binding hides another binding of this function.
     fn declare_local_fast(
         &mut self,
         name: Cow<'a, str>,
         captured: bool,
         is_const: bool,
     ) -> CompileResult<VarStorage> {
-        let mut count = 0usize;
-        for b in self.locals.iter().rev() {
-            if b.scope_depth != self.scope_depth {
-                break;
-            }
-            if b.name == name {
-                return Err(CompileFailure::Bail);
-            }
-            count += 1;
-            if count >= FAST_ANALYZE_LINEAR_LIMIT {
-                return Err(CompileFailure::Bail);
-            }
+        if self.fast_refs_overflow || self.fast_refs.contains(&name.as_ref()) {
+            return Err(CompileFailure::Bail);
+        }
+        if self.locals.iter().any(|b| b.name == name) {
+            return Err(CompileFailure::Bail);
+        }
+        if self
+            .locals
+            .iter()
+            .rev()
+            .take_while(|b| b.scope_depth == self.scope_depth)
+            .count()
+            >= FAST_ANALYZE_LINEAR_LIMIT
+        {
+            return Err(CompileFailure::Bail);
         }
         let storage = if captured {
             self.alloc_binding_cell()
@@ -1629,6 +1762,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_depth(&self, name: &str) -> Option<(VarStorage, u32)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth));
@@ -1638,6 +1772,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_full(&self, name: &str) -> Option<(VarStorage, u32, BindingKind)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.scope_depth, b.kind));
@@ -1647,6 +1782,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_with_const(&self, name: &str) -> Option<(VarStorage, bool)> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some((b.storage, b.kind == BindingKind::Const));
@@ -1665,6 +1801,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
     }
 
     fn lookup_local_is_const(&self, name: &str) -> Option<bool> {
+        self.note_local_lookup(name);
         for b in self.locals.iter().rev() {
             if b.name == name {
                 return Some(b.kind == BindingKind::Const);
@@ -1683,6 +1820,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             is_generator: self.is_generator,
             is_async: self.is_async,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: self.uses_arguments,
             mapped_arguments: self.mapped_arguments,
             strict: self.strict,
@@ -1693,6 +1831,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             ic_count: self.ic_count,
             handlers: self.handlers,
             return_handlers: self.return_handlers,
+            source: Default::default(),
             code: self.code,
         }
     }
@@ -1708,6 +1847,7 @@ fn placeholder_proto() -> FunctionProto {
         is_generator: false,
         is_async: false,
         is_method: false,
+        is_class_constructor: false,
         uses_arguments: false,
         mapped_arguments: false,
         strict: false,
@@ -1718,6 +1858,7 @@ fn placeholder_proto() -> FunctionProto {
         ic_count: 0,
         handlers: Vec::new(),
         return_handlers: Vec::new(),
+        source: Default::default(),
         code: Vec::new(),
     }
 }
@@ -2014,6 +2155,13 @@ struct ColdModuleState<'a> {
     /// The [`ArgumentsUse`] of each function scope index whose code references the implicit
     /// `arguments` object of the function. It is collected on first use.
     arguments_fn_scopes: Option<FxHashMap<usize, ArgumentsUse>>,
+    /// The function scope indexes whose code contains a direct eval call that is not strict
+    /// mode code. Such a call declares its `var` bindings in the function. It is collected on
+    /// first use.
+    eval_var_fn_scopes: Option<FxHashSet<usize>>,
+    /// The scope and the source position of each reference to `eval`. A direct eval call can
+    /// use any binding that is visible at the call. It is collected on first use.
+    eval_refs: Option<Vec<(ScopeId, u32)>>,
     /// Set while the explicit constructor of a derived class is being compiled, to its
     /// [`ColdFnStacks::derived_ctor_fn_var`]. The constructor's builder takes it.
     pending_derived_ctor: Option<Option<String>>,
@@ -2063,18 +2211,29 @@ struct ModuleCompiler<'a, 's, B> {
     /// [`compile_direct_eval_source`] adds for strict eval code. That directive is not
     /// part of the eval code, so it does not give the completion value of the script.
     added_strict_directive: bool,
-    /// Whether this compilation unit is eval code that keeps its `var` and function bindings
-    /// in `Heap::eval_bindings`: eval code from a direct eval call whose variable
-    /// environment is a function's ([`DirectEvalContext::function_var_env`]), and strict eval
-    /// code that contains a direct eval call.
+    /// Whether this compilation unit is non-strict eval code from a direct eval call whose
+    /// variable environment is a function's ([`DirectEvalContext::function_var_env`]). Its `var`
+    /// and function declarations are bindings of the function, held by the variable object
+    /// of the call site.
     eval_in_function: bool,
-    /// Whether this compilation unit is eval code that contains a direct eval call. The
-    /// nested eval code cannot access local bindings of this code, so its lexical bindings
-    /// are in `Heap::eval_bindings`.
-    eval_has_nested_eval: bool,
+    /// Whether the code references an identifier named `eval`.
+    has_eval_ref: bool,
+    /// The bindings around the direct eval call of this eval code. The main function
+    /// of the code has them as upvalues.
+    eval_bindings: Vec<EvalBinding>,
+    /// The names of the bindings in `eval_bindings` that are in the variable environment of
+    /// the function that contains the call.
+    eval_own_names: Vec<String>,
+    /// The export names of the bindings in `eval_bindings` that a module exports. An
+    /// assignment of the eval code to such a binding updates the exports.
+    eval_exports: FxHashMap<String, Vec<String>>,
+    /// The highest [`EvalBinding::level`] of `eval_bindings`. The scope depths of the main
+    /// function of the eval code start above it, and the levels of the functions of the code
+    /// are above it.
+    eval_level_base: u32,
     /// Whether the top-level code of this eval code keeps its declarations in its own
-    /// environment at scope depth 1. Its `let`, `const`, and `class` declarations are always
-    /// there, and its `var` and function declarations are there when `local_var_env` is set.
+    /// environment. Its `let`, `const`, and `class` declarations are always there, and its
+    /// `var` and function declarations are there when `local_var_env` is set.
     eval_top_scope: bool,
     /// Whether this eval code is strict mode code, which keeps its `var` and function
     /// declarations in its own variable environment.
@@ -2085,6 +2244,9 @@ struct ModuleCompiler<'a, 's, B> {
     active_withs: u32,
     /// Lazily allocated state for modules, private fields, template sites, TDZ, and `with`.
     cold: Option<Box<ColdModuleState<'a>>>,
+    /// Source text that the spans of the AST index into, or `""` when the module keeps no
+    /// source text (see [`CompiledModule::source`]).
+    source: &'a str,
 }
 
 impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
@@ -2113,11 +2275,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             is_eval: false,
             added_strict_directive: false,
             eval_in_function: false,
-            eval_has_nested_eval: false,
+            has_eval_ref: false,
+            eval_bindings: Vec::new(),
+            eval_own_names: Vec::new(),
+            eval_exports: FxHashMap::default(),
+            eval_level_base: 0,
             eval_top_scope: false,
             local_var_env: false,
             active_withs: 0,
             cold: None,
+            source: "",
         }
     }
 
@@ -2129,7 +2296,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_eval: bool,
     ) -> Self {
         // The top-level lexical declarations of a module or of eval code are local bindings.
-        let (captured_symbols, has_any_var) = analyze_symbols(semantic, is_module || is_eval);
+        let (captured_symbols, has_any_var, has_eval_ref) =
+            analyze_symbols(semantic, raw_ast, is_module || is_eval);
         let fn_scope_count = semantic
             .iter_scopes()
             .filter(|entry| entry.scope.kind == swc_next_ecma_semantic::scope::ScopeKind::Function)
@@ -2162,11 +2330,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             is_eval: false,
             added_strict_directive: false,
             eval_in_function: false,
-            eval_has_nested_eval: false,
+            has_eval_ref,
+            eval_bindings: Vec::new(),
+            eval_own_names: Vec::new(),
+            eval_exports: FxHashMap::default(),
+            eval_level_base: 0,
             eval_top_scope: false,
             local_var_env: false,
             active_withs: 0,
             cold: None,
+            source: "",
         }
     }
 
@@ -2343,17 +2516,30 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Returns the `Instr::DefinePrivate` kind of the private method or accessor `md`.
     fn private_method_kind(&self, md: MethodDefinition<B>) -> u8 {
         match md.kind(self.ast) {
-            MethodDefinitionKind::Get => 2,
-            MethodDefinitionKind::Set => 3,
-            _ => 1,
+            MethodDefinitionKind::Get => PRIVATE_KIND_GET,
+            MethodDefinitionKind::Set => PRIVATE_KIND_SET,
+            _ => PRIVATE_KIND_METHOD,
         }
     }
 
     fn emit_define_private(&mut self, obj: u16, pname: &str, val: u16, kind: u8) {
         let (brand_var, slot_id) = self.resolve_private_slot(pname).unwrap();
+        self.emit_define_private_slot(obj, &brand_var, slot_id, val, kind);
+    }
+
+    /// Defines the private element in the slot `slot_id` of the brand in the binding
+    /// `brand_var` on `obj`.
+    fn emit_define_private_slot(
+        &mut self,
+        obj: u16,
+        brand_var: &str,
+        slot_id: u32,
+        val: u16,
+        kind: u8,
+    ) {
         let save = self.cur().next_reg;
         let brand = self.cur_mut().alloc_reg();
-        self.emit_load_lexical_var(brand, &brand_var);
+        self.emit_load_lexical_var(brand, brand_var);
         self.cur_mut().emit(Instr::DefinePrivate {
             obj,
             brand,
@@ -2516,12 +2702,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             None => (ModuleRecord::default(), Vec::new(), Vec::new()),
         };
         CompiledModule {
+            source: self.source.to_owned(),
             module_record,
             strings: self.strings.into_iter().map(Cow::into_owned).collect(),
             constants: self.constants,
             functions: self.functions,
             template_sites,
             module_deps,
+        }
+    }
+
+    /// Records the source text for `Function.prototype.toString`.
+    fn set_source(&mut self, source: &'a str) {
+        self.source = source;
+    }
+
+    /// Records that the source text of the function `proto_id` is the range `span`.
+    fn set_function_source(&mut self, proto_id: u32, span: Span) {
+        if !self.source.is_empty() {
+            self.functions[proto_id as usize].source = SourceRange {
+                start: span.start,
+                end: span.end,
+            };
         }
     }
 
@@ -2538,6 +2740,176 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         self.is_eval = eval_ctx.is_some();
         self.added_strict_directive = eval_ctx.is_some_and(|ctx| ctx.strict);
         self.eval_in_function = eval_ctx.is_some_and(|ctx| ctx.function_var_env);
+        if let Some(ctx) = eval_ctx {
+            self.eval_bindings = ctx.bindings.clone();
+            self.eval_exports = ctx
+                .bindings
+                .iter()
+                .filter(|b| !b.exports.is_empty())
+                .map(|b| (b.name.clone(), b.exports.clone()))
+                .collect();
+            self.eval_level_base = ctx.bindings.iter().map(|b| b.level).max().unwrap_or(0);
+        }
+    }
+
+    /// Marks the references of this eval code to the bindings around its direct eval call as
+    /// uses that can run in the temporal dead zone of the binding, because the code cannot
+    /// tell whether the call ran before the binding was initialized.
+    fn mark_eval_tdz_refs(&mut self) {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        let nodes: Vec<NodeId> = {
+            let names: FxHashSet<&str> = self
+                .eval_bindings
+                .iter()
+                .filter(|b| {
+                    matches!(b.kind, EvalBindingKind::Mutable | EvalBindingKind::Const)
+                        && b.name != "arguments"
+                })
+                .map(|b| b.name.as_str())
+                .collect();
+            if names.is_empty() {
+                return;
+            }
+            semantic
+                .iter_references()
+                .filter(|entry| {
+                    entry.reference.symbol.is_none()
+                        && names.contains(raw_ast.get_utf8(entry.reference.name))
+                })
+                .map(|entry| entry.reference.node)
+                .collect()
+        };
+        self.cold_mut().tdz_refs.extend(nodes);
+    }
+
+    /// Binds the bindings around the direct eval call of this eval code in its main function
+    /// as upvalues, and its object environments as `with` scopes. The closure that runs the
+    /// code has the cells of the bindings as upvalues.
+    fn bind_eval_bindings(&mut self) {
+        let bindings = std::mem::take(&mut self.eval_bindings);
+        for (i, binding) in bindings.into_iter().enumerate() {
+            let idx = i as u16;
+            let name: Cow<'a, str> = Cow::Owned(binding.name.clone());
+            let kind = match binding.kind {
+                EvalBindingKind::Mutable => BindingKind::Mutable,
+                EvalBindingKind::Const | EvalBindingKind::VarObject => BindingKind::Const,
+                EvalBindingKind::FunctionName => BindingKind::FunctionName,
+            };
+            let builder = self.cur_mut();
+            builder.upvalues.push(UpvalueDesc {
+                is_local: false,
+                index: idx,
+            });
+            builder.upvalue_names.push(name.clone());
+            builder.locals.push(LocalBinding {
+                name,
+                storage: VarStorage::Upvalue(idx),
+                scope_depth: binding.level,
+                kind,
+            });
+            if binding.kind == EvalBindingKind::VarObject {
+                // The variable objects of the functions of this code must not get the name of
+                // an inherited one: the call of a nested eval resolves them by name.
+                let taken = binding
+                    .name
+                    .strip_prefix("%evalvars")
+                    .and_then(|n| n.parse::<u32>().ok());
+                if let Some(taken) = taken {
+                    self.next_synth_id = self.next_synth_id.max(taken + 1);
+                }
+                let builder = self.cur_mut();
+                let cold = builder.cold_mut();
+                cold.with_scopes.push(WithScope {
+                    depth: binding.level,
+                    binding: binding.name.clone(),
+                    implicit: true,
+                });
+                if binding.own {
+                    cold.eval_vars = Some(binding.name.clone());
+                }
+                self.active_withs += 1;
+            }
+            if binding.own {
+                self.eval_own_names.push(binding.name);
+            } else if binding.param {
+                self.cur_mut().cold_mut().param_env_names.push(binding.name);
+            }
+        }
+    }
+
+    /// EvalDeclarationInstantiation for eval code whose variable environment is a function
+    /// (see [`Self::eval_in_function`]): creates a binding in the variable object of the call
+    /// for each `var` and function declaration of the code that the function does not already
+    /// bind. The binding starts as `undefined`, and the code assigns function objects to it.
+    fn declare_eval_function_vars(&mut self, decls: &GlobalDeclarations) {
+        let Some(var_object) = self.cur().cold().and_then(|c| c.eval_vars.clone()) else {
+            return;
+        };
+        let new_names: Vec<&String> = decls
+            .functions
+            .iter()
+            .chain(&decls.vars)
+            .chain(&decls.annex_b_functions)
+            .filter(|name| !self.eval_own_names.contains(name))
+            .collect();
+        if new_names.is_empty() {
+            return;
+        }
+        // The new bindings hide the bindings of outer functions with the same names.
+        let base = self.eval_level_base;
+        self.cur_mut().locals.retain(|binding| {
+            binding.scope_depth > base || !new_names.iter().any(|name| **name == *binding.name)
+        });
+        let save = self.cur().next_reg;
+        let obj = self.cur_mut().alloc_reg();
+        let key = self.cur_mut().alloc_reg();
+        let present = self.cur_mut().alloc_reg();
+        let undef = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(obj, &var_object);
+        for name in new_names {
+            let name_id = self.intern_cow(Cow::Owned(name.clone()));
+            let idx = self.add_const(ConstValue::Str(name_id));
+            self.cur_mut().emit(Instr::LoadConst { dst: key, idx });
+            self.cur_mut().emit(Instr::In {
+                dst: present,
+                lhs: key,
+                rhs: obj,
+            });
+            let skip = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: present,
+                target: 0,
+            });
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+            let ic = self.cur_mut().alloc_ic();
+            self.cur_mut().emit(Instr::SetProp {
+                obj,
+                key: name_id,
+                val: undef,
+                ic,
+            });
+            let end = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, end);
+        }
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Whether a `var` declaration of `name` in eval code declares a binding of the function
+    /// that contains the eval call (see [`Self::eval_in_function`]). The binding is in the
+    /// function or in the variable object of the call, so the declaration assigns to the
+    /// reference that the name resolves to and creates no binding.
+    fn eval_var_is_function_binding(&self, name: &str) -> bool {
+        self.eval_in_function
+            && self.fn_stack.len() == 1
+            && self
+                .cur()
+                .lookup_local_with_depth(name)
+                .is_none_or(|(_, depth)| depth <= self.eval_level_base)
     }
 
     fn compile_program(&mut self, program: Program<B>) -> CompileResult {
@@ -2554,26 +2926,27 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     return Err(CompileFailure::Bail);
                 }
             } else {
-                // The code of a nested direct eval call cannot access the local bindings of this
-                // eval code. Such eval code keeps its bindings in `Heap::eval_bindings`, so the
-                // nested eval code can access them.
-                self.eval_has_nested_eval = self.references_name("eval");
-                self.eval_top_scope = !self.eval_has_nested_eval;
-                if strict {
-                    if self.eval_has_nested_eval {
-                        self.eval_in_function = true;
-                    } else {
-                        self.local_var_env = true;
-                    }
-                }
+                self.eval_top_scope = true;
+                self.local_var_env = strict;
+                // Strict eval code has its own variable environment, also when the call site
+                // does not.
+                self.eval_in_function &= !strict;
             }
         }
         let eval_top_scope = self.eval_top_scope;
+        let main_depth = if is_module {
+            1
+        } else if eval_top_scope {
+            self.eval_level_base + 1
+        } else {
+            0
+        };
         let builder = self.push_builder(main_name, 0, false, false, true);
         builder.strict |= strict;
-        if is_module || eval_top_scope {
-            builder.scope_depth = 1;
-        }
+        builder.scope_depth = main_depth;
+        self.mark_eval_tdz_refs();
+        self.bind_eval_bindings();
+        let builder = self.cur_mut();
         let comp_reg = builder.alloc_reg();
         builder.emit(Instr::LoadUndef { dst: comp_reg });
         builder.completion_reg = Some(comp_reg);
@@ -2702,7 +3075,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !self.is_module && !self.local_var_env {
             let fn_names: Vec<&'a str> = hoisted_fns.iter().map(|&(_, _, name, _)| name).collect();
             let decls = self.global_declarations(body_stmts, &fn_names);
-            if !decls.is_empty() {
+            if self.eval_in_function {
+                self.declare_eval_function_vars(&decls);
+            } else if !decls.is_empty() {
                 let decls = self.intern_cow(Cow::Owned(decls.encode()));
                 self.cur_mut().emit(Instr::DeclareGlobals { decls });
             }
@@ -2760,6 +3135,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     .lookup_local(name)
                     .expect("eval code function binding must be declared");
                 self.emit_store_storage(storage, tmp);
+            } else if self.eval_in_function {
+                self.emit_store_var(name, tmp)?;
             } else {
                 let name_str = self.intern_str(name);
                 self.cur_mut().emit(Instr::SetGlobal {
@@ -2811,7 +3188,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.compile_stmt(stmt)?;
             }
 
-            let body_ret = self.cur().completion_reg.unwrap();
+            self.emit_using_scope_exit(1);
+            // A module body returns `undefined`, not its completion value: the body runs as
+            // an async function when the module has a top-level `await`, and its promise
+            // would assimilate a thenable completion value.
+            let body_ret = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: body_ret });
             self.cur_mut().emit(Instr::Return { val: body_ret });
             let body_proto = self.pop_builder();
             if body_proto.code.iter().any(|instr| {
@@ -2859,7 +3241,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     /// Resolves `name` across the function builder stack, creating upvalue
     /// forwarding links if found in an outer function.
-    fn resolve_variable(&mut self, name: &str) -> Option<VarStorage> {
+    /// Resolves the reference to `name` from the current function. On the fast path, records
+    /// a reference that does not resolve to a binding of the current function, see
+    /// [`FunctionBuilder::declare_local_fast`].
+    fn resolve_variable(&mut self, name: &'a str) -> Option<VarStorage> {
+        let storage = self.resolve_variable_untracked(name);
+        if self.is_fast() && matches!(storage, None | Some(VarStorage::Upvalue(_))) {
+            self.cur_mut().note_fast_ref(name);
+        }
+        storage
+    }
+
+    fn resolve_variable_untracked(&mut self, name: &str) -> Option<VarStorage> {
         let fn_idx = self.fn_stack.len() - 1;
         if let Some(storage) = self.fn_stack[fn_idx].lookup_local(name) {
             return Some(storage);
@@ -3090,7 +3483,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
     fn emit_load_lexical_var(&mut self, dst: u16, name: &str) {
         let storage = self
-            .resolve_variable(name)
+            .resolve_variable_untracked(name)
             .expect("synthetic lexical variable must exist");
         match storage {
             VarStorage::LocalReg(r) => {
@@ -3122,8 +3515,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 .map(|(_, d)| d)
                 .or_else(|| (name == "arguments" && !fb.is_arrow && !fb.is_top_level).then_some(0));
             if let Some(cold) = fb.cold() {
+                // A parameter of a function with parameter expressions is not in the
+                // environment of the body, so the variable object of eval code hides it.
+                let param_binding = cold
+                    .param_env_locals
+                    .zip(fb.locals.iter().rposition(|l| l.name == name))
+                    .is_some_and(|(count, idx)| idx < count)
+                    || (fn_idx == 0
+                        && binding_depth.is_some_and(|d| d <= self.eval_level_base)
+                        && cold.param_env_names.iter().any(|n| n == name));
                 for (with_idx, scope) in cold.with_scopes.iter().enumerate().rev() {
-                    if binding_depth.is_some_and(|d| scope.depth <= d) {
+                    // The variable object of eval code in the parameter list of a function
+                    // with parameter expressions is outside the environment of the
+                    // parameters, so only the one of the body hides them.
+                    let hides_param = param_binding
+                        && scope.implicit
+                        && !cold.with_scopes[with_idx + 1..]
+                            .iter()
+                            .any(|s| s.implicit && s.depth == scope.depth);
+                    if binding_depth.is_some_and(|d| scope.depth <= d) && !hides_param {
                         break;
                     }
                     out.push((fn_idx, with_idx));
@@ -3194,9 +3604,44 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         if !self.with_applies(name) {
             return false;
         }
+        // The variable object of a function is not a `with` object: its functions get an
+        // `undefined` this value.
+        let scopes = self.with_object_scopes(name);
+        let var_objects: Vec<String> = scopes
+            .iter()
+            .map(|&(fn_idx, with_idx)| &self.fn_stack[fn_idx].cold().unwrap().with_scopes[with_idx])
+            .filter(|scope| scope.implicit)
+            .map(|scope| scope.binding.clone())
+            .collect();
+        let only_var_objects = var_objects.len() == scopes.len();
         self.emit_param_tdz_throw(ident.node_id().into_raw(), name);
         self.emit_resolve_with_into(name, this_reg);
         self.emit_load_resolved_var(this_reg, callee_reg, name);
+        if only_var_objects {
+            self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
+        } else {
+            // Both kinds of object can supply the binding: the this value depends on the
+            // object that the name resolved to.
+            let save = self.cur().next_reg;
+            let obj = self.cur_mut().alloc_reg();
+            let same = self.cur_mut().alloc_reg();
+            for binding in var_objects {
+                self.emit_load_lexical_var(obj, &binding);
+                self.cur_mut().emit(Instr::StrictEq {
+                    dst: same,
+                    lhs: this_reg,
+                    rhs: obj,
+                });
+                let skip = self.cur_mut().emit(Instr::JumpIfFalse {
+                    cond: same,
+                    target: 0,
+                });
+                self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
+                let end = self.cur().current_pc();
+                self.cur_mut().patch_jump(skip, end);
+            }
+            self.cur_mut().next_reg = save;
+        }
         if self.needs_tdz_check(ident.node_id().into_raw()) {
             self.emit_check_tdz(callee_reg, name);
         }
@@ -3355,12 +3800,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn emit_store_var_lexical(&mut self, name: &'a str, src: u16) -> CompileResult {
         let fn_idx = self.fn_stack.len() - 1;
         if let Some((storage, scope_depth, kind)) = self.fn_stack[fn_idx].lookup_local_full(name) {
+            if kind == BindingKind::FunctionName && !self.cur().strict && self.class_depth == 0 {
+                // The eval code of a function expression assigns to the name of the function.
+                return Ok(());
+            }
             if kind != BindingKind::Mutable {
                 let msg = self.intern_str("Assignment to constant variable.");
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
             }
-            let sync_export = self.is_module && fn_idx == 0 && scope_depth == 1;
+            let sync_export = (self.is_module && fn_idx == 0 && scope_depth == 1)
+                || self.is_eval_exported_binding(fn_idx, name, scope_depth);
             self.emit_store_storage(storage, src);
             if sync_export {
                 self.emit_live_export_sync(name, src);
@@ -3368,6 +3818,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Ok(());
         }
 
+        if self.is_fast() {
+            self.cur_mut().note_fast_ref(name);
+        }
         let mut outer_match = None;
         for (idx, fb) in self.fn_stack[..fn_idx].iter().enumerate().rev() {
             if let Some((_, scope_depth, kind)) = fb.lookup_local_full(name) {
@@ -3385,7 +3838,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::ThrowTypeError { msg });
                 return Ok(());
             }
-            let sync_export = self.is_module && idx == 0 && scope_depth == 1;
+            let sync_export = (self.is_module && idx == 0 && scope_depth == 1)
+                || self.is_eval_exported_binding(idx, name, scope_depth);
             let (storage, _) = self
                 .resolve_upvalue_at(fn_idx, name)
                 .expect("outer local must resolve to upvalue");
@@ -3411,12 +3865,35 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return Err(CompileFailure::Bail);
         }
 
+        if self.is_fast() && name == "arguments" && fn_idx > 0 {
+            // An assignment to the arguments binding of a function needs the full path,
+            // which keeps the binding in a local.
+            return Err(CompileFailure::Bail);
+        }
+
         let name_id = self.intern_str(name);
         self.cur_mut().emit(Instr::SetGlobal { name: name_id, src });
         Ok(())
     }
 
+    /// Whether the binding `name` of the function `fn_idx` at the scope depth `scope_depth` is
+    /// a binding around the direct eval call of this eval code that a module exports.
+    fn is_eval_exported_binding(&self, fn_idx: usize, name: &str, scope_depth: u32) -> bool {
+        fn_idx == 0 && scope_depth <= self.eval_level_base && self.eval_exports.contains_key(name)
+    }
+
     fn emit_live_export_sync(&mut self, local_name: &str, val_reg: u16) {
+        if let Some(exp_names) = self.eval_exports.get(local_name).cloned() {
+            // Eval code in a module assigns to a binding that the module exports.
+            for exp_name in exp_names {
+                let id = self.intern_cow(Cow::Owned(exp_name));
+                self.cur_mut().emit(Instr::ExportBinding {
+                    name: id,
+                    val: val_reg,
+                });
+            }
+            return;
+        }
         let Some(cold) = self.cold.as_deref() else {
             return;
         };
@@ -3484,6 +3961,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             if let Some(id) = c.id(self.ast) {
                                 let name = self.ast.get_utf8(id.name(self.ast));
                                 self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                                let init_end = self.ast.span(stmt.node_id()).end;
+                                self.predeclare_tdz_class(c, false, false, init_end, false);
                             }
                             None
                         }
@@ -3571,21 +4050,29 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn prescan_module_exports(&mut self, stmts: SubRange<Stmt<B>>) {
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
-            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt)
-                && let ExportDefaultDeclarationKindData::Function(f) = self
+            if let StmtData::ExportDefaultDeclaration(exp) = self.ast.stmt_data(stmt) {
+                // The local binding of a default function or named class declaration updates
+                // the default export when it changes.
+                let local = match self
                     .ast
                     .export_default_declaration_kind_data(exp.declaration(self.ast))
-            {
-                // A hoisted default function updates the default export when its local
-                // binding changes.
-                let local = f
-                    .id(self.ast)
-                    .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast)));
-                self.cold_mut()
-                    .exported_locals
-                    .entry(Cow::Borrowed(local))
-                    .or_default()
-                    .push(Cow::Borrowed("default"));
+                {
+                    ExportDefaultDeclarationKindData::Function(f) => Some(
+                        f.id(self.ast)
+                            .map_or("*default*", |id| self.ast.get_utf8(id.name(self.ast))),
+                    ),
+                    ExportDefaultDeclarationKindData::Class(c) => c
+                        .id(self.ast)
+                        .map(|id| self.ast.get_utf8(id.name(self.ast))),
+                    _ => None,
+                };
+                if let Some(local) = local {
+                    self.cold_mut()
+                        .exported_locals
+                        .entry(Cow::Borrowed(local))
+                        .or_default()
+                        .push(Cow::Borrowed("default"));
+                }
             }
             if let StmtData::ExportNamedDeclaration(exp) = self.ast.stmt_data(stmt) {
                 if let Some(decl) = exp.declaration(self.ast) {
@@ -3945,11 +4432,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 self.cur_mut().emit(Instr::LoadUndef { dst });
             }
         }
-        let def_id = self.intern_str("default");
-        self.cur_mut().emit(Instr::ExportBinding {
-            name: def_id,
-            val: dst,
-        });
+        // A named class declaration updates the default export itself, after its static
+        // initializers ran.
+        let binds_class_name = matches!(
+            self.ast
+                .export_default_declaration_kind_data(exp.declaration(self.ast)),
+            ExportDefaultDeclarationKindData::Class(cls) if cls.id(self.ast).is_some()
+        );
+        if !binds_class_name {
+            let def_id = self.intern_str("default");
+            self.cur_mut().emit(Instr::ExportBinding {
+                name: def_id,
+                val: dst,
+            });
+        }
         self.cur_mut().next_reg = save;
         Ok(())
     }
@@ -4073,6 +4569,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().emit(Instr::Throw { val: exc_reg });
 
+        // Return path of a generator: `return()` resumes a suspended generator with a return
+        // completion, which leaves this scope. Dispose the resources that are initialized at
+        // the suspension point, then continue the return completion outward.
+        let mut return_pcs = vec![0u32; k];
+        let ret_reg = if self.cur().is_generator {
+            let ret_reg = self.cur_mut().alloc_reg();
+            for i in (0..k).rev() {
+                return_pcs[i] = self.cur().current_pc();
+                let res = scope.resources[i];
+                self.cur_mut().emit(Instr::Dispose {
+                    reg: res.reg,
+                    is_async: res.is_async,
+                });
+            }
+            self.emit_generator_return_exit(ret_reg);
+            Some(ret_reg)
+        } else {
+            None
+        };
+
         let done_pc = self.cur().current_pc();
         self.cur_mut().patch_jump(jump_done, done_pc);
 
@@ -4092,6 +4608,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 exc_reg,
                 &scope.exclusions,
             );
+            if let Some(ret_reg) = ret_reg {
+                cur.push_return_handlers_excluding(
+                    seg_start,
+                    seg_end,
+                    return_pcs[i],
+                    ret_reg,
+                    &scope.exclusions,
+                );
+            }
+        }
+
+        // If a disposer throws on the return path, dispose earlier resources with that error
+        // pending.
+        if ret_reg.is_some() {
+            for i in 1..k {
+                cur.handlers.push(ExceptionHandler {
+                    try_start: return_pcs[i],
+                    try_end: return_pcs[i] + 1,
+                    catch_pc: catch_pcs[i - 1],
+                    catch_reg: exc_reg,
+                });
+            }
         }
 
         // If a disposer throws on the normal path, dispose earlier resources with that error pending.
@@ -4188,7 +4726,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             DeclData::VariableDeclaration(vd) => {
                 self.predeclare_tdz_var_decl(vd, None, every_ref);
             }
-            DeclData::Class(cls) => self.predeclare_tdz_class(cls, false, init_end, every_ref),
+            DeclData::Class(cls) => {
+                self.predeclare_tdz_class(cls, false, false, init_end, every_ref)
+            }
             _ => {}
         }
     }
@@ -4197,6 +4737,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         cls: Class<B>,
         is_const: bool,
+        captured: bool,
         init_end: u32,
         every_ref: bool,
     ) {
@@ -4223,7 +4764,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let var = HoistedVar {
             name: self.ast.get_utf8(id.name(self.ast)),
             node: id.node_id().into_raw(),
-            captured: self.is_captured(id.node_id().into_raw()),
+            captured: captured || self.is_captured(id.node_id().into_raw()),
             annex_b: false,
         };
         self.predeclare_tdz_binding(var, is_const, init_end, &safe, every_ref);
@@ -4368,6 +4909,57 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 found = true;
             }
         }
+        if !found && self.has_eval_ref {
+            found = self.eval_can_use_before_init(decl_scope, init_end, safe, every_ref);
+        }
+        found
+    }
+
+    /// Whether a direct eval call can use the binding that is declared in `decl_scope` and
+    /// initialized at `init_end` before it is initialized. The eval code can access every
+    /// binding that is visible at the call, so the binding must be in its temporal dead zone
+    /// then. See [`Self::collect_tdz_refs`].
+    fn eval_can_use_before_init(
+        &mut self,
+        decl_scope: ScopeId,
+        init_end: u32,
+        safe: &[Span],
+        every_ref: bool,
+    ) -> bool {
+        let SemanticData::Full {
+            semantic, raw_ast, ..
+        } = &self.semantic
+        else {
+            return false;
+        };
+        let (semantic, raw_ast) = (*semantic, *raw_ast);
+        let refs = self.cold_mut().eval_refs.take().unwrap_or_else(|| {
+            semantic
+                .iter_references()
+                .filter(|entry| raw_ast.get_utf8(entry.reference.name) == "eval")
+                .map(|entry| {
+                    let start = raw_ast.span(entry.reference.node).start;
+                    (entry.reference.scope, start)
+                })
+                .collect()
+        });
+        let found = refs.iter().any(|&(scope, start)| {
+            // The call sees the binding only inside the scope that declares it.
+            let mut cur = Some(scope);
+            while let Some(id) = cur
+                && id != decl_scope
+            {
+                cur = semantic.scope(id).parent;
+            }
+            cur.is_some()
+                && !safe
+                    .iter()
+                    .any(|span| span.start <= start && start < span.end)
+                && (every_ref
+                    || start < init_end
+                    || runs_before(semantic, raw_ast, scope, decl_scope, init_end))
+        });
+        self.cold_mut().eval_refs = Some(refs);
         found
     }
 
@@ -4548,10 +5140,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             return;
         };
         let is_global = !self.local_var_env
+            && !self.eval_in_function
             && semantic.scope(semantic.scope_of_symbol(companion)).kind
                 == swc_next_ecma_semantic::scope::ScopeKind::Global;
         // The `var` bindings of eval code are in its top-level scope.
-        let var_depth = u32::from(self.cur().is_top_level && self.eval_top_scope);
+        let var_depth = if self.cur().is_top_level && self.eval_top_scope {
+            self.eval_level_base + 1
+        } else {
+            0
+        };
         let name = self.ast.get_utf8(id.name(self.ast));
         let Some(src) = self.cur().lookup_local(name) else {
             return;
@@ -4576,6 +5173,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 name: name_id,
                 src: val,
             });
+        } else if self.eval_in_function && self.fn_stack.len() == 1 && self.cur().is_top_level {
+            // The `var` binding is a binding of the function, or it is in the variable object
+            // of the eval call.
+            let base = self.eval_level_base;
+            let own = self
+                .cur()
+                .locals
+                .iter()
+                .find(|b| b.scope_depth <= base && b.name == name)
+                .map(|b| b.storage);
+            if let Some(target) = own {
+                self.emit_store_storage(target, val);
+            } else if let Some(var_object) = self.cur().cold().and_then(|c| c.eval_vars.clone()) {
+                let obj = self.cur_mut().alloc_reg();
+                self.emit_load_lexical_var(obj, &var_object);
+                let key = self.intern_str(name);
+                let ic = self.cur_mut().alloc_ic();
+                self.cur_mut().emit(Instr::SetProp { obj, key, val, ic });
+            }
         } else if let Some(target) = self
             .cur()
             .locals
@@ -4691,14 +5307,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     /// Emits the cleanup code for an abrupt completion that leaves the loops at
     /// `loops[loop_from..]` and the `finally` blocks at loop depth `min_loop_depth`
     /// or deeper. The cleanup runs innermost first: the `finally` blocks inside a
-    /// loop run before its iterator is closed. With `dispose`, the cleanup also
-    /// disposes all active `using` scopes, each before the `finally` blocks and
-    /// iterator closings that enclose it.
+    /// loop run before its iterator is closed. With `dispose_depth`, the cleanup also
+    /// disposes the active `using` scopes at that depth or deeper, each before the
+    /// `finally` blocks and iterator closings that enclose it.
     fn emit_abrupt_cleanup(
         &mut self,
         loop_from: usize,
         min_loop_depth: usize,
-        dispose: bool,
+        dispose_depth: Option<u32>,
     ) -> CompileResult {
         if self.cur().loops.len() <= loop_from && self.cur().cold().is_none() {
             return Ok(());
@@ -4709,7 +5325,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             loops: Vec::new(),
         };
         let result =
-            self.emit_abrupt_cleanup_steps(loop_from, min_loop_depth, dispose, &mut popped);
+            self.emit_abrupt_cleanup_steps(loop_from, min_loop_depth, dispose_depth, &mut popped);
         let cur = self.cur_mut();
         cur.loops.extend(popped.loops.into_iter().rev());
         if !popped.unwinds.is_empty() || !popped.finallies.is_empty() {
@@ -4726,10 +5342,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         &mut self,
         loop_from: usize,
         min_loop_depth: usize,
-        dispose: bool,
+        dispose_depth: Option<u32>,
         popped: &mut PoppedCleanup<'a, B>,
     ) -> CompileResult {
-        let mut disposals = dispose.then_some(EmittedDisposals {
+        let mut disposals = dispose_depth.map(|_| EmittedDisposals {
             below: u32::MAX,
             steps: Vec::new(),
         });
@@ -4748,10 +5364,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             popped.loops.push(ctx);
         }
         self.emit_popped_finallies(min_loop_depth, disposals.as_mut(), popped)?;
-        let Some(mut disposals) = disposals else {
+        let (Some(mut disposals), Some(dispose_depth)) = (disposals, dispose_depth) else {
             return Ok(());
         };
-        self.emit_disposals_down_to(0, &mut disposals);
+        self.emit_disposals_down_to(dispose_depth, &mut disposals);
         // The handlers of a disposed scope must not catch errors from the cleanup
         // code that follows its disposal.
         let end = self.cur().current_pc();
@@ -4814,7 +5430,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             // The `finally` block is lexically outside the scopes that the jump leaves, so
             // its names must not resolve to their bindings or `with` objects.
             let hidden = self.hide_scopes_inside(entry.scope_depth);
+            // The jump already disposed the `using` scopes in `disposals`. A `return`, `break`,
+            // or `continue` in the `finally` block must not dispose them again.
+            let disposed = disposals
+                .as_deref()
+                .map(|d| self.hide_using_scopes_from(d.below))
+                .unwrap_or_default();
             let res = self.compile_finally_body(entry.stmts);
+            self.restore_using_scopes(disposed);
             self.restore_hidden_scopes(hidden);
             res?;
             let fin_end = self.cur().current_pc();
@@ -4824,6 +5447,26 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
         Ok(())
+    }
+
+    /// Removes the active `using` scopes at depth `min_depth` or deeper and returns them.
+    /// [`Self::restore_using_scopes`] makes them active again.
+    fn hide_using_scopes_from(&mut self, min_depth: u32) -> Vec<UsingScope> {
+        let Some(cold) = self.cur_mut().cold.as_deref_mut() else {
+            return Vec::new();
+        };
+        let keep = cold
+            .using_scopes
+            .iter()
+            .position(|scope| scope.depth >= min_depth)
+            .unwrap_or(cold.using_scopes.len());
+        cold.using_scopes.split_off(keep)
+    }
+
+    fn restore_using_scopes(&mut self, scopes: Vec<UsingScope>) {
+        if !scopes.is_empty() {
+            self.cur_mut().cold_mut().using_scopes.extend(scopes);
+        }
     }
 
     /// Hides the local bindings and the `with` scopes of the current function that are
@@ -4905,7 +5548,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_generator_return_exit(val);
             return Ok(());
         }
-        self.emit_abrupt_cleanup(0, 0, true)?;
+        self.emit_abrupt_cleanup(0, 0, Some(0))?;
         self.cur_mut().emit(Instr::Return { val });
         Ok(())
     }
@@ -5233,10 +5876,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             BindingKind::Const,
         );
         self.emit_store_storage(storage, obj_reg);
-        self.cur_mut()
-            .cold_mut()
-            .with_scopes
-            .push(WithScope { depth, binding });
+        self.cur_mut().cold_mut().with_scopes.push(WithScope {
+            depth,
+            binding,
+            implicit: false,
+        });
         self.active_withs += 1;
         let res = self.compile_stmt(with_stmt.body(self.ast));
         self.active_withs -= 1;
@@ -5337,11 +5981,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     StmtData::ForInStatement(fin) => self.compile_for_in(fin, Some(label)),
                     StmtData::SwitchStatement(sw) => self.compile_switch(sw, Some(label)),
                     _ => {
+                        let scope_depth = self.cur().scope_depth;
                         self.cur_mut().loops.push(LoopContext {
                             label: Some(label),
                             break_jumps: Vec::new(),
                             continue_jumps: Vec::new(),
                             is_switch: true,
+                            scope_depth,
                             label_only: true,
                             iter_close: None,
                         });
@@ -5365,7 +6011,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.iter().rposition(|c| !c.label_only)
                 };
                 if let Some(idx) = target_idx {
-                    self.emit_abrupt_cleanup(idx, idx + 1, false)?;
+                    let dispose_depth = self.cur().loops[idx].scope_depth + 1;
+                    self.emit_abrupt_cleanup(idx, idx + 1, Some(dispose_depth))?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].break_jumps.push(jp);
                     Ok(())
@@ -5390,7 +6037,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     self.cur().loops.iter().rposition(|c| !c.is_switch)
                 };
                 if let Some(idx) = target_idx {
-                    self.emit_abrupt_cleanup(idx + 1, idx + 1, false)?;
+                    let dispose_depth = self.cur().loops[idx].scope_depth + 1;
+                    self.emit_abrupt_cleanup(idx + 1, idx + 1, Some(dispose_depth))?;
                     let jp = self.cur_mut().emit(Instr::Jump { target: 0 });
                     self.cur_mut().loops[idx].continue_jumps.push(jp);
                     Ok(())
@@ -5581,6 +6229,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         continue;
                     }
                 }
+                if kind == VariableKind::Var && self.eval_var_is_function_binding(name) {
+                    // `var x;` does nothing: the instantiation of the eval code created the
+                    // binding.
+                    if let Some(expr) = init {
+                        let save = self.cur().next_reg;
+                        let tmp = self.cur_mut().alloc_reg();
+                        self.compile_named_expr_into(expr, tmp, binding_fn_name)?;
+                        self.emit_store_var(name, tmp)?;
+                        self.cur_mut().next_reg = save;
+                    }
+                    continue;
+                }
                 let is_global =
                     is_global_top || (kind == VariableKind::Var && self.script_var_is_global(name));
                 if is_global && !is_using {
@@ -5600,10 +6260,19 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: tmp });
                     }
-                    self.cur_mut().emit(Instr::SetGlobal {
-                        name: name_id,
-                        src: tmp,
-                    });
+                    // The declaration of a `let` or `const` binding initializes it.
+                    let init = if kind == VariableKind::Var {
+                        Instr::SetGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    } else {
+                        Instr::InitGlobal {
+                            name: name_id,
+                            src: tmp,
+                        }
+                    };
+                    self.cur_mut().emit(init);
                     if is_const {
                         self.const_globals.insert(name);
                     }
@@ -5647,6 +6316,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     };
+                    if self.is_fast() {
+                        // The initializer must not reference the new binding.
+                        let cur = self.cur_mut();
+                        cur.uninit_name = Some(name);
+                        cur.uninit_hit.set(false);
+                    }
                     match storage {
                         VarStorage::LocalReg(r) => {
                             if let Some(expr) = init
@@ -5739,6 +6414,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             }
                         }
                     }
+                    if self.is_fast() {
+                        let cur = self.cur_mut();
+                        cur.uninit_name = None;
+                        if cur.uninit_hit.get() {
+                            return Err(CompileFailure::Bail);
+                        }
+                    }
                 }
                 continue;
             }
@@ -5762,6 +6444,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 is_global_top,
                 true,
                 kind == VariableKind::Var,
+                is_const,
             )?;
             // Keep the registers when the pattern declared new locals, for example in a
             // `for (let { a } = o; ...)` head, where the bindings are not hoisted.
@@ -5819,7 +6502,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_global_top: bool,
         declare: bool,
     ) -> CompileResult {
-        self.bind_pattern_with_kind(pat, val_reg, is_global_top, declare, false)
+        self.bind_pattern_with_kind(pat, val_reg, is_global_top, declare, false, false)
     }
 
     fn bind_pattern_with_kind(
@@ -5829,17 +6512,31 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         is_global_top: bool,
         declare: bool,
         is_var: bool,
+        is_const: bool,
     ) -> CompileResult {
         match self.ast.binding_pattern_data(pat) {
             BindingPatternData::BindingIdentifier(ident) => {
                 let name = self.ast.get_utf8(ident.name(self.ast));
                 if declare {
-                    if is_global_top || (is_var && self.script_var_is_global(name)) {
+                    if is_var && self.eval_var_is_function_binding(name) {
+                        self.emit_store_var(name, val_reg)?;
+                    } else if is_global_top || (is_var && self.script_var_is_global(name)) {
                         let name_id = self.intern_str(name);
-                        self.cur_mut().emit(Instr::SetGlobal {
-                            name: name_id,
-                            src: val_reg,
-                        });
+                        let init = if is_var {
+                            Instr::SetGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        } else {
+                            Instr::InitGlobal {
+                                name: name_id,
+                                src: val_reg,
+                            }
+                        };
+                        self.cur_mut().emit(init);
+                        if is_const {
+                            self.const_globals.insert(name);
+                        }
                     } else {
                         let sync_export = self.is_module
                             && self.cur().is_top_level
@@ -5849,6 +6546,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             self.resolve_variable(name)
                         } else if is_var {
                             self.cur().lookup_local(name)
+                        } else if self.cur().in_formal_params {
+                            // `predeclare_param_bindings` already bound a captured name.
+                            self.cur()
+                                .lookup_local(name)
+                                .filter(|s| matches!(s, VarStorage::LocalCell(_)))
                         } else {
                             None
                         };
@@ -5856,7 +6558,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             Some(s) => s,
                             None => {
                                 let captured = self.is_captured(ident.node_id().into_raw());
-                                self.cur_mut().declare_local(Cow::Borrowed(name), captured)
+                                self.cur_mut().declare_local_with_const(
+                                    Cow::Borrowed(name),
+                                    captured,
+                                    is_const,
+                                )
                             }
                         };
                         self.emit_store_storage(storage, val_reg);
@@ -5899,6 +6605,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     is_global_top,
                     declare,
                     is_var,
+                    is_const,
                 )?;
                 // Registers that the target allocated for new local bindings must stay
                 // reserved.
@@ -5969,6 +6676,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                 }
@@ -6025,6 +6733,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                     let end_pc = self.cur().current_pc();
@@ -6165,6 +6874,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         is_global_top,
                         declare,
                         is_var,
+                        is_const,
                     )?;
                     // Registers that the nested pattern allocated for new local bindings
                     // must stay reserved.
@@ -6203,6 +6913,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                             is_global_top,
                             declare,
                             is_var,
+                            is_const,
                         )?;
                     }
                 }
@@ -6221,11 +6932,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     fn compile_while(&mut self, w: WhileStatement<B>, label: Option<&'a str>) -> CompileResult {
         self.reset_completion();
         let loop_start = self.cur().current_pc();
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             label_only: false,
             iter_close: None,
         });
@@ -6261,11 +6974,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> CompileResult {
         self.reset_completion();
         let loop_start = self.cur().current_pc();
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             label_only: false,
             iter_close: None,
         });
@@ -6337,11 +7052,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             None
         };
 
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             label_only: false,
             iter_close: None,
         });
@@ -6477,12 +7194,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             depth
         };
         self.bind_for_left_per_iteration(fof.left(self.ast), item_reg, head_end)?;
+        // The binding of a `using` head is a resource of its iteration.
+        if let ForStatementLeftData::VariableDeclaration(vd) =
+            self.ast.for_statement_left_data(fof.left(self.ast))
+            && matches!(
+                vd.kind(self.ast),
+                VariableKind::Using | VariableKind::AwaitUsing
+            )
+        {
+            self.register_using_resource(item_reg, vd.kind(self.ast) == VariableKind::AwaitUsing);
+        }
 
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth: outer_scope_depth,
             label_only: false,
             iter_close: Some(LoopIterClose {
                 iter: iter_reg,
@@ -6492,6 +7220,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }),
         });
         self.compile_stmt(fof.body(self.ast))?;
+        // The resource of the iteration is disposed inside the range of the body handler, so
+        // that an error from its disposal closes the iterator.
+        self.emit_using_scope_exit(outer_scope_depth + 1);
         let body_try_end = self.cur().current_pc();
         let body_exclusions = self.cur_mut().cold_mut().try_exclusions.pop().unwrap();
 
@@ -6666,11 +7397,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         self.bind_for_left_per_iteration(fin.left(self.ast), item_reg, head_end)?;
 
+        let scope_depth = self.cur().scope_depth;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            scope_depth,
             label_only: false,
             iter_close: None,
         });
@@ -6753,6 +7486,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         false,
                         true,
                         vd.kind(self.ast) == VariableKind::Var,
+                        matches!(
+                            vd.kind(self.ast),
+                            VariableKind::Const | VariableKind::Using | VariableKind::AwaitUsing
+                        ),
                     )?;
                 }
                 Ok(())
@@ -6820,11 +7557,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         let default_jump = self.cur_mut().emit(Instr::Jump { target: 0 });
 
+        let scope_depth = self.cur().scope_depth - 1;
         self.cur_mut().loops.push(LoopContext {
             label,
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: true,
+            scope_depth,
             label_only: false,
             iter_close: None,
         });
@@ -6918,6 +7657,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.reset_completion();
             self.enter_scope();
             if let Some(param) = catch.param(self.ast) {
+                // The bindings of the parameter exist before its initializers run, so
+                // a reference in an initializer can use a binding that is not initialized.
+                let init_end = self.ast.span(param.node_id()).end;
+                let mut names = Vec::new();
+                self.collect_pat_idents(param, &mut names);
+                for var in names {
+                    self.predeclare_tdz_binding(var, false, init_end, &[], false);
+                }
                 self.bind_pattern(param, catch_reg, false, true)?;
             }
             self.compile_block_body(catch.body(self.ast).body(self.ast))?;
@@ -7029,6 +7776,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             is_generator,
             is_async,
         )?;
+        self.set_function_source(proto_id, self.ast.span(func.node_id()));
         Ok(proto_id)
     }
 
@@ -7069,9 +7817,18 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 )?;
             }
             ArrowFunctionBodyData::Expr(expr) => {
-                self.compile_callable_body_expr(proto_id, name_str, params, expr, true, is_async)?;
+                self.compile_callable_body_expr(
+                    proto_id,
+                    name_str,
+                    params,
+                    expr,
+                    arrow.node_id().into_raw(),
+                    true,
+                    is_async,
+                )?;
             }
         }
+        self.set_function_source(proto_id, self.ast.span(arrow.node_id()));
         Ok(proto_id)
     }
 
@@ -7185,11 +7942,16 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.begin_derived_ctor(fn_var);
         }
         self.capture_derived_ctor_this();
+        let outer_withs = self.active_withs;
+        let has_eval_vars = self.declare_eval_var_object(fn_node);
         // ECMA-262 FunctionDeclarationInstantiation step 22: a non-strict function with a
         // simple parameter list has a mapped arguments object.
         let mapped_arguments =
             !is_arrow && !self.cur().strict && !has_rest && self.has_simple_params(items);
-        let arguments_use = if is_arrow {
+        // A parameter named `arguments` replaces the arguments object, and a `var arguments`
+        // of the body starts with the value of that parameter (ECMA-262
+        // FunctionDeclarationInstantiation step 22).
+        let arguments_use = if is_arrow || self.has_param_named(items, rest, "arguments") {
             None
         } else {
             self.arguments_use(fn_node)
@@ -7198,27 +7960,28 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.cur_mut().mapped_arguments = true;
             self.cur_mut().param_cells_for_arguments = arguments_use.is_some();
         }
-        let arguments_cell = arguments_use == Some(ArgumentsUse::InArrow);
+        let arguments_cell = arguments_use.is_some_and(|u| u.in_arrow || u.assigned);
         if arguments_cell {
-            // An arrow function uses the arguments object of its enclosing function, so
-            // the function keeps the object in a local cell named `arguments`, which the
-            // arrow function captures. The parameters can contain such an arrow function.
+            // An arrow function uses the arguments object of its enclosing function, and
+            // an assignment to `arguments` replaces the binding, so the function keeps the
+            // object in a local cell named `arguments`, which the arrow function captures.
+            // The parameters can contain such an arrow function.
             let storage = self
                 .cur_mut()
                 .declare_local(Cow::Borrowed("arguments"), true);
             self.emit_load_arguments_into(storage);
         }
 
-        self.bind_formal_params(items, rest)?;
+        self.bind_formal_params_with_eval_vars(has_eval_vars, items, rest)?;
 
         // With parameter expressions, the declarations of the body are in a separate
         // environment (ECMA-262 FunctionDeclarationInstantiation step 28). If the body
         // declares `arguments`, hide the binding of the parameters, so that the body
         // declarations create their own binding.
-        let body_arguments = arguments_cell
+        let hide_arguments = arguments_cell
             && (has_rest || !self.has_simple_params(items))
             && self.body_declares_arguments(body.body(self.ast));
-        if body_arguments
+        if hide_arguments
             && let Some(binding) = self
                 .cur_mut()
                 .locals
@@ -7245,8 +8008,13 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let stmts = body.body(self.ast);
 
+        if self.has_param_expressions(items, rest) && !self.is_fast() {
+            self.separate_body_bindings(stmts);
+        }
         self.hoist_var_declarations(stmts);
-        if body_arguments && let Some(storage) = self.cur().lookup_local("arguments") {
+        if (hide_arguments || arguments_use.is_some_and(|u| u.body_var))
+            && let Some(storage) = self.cur().lookup_local("arguments")
+        {
             // A `var arguments` binding of the body starts with the arguments object.
             self.emit_load_arguments_into(storage);
         }
@@ -7329,9 +8097,92 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
 
         self.cur_mut().finish_this_binding();
+        if has_eval_vars {
+            self.active_withs = outer_withs;
+        }
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
+    }
+
+    /// Whether the function with the node `fn_node` contains a direct eval call that is not
+    /// strict mode code and whose variable environment is the function: a call outside
+    /// nested functions.
+    fn has_sloppy_direct_eval(&mut self, fn_node: NodeId) -> bool {
+        let (semantic, raw_ast) = match &self.semantic {
+            SemanticData::Full {
+                semantic, raw_ast, ..
+            } => (*semantic, *raw_ast),
+            SemanticData::Fast(_) => return false,
+        };
+        let Some(scope) = semantic.scope_of(fn_node) else {
+            return false;
+        };
+        let scopes = self.cold_mut().eval_var_fn_scopes.get_or_insert_with(|| {
+            let mut scopes = FxHashSet::default();
+            for entry in semantic.iter_references() {
+                let reference = entry.reference;
+                if raw_ast.get_utf8(reference.name) != "eval"
+                    || semantic.scope(reference.scope).flags.strict
+                {
+                    continue;
+                }
+                let mut cur = Some(reference.scope);
+                while let Some(id) = cur {
+                    let s = semantic.scope(id);
+                    if s.kind == ScopeKind::Function {
+                        scopes.insert(id.index());
+                        break;
+                    }
+                    cur = s.parent;
+                }
+            }
+            scopes
+        });
+        scopes.contains(&scope.index())
+    }
+
+    /// Creates the object for the `var` and function declarations of direct eval code in the
+    /// function that the current builder compiles, when the function can contain such a call.
+    ///
+    /// The object has no prototype. It is a hidden local binding and acts as an object
+    /// environment between the function and its outer environments: the references that the
+    /// function and its eval code do not resolve to a local binding look it up first, like
+    /// the binding object of a `with` statement. Returns whether it created the object. The
+    /// caller then ends the environment with `active_withs -= 1`.
+    fn declare_eval_var_object(&mut self, fn_node: NodeId) -> bool {
+        if !self.has_sloppy_direct_eval(fn_node) {
+            return false;
+        }
+        self.push_eval_var_object();
+        true
+    }
+
+    /// Creates a variable object for the current function and makes it the innermost
+    /// environment that eval code declares its `var` and function declarations in.
+    fn push_eval_var_object(&mut self) {
+        let binding = format!("%evalvars{}", self.next_synth_id);
+        self.next_synth_id += 1;
+        let storage =
+            self.cur_mut()
+                .declare_binding(Cow::Owned(binding.clone()), true, BindingKind::Const);
+        let depth = self.cur().scope_depth;
+        let save = self.cur().next_reg;
+        let obj = self.cur_mut().alloc_reg();
+        let proto = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::NewObject { dst: obj, cap: 0 });
+        self.cur_mut().emit(Instr::LoadNull { dst: proto });
+        self.cur_mut().emit(Instr::SetProto { obj, proto });
+        self.emit_store_storage(storage, obj);
+        self.cur_mut().next_reg = save;
+        let cold = self.cur_mut().cold_mut();
+        cold.with_scopes.push(WithScope {
+            depth,
+            binding: binding.clone(),
+            implicit: true,
+        });
+        cold.eval_vars = Some(binding);
+        self.active_withs += 1;
     }
 
     /// Stores the arguments object of the current function in `storage`.
@@ -7395,27 +8246,39 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         let scope = semantic.scope_of(fn_node)?.index();
         let scopes = self.cold_mut().arguments_fn_scopes.get_or_insert_with(|| {
-            let mut scopes = FxHashMap::default();
+            let mut scopes: FxHashMap<usize, ArgumentsUse> = FxHashMap::default();
             for entry in semantic.iter_references() {
                 let reference = entry.reference;
-                if reference.symbol.is_some() || raw_ast.get_utf8(reference.name) != "arguments" {
+                // Code of a direct eval call can reference `arguments`, so the binding must
+                // exist for it like for a reference in an arrow function.
+                let name = raw_ast.get_utf8(reference.name);
+                let is_eval = name == "eval";
+                if !is_eval && name != "arguments" {
                     continue;
                 }
+                // A reference that resolves to a `var arguments` of a function body uses the
+                // arguments object only as the initial value of that variable.
+                let (start, body_var) = match reference.symbol {
+                    _ if is_eval => (reference.scope, false),
+                    None => (reference.scope, false),
+                    Some(symbol) if semantic.symbol(symbol).flags.is_hoisting_var() => {
+                        (semantic.scope_of_symbol(symbol), true)
+                    }
+                    Some(_) => continue,
+                };
                 // Find the nearest function that has an arguments object. The functions
                 // between the reference and it are arrow functions.
-                let mut cur = reference.scope;
+                let mut cur = start;
                 let mut in_arrow = false;
                 loop {
                     let s = semantic.scope(cur);
                     if s.flags.arguments_barrier {
-                        let use_kind = if in_arrow {
-                            ArgumentsUse::InArrow
-                        } else {
-                            ArgumentsUse::Direct
-                        };
-                        let entry = scopes.entry(cur.index()).or_insert(use_kind);
-                        if in_arrow {
-                            *entry = ArgumentsUse::InArrow;
+                        // The `var arguments` of an arrow function is its own variable.
+                        if !(body_var && in_arrow) {
+                            let entry = scopes.entry(cur.index()).or_default();
+                            entry.in_arrow |= is_eval || (!body_var && in_arrow);
+                            entry.assigned |= !is_eval && !body_var && reference.flags.is_write();
+                            entry.body_var |= body_var;
                         }
                         break;
                     }
@@ -7541,26 +8404,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             ..
         } in hoisted_vars
         {
-            if self.cur().lookup_local(vname).is_none() {
+            // The bindings around the call of eval code are not in its variable environment.
+            let base = if self.is_eval && self.cur().is_top_level {
+                self.eval_level_base
+            } else {
+                0
+            };
+            let declared = self
+                .cur()
+                .lookup_local_with_depth(vname)
+                .is_some_and(|(_, depth)| base == 0 || depth > base);
+            if !declared {
                 let storage = self.cur_mut().declare_local(Cow::Borrowed(vname), captured);
                 if let VarStorage::LocalReg(r) = storage {
                     self.cur_mut().emit(Instr::LoadUndef { dst: r });
                 }
             }
         }
-    }
-
-    /// Whether the code references an identifier named `name`. Always `true` on the fast path.
-    fn references_name(&self, name: &str) -> bool {
-        let SemanticData::Full {
-            semantic, raw_ast, ..
-        } = &self.semantic
-        else {
-            return true;
-        };
-        semantic
-            .iter_references()
-            .any(|entry| raw_ast.get_utf8(entry.reference.name) == name)
     }
 
     /// Whether `stmts` declare a `let`, `const`, or `class` binding at their top level.
@@ -7587,12 +8447,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     ) -> GlobalDeclarations {
         let mut decls = GlobalDeclarations {
             eval: self.is_eval,
-            in_function: self.eval_in_function,
             ..GlobalDeclarations::default()
         };
-        // The lexical declarations of eval code are in its own lexical environment, unless the
-        // eval code contains a direct eval call.
-        let lexical_is_global = !self.is_eval || self.eval_has_nested_eval;
+        // The lexical declarations of eval code are in its own lexical environment.
+        let lexical_is_global = !self.is_eval;
         let mut seen: FxHashSet<&'a str> = FxHashSet::default();
         for id in stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
@@ -7787,12 +8645,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_callable_body_expr(
         &mut self,
         proto_id: u32,
         name_str: u32,
         params: FormalParameters<B>,
         expr: Expr<B>,
+        fn_node: NodeId,
         is_arrow: bool,
         is_async: bool,
     ) -> CompileResult {
@@ -7803,15 +8663,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         if !can_rewind {
             return self.compile_callable_body_expr_once(
-                proto_id, name_str, params, expr, is_arrow, is_async,
+                proto_id, name_str, params, expr, fn_node, is_arrow, is_async,
             );
         }
 
         let saved_functions_len = self.functions.len();
         let saved_template_sites_len = self.cold.as_deref().map_or(0, |c| c.template_sites.len());
-        match self
-            .compile_callable_body_expr_once(proto_id, name_str, params, expr, is_arrow, is_async)
-        {
+        match self.compile_callable_body_expr_once(
+            proto_id, name_str, params, expr, fn_node, is_arrow, is_async,
+        ) {
             Ok(()) => Ok(()),
             Err(CompileFailure::NeedCaptureScan) => {
                 debug_assert_eq!(self.fn_stack.len(), 2);
@@ -7825,7 +8685,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     fast.in_capture_scanned_fn = true;
                 }
                 let res = self.compile_callable_body_expr_once(
-                    proto_id, name_str, params, expr, is_arrow, is_async,
+                    proto_id, name_str, params, expr, fn_node, is_arrow, is_async,
                 );
                 if let SemanticData::Fast(fast) = &mut self.semantic {
                     fast.in_capture_scanned_fn = false;
@@ -7837,12 +8697,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_callable_body_expr_once(
         &mut self,
         proto_id: u32,
         name_str: u32,
         params: FormalParameters<B>,
         expr: Expr<B>,
+        fn_node: NodeId,
         is_arrow: bool,
         is_async: bool,
     ) -> CompileResult {
@@ -7854,16 +8716,206 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let builder = self.push_builder(name_str, arity, has_rest, is_arrow, false);
         builder.is_async = is_async;
         self.capture_derived_ctor_this();
+        let outer_withs = self.active_withs;
+        let has_eval_vars = self.declare_eval_var_object(fn_node);
 
-        self.bind_formal_params(items, rest)?;
+        self.bind_formal_params_with_eval_vars(has_eval_vars, items, rest)?;
 
         let dst = self.cur_mut().alloc_reg();
         self.compile_expr_into(expr, dst)?;
         self.cur_mut().emit(Instr::Return { val: dst });
 
+        if has_eval_vars {
+            self.active_withs = outer_withs;
+        }
         let proto = self.pop_builder();
         self.functions[proto_id as usize] = proto;
         Ok(())
+    }
+
+    /// Binds the formal parameters `items` and `rest`. With parameter expressions and a
+    /// variable object for eval code (`has_eval_vars`), the declarations of the body are in an
+    /// environment that is separate from the parameters (ECMA-262
+    /// FunctionDeclarationInstantiation step 28). The variable object that exists while the
+    /// parameters are bound holds the variables that eval code in the parameter list declares:
+    /// the parameters and the later initializers see them, and the parameter bindings hide
+    /// them. The body gets a second variable object, which hides the parameter bindings. Eval
+    /// code in the body declares its variables there, so the functions in the parameter list
+    /// do not see them, and the parameter bindings are not the ones that its `var`
+    /// declarations reuse.
+    fn bind_formal_params_with_eval_vars(
+        &mut self,
+        has_eval_vars: bool,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) -> CompileResult {
+        if !has_eval_vars || !self.has_param_expressions(items, rest) {
+            return self.bind_formal_params(items, rest);
+        }
+        let res = self.bind_formal_params(items, rest);
+        let count = self.cur().locals.len();
+        self.cur_mut().cold_mut().param_env_locals = Some(count);
+        self.push_eval_var_object();
+        res
+    }
+
+    /// Whether the formal parameters `items` and `rest` have parameter expressions: an
+    /// initializer or a destructuring pattern, which can contain a function that sees the
+    /// parameters (ECMA-262 ContainsExpression).
+    fn has_param_expressions(
+        &self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) -> bool {
+        items.iter().any(|id| {
+            let item = self.ast.get_node_in_sub_range(id);
+            match self.ast.formal_parameter_item_data(item) {
+                FormalParameterItemData::FormalParameter(fp) => {
+                    fp.initializer(self.ast).is_some()
+                        || !matches!(
+                            self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)),
+                            FormalParameterPatternData::BindingIdentifier(_)
+                        )
+                }
+                _ => false,
+            }
+        }) || rest.is_some_and(|r| {
+            !matches!(
+                self.ast.formal_parameter_pattern_data(r.argument(self.ast)),
+                FormalParameterPatternData::BindingIdentifier(_)
+            )
+        })
+    }
+
+    /// Whether a formal parameter of `items` or `rest` binds the name `name`.
+    fn has_param_named(
+        &self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+        name: &str,
+    ) -> bool {
+        let mut idents = Vec::new();
+        self.collect_param_idents(items, rest, &mut idents);
+        idents.iter().any(|var| var.name == name)
+    }
+
+    /// Collects the binding identifiers of the formal parameters `items` and `rest` into `out`.
+    fn collect_param_idents(
+        &self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+        out: &mut Vec<HoistedVar<'a>>,
+    ) {
+        let patterns = items
+            .iter()
+            .filter_map(|id| {
+                let item = self.ast.get_node_in_sub_range(id);
+                match self.ast.formal_parameter_item_data(item) {
+                    FormalParameterItemData::FormalParameter(fp) => Some(fp.pattern(self.ast)),
+                    _ => None,
+                }
+            })
+            .chain(rest.map(|r| r.argument(self.ast)));
+        for pat in patterns {
+            // SAFETY: Every formal parameter pattern node is a binding pattern node, as in
+            // `bind_formal_param_pattern`.
+            let pat = unsafe { BindingPattern::from_node_id_unchecked(pat.node_id()) };
+            self.collect_pat_idents(pat, out);
+        }
+    }
+
+    /// Binds the captured parameter names of `items` and `rest` before the first initializer
+    /// runs. All parameter names are in the parameter environment before the initializers
+    /// run, so a function in an initializer sees a parameter that follows it (ECMA-262
+    /// FunctionDeclarationInstantiation step 21).
+    fn predeclare_param_bindings(
+        &mut self,
+        items: SubRange<FormalParameterItem<B>>,
+        rest: Option<FormalParameterRest<B>>,
+    ) {
+        let mut idents = Vec::new();
+        self.collect_param_idents(items, rest, &mut idents);
+        for HoistedVar { name, captured, .. } in idents {
+            if captured {
+                // The binding is uninitialized until its parameter is bound, so a function
+                // in an earlier initializer that reads it throws a `ReferenceError`.
+                let storage = self.cur_mut().declare_local(Cow::Borrowed(name), true);
+                let save = self.cur().next_reg;
+                let reg = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::LoadEmpty { dst: reg });
+                self.emit_store_storage(storage, reg);
+                self.cur_mut().next_reg = save;
+            }
+        }
+    }
+
+    /// Gives each `var` and function of the body `stmts` that has the name of a captured
+    /// parameter its own binding, with the value of the parameter. With parameter
+    /// expressions, the declarations of the body are in a separate environment, so functions
+    /// in the parameter list keep seeing the parameter (ECMA-262
+    /// FunctionDeclarationInstantiation step 28).
+    fn separate_body_bindings(&mut self, stmts: SubRange<Stmt<B>>) {
+        let mut names = Vec::new();
+        self.collect_hoisted_vars(stmts, &mut names);
+        // The `var` binding of an Annex B block-level function is not created for a name that
+        // is a parameter.
+        names.retain(|var| !var.annex_b);
+        for id in stmts.iter() {
+            let stmt = self.ast.get_node_in_sub_range(id);
+            if let StmtData::Declaration(decl) = self.ast.stmt_data(stmt)
+                && let DeclData::Function(f) = self.ast.decl_data(decl)
+                && let Some(id) = f.id(self.ast)
+            {
+                let node = id.node_id().into_raw();
+                names.push(HoistedVar {
+                    name: self.ast.get_utf8(id.name(self.ast)),
+                    node,
+                    captured: self.is_captured(node),
+                    annex_b: false,
+                });
+            }
+        }
+        let mut seen = FxHashSet::default();
+        for HoistedVar { name, captured, .. } in names {
+            if !seen.insert(name) {
+                continue;
+            }
+            let param = match self.cur().lookup_local(name) {
+                Some(param @ VarStorage::LocalCell(_)) => param,
+                // A parameter in a register is not visible to a function of the parameter
+                // list, so a body binding that no closure captures can share the register.
+                // A captured one needs a cell that starts with the value of the parameter
+                // after the default initializers ran, not the argument copied at entry.
+                Some(param @ VarStorage::LocalReg(_)) if captured => param,
+                _ => continue,
+            };
+            let storage = if captured {
+                VarStorage::LocalCell(self.cur_mut().num_local_cells)
+            } else {
+                VarStorage::LocalReg(self.cur_mut().alloc_reg())
+            };
+            if captured {
+                self.cur_mut().num_local_cells += 1;
+            }
+            let scope_depth = self.cur().scope_depth;
+            self.cur_mut().locals.push(LocalBinding {
+                name: Cow::Borrowed(name),
+                storage,
+                scope_depth,
+                kind: BindingKind::Mutable,
+            });
+            match param {
+                VarStorage::LocalCell(slot) => {
+                    let save = self.cur().next_reg;
+                    let tmp = self.cur_mut().alloc_reg();
+                    self.cur_mut().emit(Instr::GetLocalCell { dst: tmp, slot });
+                    self.emit_store_storage(storage, tmp);
+                    self.cur_mut().next_reg = save;
+                }
+                VarStorage::LocalReg(reg) => self.emit_store_storage(storage, reg),
+                VarStorage::Upvalue(_) => {}
+            }
+        }
     }
 
     fn bind_formal_params(
@@ -7910,25 +8962,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         };
         let (semantic, raw_ast) = (*semantic, *raw_ast);
         // Only parameter initializers and patterns contain references.
-        let has_expressions = items.iter().any(|id| {
-            let item = self.ast.get_node_in_sub_range(id);
-            match self.ast.formal_parameter_item_data(item) {
-                FormalParameterItemData::FormalParameter(fp) => {
-                    fp.initializer(self.ast).is_some()
-                        || !matches!(
-                            self.ast.formal_parameter_pattern_data(fp.pattern(self.ast)),
-                            FormalParameterPatternData::BindingIdentifier(_)
-                        )
-                }
-                _ => false,
-            }
-        }) || rest.is_some_and(|r| {
-            !matches!(
-                self.ast.formal_parameter_pattern_data(r.argument(self.ast)),
-                FormalParameterPatternData::BindingIdentifier(_)
-            )
-        });
-        if !has_expressions {
+        if !self.has_param_expressions(items, rest) {
             return;
         }
         let mut params: Vec<(FormalParameterPattern<B>, Option<Span>)> = Vec::new();
@@ -7986,7 +9020,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         };
                         scope = parent;
                     }
-                    if !nested {
+                    if nested {
+                        // A function in the parameter list can run before the parameter is
+                        // bound, and sees the uninitialized binding of the cell.
+                        self.cold_mut().tdz_refs.insert(reference.node);
+                    } else {
                         self.cold_mut().param_tdz_refs.insert(reference.node);
                     }
                 }
@@ -8043,6 +9081,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         rest: Option<FormalParameterRest<B>>,
     ) -> CompileResult {
         let is_fast = self.is_fast();
+        let predeclared = !is_fast && self.has_param_expressions(items, rest);
+        if predeclared {
+            self.predeclare_param_bindings(items, rest);
+        }
         for (i, id) in items.iter().enumerate() {
             let item = self.ast.get_node_in_sub_range(id);
             let param_reg = i as u16;
@@ -8085,7 +9127,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
 
             let has_init = fp.initializer(self.ast).is_some();
-            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg, has_init)?;
+            self.bind_formal_param_pattern(fp.pattern(self.ast), param_reg, has_init, predeclared)?;
         }
 
         if let Some(rest_param) = rest {
@@ -8093,7 +9135,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 return Err(CompileFailure::Bail);
             }
             let rest_reg = items.len() as u16;
-            self.bind_formal_param_pattern(rest_param.argument(self.ast), rest_reg, false)?;
+            self.bind_formal_param_pattern(
+                rest_param.argument(self.ast),
+                rest_reg,
+                false,
+                predeclared,
+            )?;
         }
         Ok(())
     }
@@ -8103,6 +9150,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         pat: FormalParameterPattern<B>,
         param_reg: u16,
         has_init: bool,
+        predeclared: bool,
     ) -> CompileResult {
         match self.ast.formal_parameter_pattern_data(pat) {
             FormalParameterPatternData::BindingIdentifier(ident) => {
@@ -8118,11 +9166,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let captured = self.cur().param_cells_for_arguments
                     || self.is_captured(ident.node_id().into_raw());
                 if captured {
-                    let slot = self.cur().num_local_cells;
-                    self.cur_mut().num_local_cells += 1;
-                    if has_init {
+                    // `predeclare_param_bindings` already bound the name to a cell.
+                    let existing = match self.cur().lookup_local(name) {
+                        Some(VarStorage::LocalCell(slot)) if predeclared => Some(slot),
+                        _ => None,
+                    };
+                    let slot = existing.unwrap_or_else(|| {
+                        let slot = self.cur().num_local_cells;
+                        self.cur_mut().num_local_cells += 1;
+                        slot
+                    });
+                    if has_init || existing.is_some() {
                         // The cell must hold the value after the default initializer runs,
-                        // not the argument copied at frame entry.
+                        // not the argument copied at frame entry. A predeclared cell holds
+                        // the uninitialized sentinel until its parameter is bound.
                         self.cur_mut().emit(Instr::SetLocalCell {
                             slot,
                             src: param_reg,
@@ -8130,12 +9187,14 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else {
                         self.cur_mut().captured_params.push((param_reg, slot));
                     }
-                    self.cur_mut().locals.push(LocalBinding {
-                        name: Cow::Borrowed(name),
-                        storage: VarStorage::LocalCell(slot),
-                        scope_depth: 0,
-                        kind: BindingKind::Mutable,
-                    });
+                    if existing.is_none() {
+                        self.cur_mut().locals.push(LocalBinding {
+                            name: Cow::Borrowed(name),
+                            storage: VarStorage::LocalCell(slot),
+                            scope_depth: 0,
+                            kind: BindingKind::Mutable,
+                        });
+                    }
                 } else {
                     self.cur_mut().locals.push(LocalBinding {
                         name: Cow::Borrowed(name),
@@ -8197,6 +9256,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let has_super = cls.super_class(self.ast).is_some();
 
         let elements = cls.body(self.ast).body(self.ast);
+        let class_decorators = cls.decorators(self.ast);
+        let has_class_decorators = !class_decorators.is_empty();
+        let decorated_class_name = has_class_decorators.then(|| class_name.clone());
+        let has_decorators = has_class_decorators
+            || elements.iter().any(|id| {
+                let elem = self.ast.get_node_in_sub_range(id);
+                self.element_decorators(elem).is_some()
+            });
+        if has_decorators {
+            if self.is_fast() {
+                return Err(CompileFailure::Bail);
+            }
+            self.check_decorated_elements(cls)?;
+        }
 
         // Capture outer declaration scope before entering any synthetic class scope so the
         // class binding remains visible after the synthetic scope is left.
@@ -8242,25 +9315,42 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     !md.computed(self.ast) && self.private_key_name(md.key(self.ast)).is_some()
                 }
                 ClassElementData::PropertyDefinition(pd) => {
-                    !pd.computed(self.ast) && self.private_key_name(pd.key(self.ast)).is_some()
+                    self.has_accessor_slot(pd)
+                        || !pd.computed(self.ast)
+                            && self.private_key_name(pd.key(self.ast)).is_some()
                 }
                 _ => false,
             }
         });
-        let inner_name = name.filter(|_| !bind_decl);
-        let entered_class_scope = has_computed_keys || has_private_members || inner_name.is_some();
+        // Evaluate the class decorators in source order before the heritage. They run in the
+        // scope around the class, so the inner binding of the class name does not shadow the
+        // variables that they use. Their registers stay allocated until the end of the class
+        // definition.
+        let save = self.cur().next_reg;
+        let mut class_dec_regs = Vec::new();
+        for id in class_decorators.iter() {
+            let dec = self.ast.get_node_in_sub_range(id);
+            class_dec_regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
+        }
+
+        // The class body sees an immutable binding of the class name, also for a declaration,
+        // which is separate from the mutable binding that the declaration creates.
+        let entered_class_scope =
+            has_computed_keys || has_private_members || name.is_some() || has_decorators;
         if entered_class_scope {
             self.enter_scope();
         }
-        let inner_binding = inner_name.map(|name| {
-            if has_super || has_computed_keys {
-                self.predeclare_tdz_class(cls, true, self.ast.span(cls.node_id()).end, false);
+        let inner_binding = name.map(|name| {
+            if has_super || has_computed_keys || has_decorators {
+                self.predeclare_tdz_class(cls, true, true, self.ast.span(cls.node_id()).end, false);
             }
             self.cur_mut()
                 .declare_local_with_const(Cow::Borrowed(name), true, true)
         });
 
-        let save = self.cur().next_reg;
+        // The private slot that stores the value of each `accessor` field, and the binding
+        // of the brand that the slot belongs to.
+        let mut accessor_storage: FxHashMap<usize, (String, u32)> = FxHashMap::default();
 
         // Allocate a fresh runtime private brand per class evaluation if this class declares private members.
         if has_private_members {
@@ -8283,6 +9373,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 src: brand_reg,
             });
             self.cur_mut().next_reg = brand_save;
+
+            for (elem_idx, id) in elements.iter().enumerate() {
+                let elem = self.ast.get_node_in_sub_range(id);
+                if let ClassElementData::PropertyDefinition(pd) = self.ast.class_element_data(elem)
+                    && self.has_accessor_slot(pd)
+                {
+                    let slot = self.next_private_slot;
+                    self.next_private_slot += 1;
+                    accessor_storage.insert(elem_idx, (brand_var.clone(), slot));
+                }
+            }
 
             self.cold_mut()
                 .private_scopes
@@ -8327,6 +9428,34 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
+        // Create the lists that `addInitializer` fills. These registers stay allocated until
+        // the end of the class definition.
+        let has_instance_method_decorators = elements.iter().any(|id| {
+            let elem = self.ast.get_node_in_sub_range(id);
+            self.is_decorated_method(elem, false)
+        });
+        let has_static_method_decorators = elements.iter().any(|id| {
+            let elem = self.ast.get_node_in_sub_range(id);
+            self.is_decorated_method(elem, true)
+        });
+        let class_inits_reg = has_class_decorators.then(|| self.emit_new_empty_array());
+        let static_inits_reg = has_static_method_decorators.then(|| self.emit_new_empty_array());
+        let instance_inits_var = if has_instance_method_decorators {
+            let reg = self.emit_new_empty_array();
+            let var = self.declare_synth_cell("dec_inits");
+            self.create_synth_cell(&var);
+            self.store_synth_cell(&var, reg);
+            Some(var)
+        } else {
+            None
+        };
+        // The value of the class before the class decorators replace it.
+        let original_class_reg = has_class_decorators.then(|| self.cur_mut().alloc_reg());
+        // The static elements are defined on the class that the class definition created
+        // and run with it as `this`, not on a class that a decorator returns. It is also the
+        // home object of their initializers.
+        let static_home = original_class_reg.unwrap_or(dst);
+
         // Evaluate heritage (`extends`) and capture its `prototype` before computed
         // element keys run (ECMA-262 ClassDefinitionEvaluation).
         let proto_key = self.intern_str("prototype");
@@ -8367,8 +9496,17 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Evaluate all computed element property keys once in source order at class definition time.
         let mut computed_field_keys: FxHashMap<usize, String> = FxHashMap::default();
         let mut computed_method_keys: FxHashMap<usize, u16> = FxHashMap::default();
+        let mut element_dec_regs: FxHashMap<usize, Vec<(u16, u16)>> = FxHashMap::default();
         for (elem_idx, id) in elements.iter().enumerate() {
             let elem = self.ast.get_node_in_sub_range(id);
+            if let Some(decorators) = self.element_decorators(elem) {
+                let mut regs = Vec::new();
+                for dec_id in decorators.iter() {
+                    let dec = self.ast.get_node_in_sub_range(dec_id);
+                    regs.push(self.compile_decorator_expr(dec.expression(self.ast))?);
+                }
+                element_dec_regs.insert(elem_idx, regs);
+            }
             match self.ast.class_element_data(elem) {
                 ClassElementData::PropertyDefinition(pd) if pd.computed(self.ast) => {
                     let key_save = self.cur().next_reg;
@@ -8430,7 +9568,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     } else if !md.computed(self.ast)
                         && self.private_key_name(md.key(self.ast)).is_some()
                     {
-                        instance_private_methods.push(md);
+                        instance_private_methods.push((elem_idx, md));
                     } else {
                         instance_methods.push((elem_idx, md));
                     }
@@ -8446,6 +9584,25 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     static_inits.push((elem_idx, elem));
                 }
                 _ => {}
+            }
+        }
+
+        // A decorated field keeps the initializers that its decorators return, and the
+        // initializers that they add with `addInitializer`, in two synthetic bindings that
+        // the field definition reads.
+        let mut field_dec_cells: FxHashMap<usize, (String, String)> = FxHashMap::default();
+        for (elem_idx, id) in elements.iter().enumerate() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            if matches!(
+                self.ast.class_element_data(elem),
+                ClassElementData::PropertyDefinition(_)
+            ) && element_dec_regs.contains_key(&elem_idx)
+            {
+                let value_inits = self.declare_synth_cell("dec_field_init");
+                let extra_inits = self.declare_synth_cell("dec_field_extra");
+                self.create_synth_cell(&value_inits);
+                self.create_synth_cell(&extra_inits);
+                field_dec_cells.insert(elem_idx, (value_inits, extra_inits));
             }
         }
 
@@ -8500,87 +9657,117 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.functions.push(fb.finish());
             id
         };
+        self.functions[ctor_proto_id as usize].is_class_constructor = true;
+        // The constructor function has the source text of the whole class.
+        self.set_function_source(ctor_proto_id, self.ast.span(cls.node_id()));
 
         // The class evaluation creates each instance private method or accessor function
         // once, and every instance shares it (ECMA-262 ClassDefinitionEvaluation). The
         // functions live in synthetic bindings that the field initializer captures.
-        let instance_private_method_vars: Vec<String> = instance_private_methods
-            .iter()
-            .map(|_| {
-                let synth_id = self.next_synth_id;
-                self.next_synth_id += 1;
-                let var = format!("<priv_method:{synth_id}>");
-                self.cur_mut()
-                    .declare_local_with_const(Cow::Owned(var.clone()), true, true);
-                var
-            })
-            .collect();
+        // The getter and the setter of a decorated private `accessor` field follow them.
+        let mut instance_private_fns: Vec<InstancePrivateFn<'a>> = Vec::new();
+        for &(elem_idx, md) in &instance_private_methods {
+            instance_private_fns.push(InstancePrivateFn {
+                elem_idx,
+                name: self.private_key_name(md.key(self.ast)).unwrap(),
+                var: self.declare_synth_cell("priv_method"),
+                kind: self.private_method_kind(md),
+            });
+        }
+        for &(elem_idx, pd) in &instance_fields {
+            if accessor_storage.contains_key(&elem_idx)
+                && !pd.computed(self.ast)
+                && let Some(name) = self.private_key_name(pd.key(self.ast))
+            {
+                for kind in [PRIVATE_KIND_GET, PRIVATE_KIND_SET] {
+                    let var = self.declare_synth_cell("priv_accessor");
+                    self.create_synth_cell(&var);
+                    instance_private_fns.push(InstancePrivateFn {
+                        elem_idx,
+                        name,
+                        var,
+                        kind,
+                    });
+                }
+            }
+        }
 
         // Compile instance field + private method initializer function if needed.
-        let field_init_proto_id =
-            if !instance_fields.is_empty() || !instance_private_methods.is_empty() {
-                let init_id = self.reserve_proto();
-                let init_name = self.intern_str("<field_init>");
-                self.push_builder(init_name, 0, false, false, false)
-                    .is_field_init = true;
+        let field_init_proto_id = if !instance_fields.is_empty()
+            || !instance_private_methods.is_empty()
+            || instance_inits_var.is_some()
+        {
+            let init_id = self.reserve_proto();
+            let init_name = self.intern_str("<field_init>");
+            self.push_builder(init_name, 0, false, false, false)
+                .is_field_init = true;
 
-                let this_reg = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
+            let this_reg = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
 
-                // Install instance private methods & accessors first.
-                for (md, var) in instance_private_methods
-                    .iter()
-                    .zip(&instance_private_method_vars)
+            // Install instance private methods & accessors first.
+            for private_fn in &instance_private_fns {
+                let mreg = self.cur_mut().alloc_reg();
+                self.emit_load_lexical_var(mreg, &private_fn.var);
+                self.emit_define_private(this_reg, private_fn.name, mreg, private_fn.kind);
+            }
+
+            // The initializers that instance method decorators add run before the fields.
+            if let Some(var) = &instance_inits_var {
+                self.emit_run_decorator_initializers(var, this_reg, None);
+            }
+
+            // Initialize instance fields (public and private).
+            for &(elem_idx, pd) in &instance_fields {
+                let key_reg = computed_field_keys.get(&elem_idx).map(|key_var| {
+                    let key_reg = self.cur_mut().alloc_reg();
+                    self.emit_load_lexical_var(key_reg, key_var);
+                    key_reg
+                });
+                let val_reg = self.cur_mut().alloc_reg();
+                if let Some(init_expr) = pd.value(self.ast) {
+                    let fn_name = self.field_fn_name(pd, key_reg);
+                    self.compile_named_expr_into(init_expr, val_reg, fn_name)?;
+                } else {
+                    self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
+                }
+                if let Some((value_inits, _)) = field_dec_cells.get(&elem_idx) {
+                    self.emit_run_decorator_initializers(value_inits, this_reg, Some(val_reg));
+                }
+                if let Some((brand_var, slot)) = accessor_storage.get(&elem_idx) {
+                    self.emit_define_private_slot(this_reg, brand_var, *slot, val_reg, 0);
+                } else if !pd.computed(self.ast)
+                    && let Some(pname) = self.private_key_name(pd.key(self.ast))
                 {
-                    let pname = self.private_key_name(md.key(self.ast)).unwrap();
-                    let mreg = self.cur_mut().alloc_reg();
-                    self.emit_load_lexical_var(mreg, var);
-                    self.emit_define_private(this_reg, pname, mreg, self.private_method_kind(*md));
-                }
-
-                // Initialize instance fields (public and private).
-                for &(elem_idx, pd) in &instance_fields {
-                    let key_reg = computed_field_keys.get(&elem_idx).map(|key_var| {
-                        let key_reg = self.cur_mut().alloc_reg();
-                        self.emit_load_lexical_var(key_reg, key_var);
-                        key_reg
+                    self.emit_define_private(this_reg, pname, val_reg, 0);
+                } else if let Some(key_reg) = key_reg {
+                    self.cur_mut().emit(Instr::DefineDataProp {
+                        obj: this_reg,
+                        key: key_reg,
+                        val: val_reg,
                     });
-                    let val_reg = self.cur_mut().alloc_reg();
-                    if let Some(init_expr) = pd.value(self.ast) {
-                        let fn_name = self.field_fn_name(pd, key_reg);
-                        self.compile_named_expr_into(init_expr, val_reg, fn_name)?;
-                    } else {
-                        self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
-                    }
-                    if !pd.computed(self.ast)
-                        && let Some(pname) = self.private_key_name(pd.key(self.ast))
-                    {
-                        self.emit_define_private(this_reg, pname, val_reg, 0);
-                    } else if let Some(key_reg) = key_reg {
-                        self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: this_reg,
-                            key: key_reg,
-                            val: val_reg,
-                        });
-                    } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
-                        let key_id = self.intern_cow(fname);
-                        self.cur_mut().emit(Instr::DefineOwnProp {
-                            obj: this_reg,
-                            key: key_id,
-                            val: val_reg,
-                        });
-                    }
+                } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
+                    let key_id = self.intern_cow(fname);
+                    self.cur_mut().emit(Instr::DefineOwnProp {
+                        obj: this_reg,
+                        key: key_id,
+                        val: val_reg,
+                    });
                 }
+                if let Some((_, extra_inits)) = field_dec_cells.get(&elem_idx) {
+                    self.emit_run_decorator_initializers(extra_inits, this_reg, None);
+                }
+            }
 
-                let undef = self.cur_mut().alloc_reg();
-                self.cur_mut().emit(Instr::LoadUndef { dst: undef });
-                self.cur_mut().emit(Instr::Return { val: undef });
-                let proto = self.pop_builder();
-                self.functions[init_id as usize] = proto;
-                Some(init_id)
-            } else {
-                None
-            };
+            let undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+            self.cur_mut().emit(Instr::Return { val: undef });
+            let proto = self.pop_builder();
+            self.functions[init_id as usize] = proto;
+            Some(init_id)
+        } else {
+            None
+        };
 
         self.cur_mut().emit(Instr::MakeClosure {
             dst,
@@ -8619,13 +9806,11 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             home: proto_reg,
         });
 
-        for (md, var) in instance_private_methods
-            .iter()
-            .zip(&instance_private_method_vars)
-        {
+        for ((_, md), private_fn) in instance_private_methods.iter().zip(&instance_private_fns) {
             let mname = self.method_fn_name(*md);
             let mproto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
             self.functions[mproto as usize].is_method = true;
+            self.set_function_source(mproto, self.method_source_span(*md));
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::MakeClosure {
                 dst: fn_reg,
@@ -8635,12 +9820,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 func: fn_reg,
                 home: proto_reg,
             });
-            let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
-                unreachable!("private method binding is a local cell")
-            };
-            self.cur_mut().emit(Instr::ReboxLocalCell { slot });
-            self.cur_mut()
-                .emit(Instr::SetLocalCell { slot, src: fn_reg });
+            self.create_synth_cell(&private_fn.var);
+            self.store_synth_cell(&private_fn.var, fn_reg);
             self.cur_mut().next_reg = proto_reg + 1;
         }
 
@@ -8672,76 +9853,290 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             });
         }
 
-        // Install instance public methods & getters/setters on prototype.
-        for (elem_idx, md) in instance_methods {
-            let mname = self.method_fn_name(md);
-            let method_proto =
-                self.compile_function_into(md.value(self.ast), None, false, mname)?;
-            self.functions[method_proto as usize].is_method = true;
-            let fn_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::MakeClosure {
-                dst: fn_reg,
-                proto_id: method_proto,
-            });
-            self.emit_set_method_name(fn_reg, md, computed_method_keys.get(&elem_idx).copied());
-            self.cur_mut().emit(Instr::SetHomeObject {
-                func: fn_reg,
-                home: proto_reg,
-            });
-            self.emit_install_class_method(
-                proto_reg,
-                fn_reg,
-                md,
-                computed_method_keys.get(&elem_idx).copied(),
-            )?;
-            self.cur_mut().next_reg = proto_reg + 1;
+        // Create the decorated methods and getters/setters, apply the decorators of the
+        // decorated elements, and then define the methods and getters/setters, all in the
+        // order of the specification. An instance element goes to the prototype and a
+        // static element to the constructor. A method decorator receives the method and can
+        // replace it.
+        let mut members: Vec<(usize, ClassMember<B>)> = Vec::new();
+        members.extend(
+            instance_methods
+                .into_iter()
+                .map(|(elem_idx, md)| (elem_idx, ClassMember::Method(md, false))),
+        );
+        members.extend(
+            static_methods
+                .into_iter()
+                .map(|(elem_idx, md)| (elem_idx, ClassMember::Method(md, true))),
+        );
+        members.extend(
+            instance_private_methods
+                .into_iter()
+                .filter(|(elem_idx, _)| element_dec_regs.contains_key(elem_idx))
+                .map(|(elem_idx, md)| (elem_idx, ClassMember::Method(md, false))),
+        );
+        for (elem_idx, id) in elements.iter().enumerate() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            if let ClassElementData::PropertyDefinition(pd) = self.ast.class_element_data(elem) {
+                if accessor_storage.contains_key(&elem_idx) {
+                    members.push((elem_idx, ClassMember::Accessor(pd)));
+                } else if field_dec_cells.contains_key(&elem_idx) {
+                    members.push((elem_idx, ClassMember::DecoratedField(pd)));
+                }
+            }
+        }
+        members.sort_by_key(|(elem_idx, _)| *elem_idx);
+
+        // Create the closures of the decorated methods, so that their decorators can
+        // replace them. The registers stay allocated until the methods are defined.
+        let mut decorated_fn_regs: FxHashMap<usize, u16> = FxHashMap::default();
+        for &(elem_idx, ref member) in &members {
+            if let ClassMember::Method(md, is_static) = *member
+                && element_dec_regs.contains_key(&elem_idx)
+            {
+                let fn_reg = self.cur_mut().alloc_reg();
+                let keep = self.cur().next_reg;
+                let private_fn = instance_private_fns
+                    .iter()
+                    .find(|private_fn| private_fn.elem_idx == elem_idx);
+                if let Some(private_fn) = private_fn {
+                    self.emit_load_lexical_var(fn_reg, &private_fn.var);
+                } else {
+                    let computed_key = computed_method_keys.get(&elem_idx).copied();
+                    self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                }
+                self.cur_mut().next_reg = keep;
+                decorated_fn_regs.insert(elem_idx, fn_reg);
+            }
+        }
+        // The same for the getter and the setter of a decorated `accessor` field.
+        let mut decorated_accessor_regs: FxHashMap<usize, (u16, u16)> = FxHashMap::default();
+        for &(elem_idx, ref member) in &members {
+            if let ClassMember::Accessor(pd) = *member
+                && element_dec_regs.contains_key(&elem_idx)
+            {
+                let regs = self.cur_mut().alloc_regs(2);
+                let keep = self.cur().next_reg;
+                let (brand_var, slot) = &accessor_storage[&elem_idx];
+                let key_reg = self.emit_field_key(pd, computed_field_keys.get(&elem_idx))?;
+                self.emit_accessor_fn(regs, pd, false, key_reg, brand_var, *slot);
+                self.emit_accessor_fn(regs + 1, pd, true, key_reg, brand_var, *slot);
+                self.cur_mut().next_reg = keep;
+                decorated_accessor_regs.insert(elem_idx, (regs, regs + 1));
+            }
+        }
+        let members_base = self.cur().next_reg;
+
+        // Apply the decorators of the elements: static methods, getters, setters and accessors
+        // first, then instance ones, then static fields, then instance fields. The decorators of
+        // each group run in source order.
+        for pass in 0..4 {
+            for &(elem_idx, ref member) in &members {
+                match *member {
+                    ClassMember::Method(md, is_static) if pass == usize::from(!is_static) => {
+                        let Some(dec_regs) = element_dec_regs.get(&elem_idx) else {
+                            continue;
+                        };
+                        let fn_reg = decorated_fn_regs[&elem_idx];
+                        let kind = match md.kind(self.ast) {
+                            MethodDefinitionKind::Get => DECORATOR_KIND_GETTER,
+                            MethodDefinitionKind::Set => DECORATOR_KIND_SETTER,
+                            _ => DECORATOR_KIND_METHOD,
+                        } | if is_static { DECORATOR_FLAG_STATIC } else { 0 };
+                        let computed_key = computed_method_keys.get(&elem_idx).copied();
+                        let name_reg = self.emit_element_key(md.key(self.ast), computed_key)?;
+                        let inits_reg = if is_static {
+                            static_inits_reg
+                                .expect("a decorated static method has an initializer list")
+                        } else {
+                            let var = instance_inits_var
+                                .as_deref()
+                                .expect("a decorated instance method has an initializer list");
+                            let inits_reg = self.cur_mut().alloc_reg();
+                            self.emit_load_lexical_var(inits_reg, var);
+                            inits_reg
+                        };
+                        let target = DecoratorTarget {
+                            kind,
+                            name_reg,
+                            inits_reg,
+                            private_access: self.compile_private_access(
+                                md.key(self.ast),
+                                md.computed(self.ast),
+                                kind,
+                            )?,
+                        };
+                        self.emit_apply_decorators(dec_regs, target, fn_reg, None);
+                        self.cur_mut().next_reg = members_base;
+                    }
+                    ClassMember::DecoratedField(pd)
+                        if pass == if pd.r#static(self.ast) { 2 } else { 3 } =>
+                    {
+                        self.emit_decorate_field(
+                            pd,
+                            &element_dec_regs[&elem_idx],
+                            &field_dec_cells[&elem_idx],
+                            computed_field_keys.get(&elem_idx),
+                        )?;
+                        self.cur_mut().next_reg = members_base;
+                    }
+                    ClassMember::Accessor(pd)
+                        if pass == usize::from(!pd.r#static(self.ast))
+                            && element_dec_regs.contains_key(&elem_idx) =>
+                    {
+                        self.emit_decorate_accessor(
+                            pd,
+                            &element_dec_regs[&elem_idx],
+                            &field_dec_cells[&elem_idx],
+                            computed_field_keys.get(&elem_idx),
+                            decorated_accessor_regs[&elem_idx],
+                        )?;
+                        self.cur_mut().next_reg = members_base;
+                    }
+                    _ => {}
+                }
+            }
         }
 
-        // Install static methods & getters/setters on constructor.
-        for (elem_idx, md) in static_methods {
-            let mname = self.method_fn_name(md);
-            let method_proto =
-                self.compile_function_into(md.value(self.ast), None, false, mname)?;
-            self.functions[method_proto as usize].is_method = true;
-            let fn_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::MakeClosure {
-                dst: fn_reg,
-                proto_id: method_proto,
-            });
-            self.emit_set_method_name(fn_reg, md, computed_method_keys.get(&elem_idx).copied());
-            self.cur_mut().emit(Instr::SetHomeObject {
-                func: fn_reg,
-                home: dst,
-            });
+        // The field initializer installs the private functions that the decorators returned.
+        for private_fn in &instance_private_fns {
+            let elem_idx = &private_fn.elem_idx;
+            if let Some(&fn_reg) = decorated_fn_regs.get(elem_idx) {
+                self.store_synth_cell(&private_fn.var, fn_reg);
+            } else if let Some(&(get_reg, set_reg)) = decorated_accessor_regs.get(elem_idx) {
+                let is_getter = private_fn.kind == PRIVATE_KIND_GET;
+                self.store_synth_cell(&private_fn.var, if is_getter { get_reg } else { set_reg });
+            }
+        }
+
+        // Define the methods and getters/setters in source order. The field initializer
+        // defines the private ones of an instance.
+        for &(elem_idx, ref member) in &members {
+            if let ClassMember::Accessor(pd) = *member {
+                let (get_reg, set_reg) = match decorated_accessor_regs.get(&elem_idx) {
+                    Some(&regs) => regs,
+                    None => {
+                        let regs = self.cur_mut().alloc_regs(2);
+                        let (brand_var, slot) = &accessor_storage[&elem_idx];
+                        let key_reg =
+                            self.emit_field_key(pd, computed_field_keys.get(&elem_idx))?;
+                        self.emit_accessor_fn(regs, pd, false, key_reg, brand_var, *slot);
+                        self.emit_accessor_fn(regs + 1, pd, true, key_reg, brand_var, *slot);
+                        (regs, regs + 1)
+                    }
+                };
+                let home = if pd.r#static(self.ast) {
+                    dst
+                } else {
+                    proto_reg
+                };
+                if !pd.computed(self.ast)
+                    && let Some(pname) = self.private_key_name(pd.key(self.ast))
+                {
+                    if pd.r#static(self.ast) {
+                        self.emit_define_private(dst, pname, get_reg, PRIVATE_KIND_GET);
+                        self.emit_define_private(dst, pname, set_reg, PRIVATE_KIND_SET);
+                    }
+                    self.cur_mut().next_reg = members_base;
+                    continue;
+                }
+                let key_reg = self.emit_field_key(pd, computed_field_keys.get(&elem_idx))?;
+                for (func, kind) in [(get_reg, METHOD_KIND_GET), (set_reg, METHOD_KIND_SET)] {
+                    self.cur_mut().emit(Instr::DefineMethod {
+                        obj: home,
+                        key: key_reg,
+                        func,
+                        kind,
+                    });
+                }
+                self.cur_mut().next_reg = members_base;
+                continue;
+            }
+            let ClassMember::Method(md, is_static) = *member else {
+                continue;
+            };
+            let home = if is_static { dst } else { proto_reg };
+            let computed_key = computed_method_keys.get(&elem_idx).copied();
+            let fn_reg = match decorated_fn_regs.get(&elem_idx) {
+                Some(&fn_reg) => fn_reg,
+                None => {
+                    let fn_reg = self.cur_mut().alloc_reg();
+                    self.emit_method_closure(fn_reg, md, is_static, computed_key, dst, proto_reg)?;
+                    fn_reg
+                }
+            };
             if !md.computed(self.ast)
                 && let Some(pname) = self.private_key_name(md.key(self.ast))
             {
-                self.emit_define_private(dst, pname, fn_reg, self.private_method_kind(md));
+                if is_static {
+                    self.emit_define_private(dst, pname, fn_reg, self.private_method_kind(md));
+                }
             } else {
-                self.emit_install_class_method(
-                    dst,
-                    fn_reg,
-                    md,
-                    computed_method_keys.get(&elem_idx).copied(),
-                )?;
+                self.emit_install_class_method(home, fn_reg, md, computed_key)?;
             }
+            self.cur_mut().next_reg = members_base;
+        }
+        self.cur_mut().next_reg = proto_reg + 1;
+
+        // The class decorators receive the finished class, last decorator first, and each
+        // can replace it. The replacement is the class that the bindings, the static
+        // elements and the result of the class definition use.
+        if let Some(original_class_reg) = original_class_reg {
+            self.cur_mut().emit(Instr::Move {
+                dst: original_class_reg,
+                src: dst,
+            });
+            let name_reg = self.cur_mut().alloc_reg();
+            let decorated_class_name = decorated_class_name.unwrap_or_default();
+            match (&inferred_name, decorated_class_name.is_empty()) {
+                (_, false) => {
+                    let sid = self.intern_cow(decorated_class_name);
+                    let cid = self.add_const(ConstValue::Str(sid));
+                    self.cur_mut().emit(Instr::LoadConst {
+                        dst: name_reg,
+                        idx: cid,
+                    });
+                }
+                (Some(FnName::Key { reg, .. }), true) => {
+                    self.cur_mut().emit(Instr::Move {
+                        dst: name_reg,
+                        src: *reg,
+                    });
+                }
+                _ => {
+                    self.cur_mut().emit(Instr::LoadUndef { dst: name_reg });
+                }
+            }
+            let inits_reg = class_inits_reg.expect("a decorated class has an initializer list");
+            let target = DecoratorTarget {
+                kind: DECORATOR_KIND_CLASS,
+                name_reg,
+                inits_reg,
+                private_access: None,
+            };
+            self.emit_apply_decorators(&class_dec_regs, target, dst, None);
             self.cur_mut().next_reg = proto_reg + 1;
+            if let Some(binding) = inner_binding {
+                self.emit_store_storage(binding, dst);
+            }
         }
 
         // Bind class declaration name before static fields/blocks run (ECMA-262).
         if bind_decl && let Some(cname) = name {
             if outer_is_global {
                 let name_id = self.intern_str(cname);
-                self.cur_mut().emit(Instr::SetGlobal {
+                self.cur_mut().emit(Instr::InitGlobal {
                     name: name_id,
                     src: dst,
                 });
             } else if let Some(storage) = decl_storage {
                 self.emit_store_storage(storage, dst);
-                if is_module_top {
-                    self.emit_live_export_sync(cname, dst);
-                }
             }
+        }
+
+        // The initializers that static method decorators add run before the static fields.
+        if let Some(inits_reg) = static_inits_reg {
+            self.emit_run_initializers_reg(inits_reg, static_home, None);
         }
 
         // Execute static fields & static blocks in source order with `this = classCtor`.
@@ -8783,35 +10178,47 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         });
                         self.cur_mut().emit(Instr::SetHomeObject {
                             func: fn_reg,
-                            home: dst,
+                            home: static_home,
                         });
                         self.cur_mut().emit(Instr::CallWithThis {
                             dst: val_reg,
                             callee: fn_reg,
-                            this_reg: dst,
+                            this_reg: static_home,
                             args_start: 0,
                             argc: 0,
                         });
                     } else {
                         self.cur_mut().emit(Instr::LoadUndef { dst: val_reg });
                     }
-                    if !pd.computed(self.ast)
+                    if let Some((value_inits, _)) = field_dec_cells.get(&elem_idx) {
+                        self.emit_run_decorator_initializers(
+                            value_inits,
+                            static_home,
+                            Some(val_reg),
+                        );
+                    }
+                    if let Some((brand_var, slot)) = accessor_storage.get(&elem_idx) {
+                        self.emit_define_private_slot(static_home, brand_var, *slot, val_reg, 0);
+                    } else if !pd.computed(self.ast)
                         && let Some(pname) = self.private_key_name(pd.key(self.ast))
                     {
-                        self.emit_define_private(dst, pname, val_reg, 0);
+                        self.emit_define_private(static_home, pname, val_reg, 0);
                     } else if let Some(key_reg) = key_reg {
                         self.cur_mut().emit(Instr::DefineDataProp {
-                            obj: dst,
+                            obj: static_home,
                             key: key_reg,
                             val: val_reg,
                         });
                     } else if let Some(fname) = self.static_property_key_name(pd.key(self.ast)) {
                         let key_id = self.intern_cow(fname);
                         self.cur_mut().emit(Instr::DefineOwnProp {
-                            obj: dst,
+                            obj: static_home,
                             key: key_id,
                             val: val_reg,
                         });
+                    }
+                    if let Some((_, extra_inits)) = field_dec_cells.get(&elem_idx) {
+                        self.emit_run_decorator_initializers(extra_inits, static_home, None);
                     }
                 }
                 ClassElementData::StaticBlock(sb) => {
@@ -8824,6 +10231,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                         let s = self.ast.get_node_in_sub_range(id);
                         self.compile_stmt(s)?;
                     }
+                    self.emit_using_scope_exit(0);
                     let undef = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::LoadUndef { dst: undef });
                     self.cur_mut().emit(Instr::Return { val: undef });
@@ -8837,12 +10245,12 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     });
                     self.cur_mut().emit(Instr::SetHomeObject {
                         func: fn_reg,
-                        home: dst,
+                        home: static_home,
                     });
                     self.cur_mut().emit(Instr::CallWithThis {
                         dst: ignored,
                         callee: fn_reg,
-                        this_reg: dst,
+                        this_reg: static_home,
                         args_start: 0,
                         argc: 0,
                     });
@@ -8850,6 +10258,22 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => {}
             }
             self.cur_mut().next_reg = proto_reg + 1;
+        }
+
+        // The initializers that class decorators add run after the static elements.
+        if let Some(inits_reg) = class_inits_reg {
+            self.emit_run_initializers_reg(inits_reg, dst, None);
+        }
+
+        // The exports of the declaration see the class only after its static initializers
+        // ran: a read of an export during them, through a circular import, is still in its
+        // temporal dead zone.
+        if bind_decl
+            && is_module_top
+            && decl_storage.is_some()
+            && let Some(cname) = name
+        {
+            self.emit_live_export_sync(cname, dst);
         }
 
         if has_private_members {
@@ -8860,6 +10284,638 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
         self.cur_mut().next_reg = save;
         Ok(name)
+    }
+
+    /// Returns the decorators of the class element `elem`, or `None` when it has none.
+    fn element_decorators(&self, elem: ClassElement<B>) -> Option<SubRange<Decorator<B>>> {
+        let decorators = match self.ast.class_element_data(elem) {
+            ClassElementData::MethodDefinition(md) => md.decorators(self.ast),
+            ClassElementData::PropertyDefinition(pd) => pd.decorators(self.ast),
+            _ => return None,
+        };
+        (!decorators.is_empty()).then_some(decorators)
+    }
+
+    /// Returns whether `elem` is a method, getter, or setter with decorators whose
+    /// `static` modifier is `is_static`.
+    fn is_decorated_method(&self, elem: ClassElement<B>, is_static: bool) -> bool {
+        matches!(
+            self.ast.class_element_data(elem),
+            ClassElementData::MethodDefinition(md)
+                if md.r#static(self.ast) == is_static
+                    && md.kind(self.ast) != MethodDefinitionKind::Constructor
+                    && !md.decorators(self.ast).is_empty()
+        )
+    }
+
+    /// Rejects decorators on a constructor, which are an early error.
+    fn check_decorated_elements(&self, cls: Class<B>) -> CompileResult {
+        for id in cls.body(self.ast).body(self.ast).iter() {
+            let elem = self.ast.get_node_in_sub_range(id);
+            if let ClassElementData::MethodDefinition(md) = self.ast.class_element_data(elem)
+                && md.kind(self.ast) == MethodDefinitionKind::Constructor
+                && !md.decorators(self.ast).is_empty()
+            {
+                return Err(CompileFailure::error(
+                    "Decorators cannot decorate a constructor",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a new empty array to a new register and returns the register.
+    fn emit_new_empty_array(&mut self) -> u16 {
+        let dst = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::NewArray {
+            dst,
+            start: 0,
+            count: 0,
+        });
+        dst
+    }
+
+    /// Declares a synthetic binding that closures capture, and returns its name.
+    fn declare_synth_cell(&mut self, prefix: &str) -> String {
+        let synth_id = self.next_synth_id;
+        self.next_synth_id += 1;
+        let var = format!("<{prefix}:{synth_id}>");
+        self.cur_mut()
+            .declare_local_with_const(Cow::Owned(var.clone()), true, true);
+        var
+    }
+
+    /// Creates the cell of the binding `var` that `declare_synth_cell` declared. A closure
+    /// that captures the binding after this call shares the cell with the later
+    /// `store_synth_cell` calls.
+    fn create_synth_cell(&mut self, var: &str) {
+        let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
+            unreachable!("synthetic binding is a local cell")
+        };
+        self.cur_mut().emit(Instr::ReboxLocalCell { slot });
+    }
+
+    /// Stores `src` in the cell of the binding `var` that `create_synth_cell` created.
+    fn store_synth_cell(&mut self, var: &str, src: u16) {
+        let Some(VarStorage::LocalCell(slot)) = self.cur().lookup_local(var) else {
+            unreachable!("synthetic binding is a local cell")
+        };
+        self.cur_mut().emit(Instr::SetLocalCell { slot, src });
+    }
+
+    /// Returns a register with the property key of a class element: its precomputed key,
+    /// or its key evaluated to a property key.
+    fn emit_element_key(
+        &mut self,
+        key: PropertyKey<B>,
+        precomputed: Option<u16>,
+    ) -> CompileResult<u16> {
+        if let Some(reg) = precomputed {
+            return Ok(reg);
+        }
+        let reg = self.cur_mut().alloc_reg();
+        self.compile_element_key_into(key, reg)?;
+        Ok(reg)
+    }
+
+    /// Evaluates the key of a class element to a property key in `dst`. The key of a private
+    /// element is its description, such as `"#x"`.
+    fn compile_element_key_into(&mut self, key: PropertyKey<B>, dst: u16) -> CompileResult {
+        if let Some(pname) = self.private_key_name(key) {
+            let sid = self.intern_cow(Cow::Owned(format!("#{pname}")));
+            let idx = self.add_const(ConstValue::Str(sid));
+            self.cur_mut().emit(Instr::LoadConst { dst, idx });
+            return Ok(());
+        }
+        self.compile_property_key_expr(key, dst)?;
+        self.cur_mut().emit(Instr::ToPropKey { dst, src: dst });
+        Ok(())
+    }
+
+    /// Compiles the functions of the `access` object for the decorators of the element `key`,
+    /// or returns `None` when the element is not private. `kind` is the kind of its
+    /// decorators.
+    fn compile_private_access(
+        &mut self,
+        key: PropertyKey<B>,
+        computed: bool,
+        kind: u16,
+    ) -> CompileResult<Option<PrivateAccess>> {
+        let Some(pname) = self.private_key_name(key).filter(|_| !computed) else {
+            return Ok(None);
+        };
+        let kind = kind & !DECORATOR_FLAG_STATIC;
+        let has = self.begin_private_access_fn("has", 1);
+        let result = self.cur_mut().alloc_reg();
+        self.emit_has_private(result, 0, pname)?;
+        self.end_private_access_fn(has, result);
+        let get = if kind == DECORATOR_KIND_SETTER {
+            None
+        } else {
+            let get = self.begin_private_access_fn("get", 1);
+            let result = self.cur_mut().alloc_reg();
+            self.emit_get_private(result, 0, pname)?;
+            self.end_private_access_fn(get, result);
+            Some(get)
+        };
+        let set = if matches!(kind, DECORATOR_KIND_METHOD | DECORATOR_KIND_GETTER) {
+            None
+        } else {
+            let set = self.begin_private_access_fn("set", 2);
+            self.emit_set_private(0, pname, 1)?;
+            let result = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: result });
+            self.end_private_access_fn(set, result);
+            Some(set)
+        };
+        Ok(Some(PrivateAccess { has, get, set }))
+    }
+
+    fn begin_private_access_fn(&mut self, name: &'a str, arity: u16) -> u32 {
+        let proto_id = self.reserve_proto();
+        let name = self.intern_str(name);
+        self.push_builder(name, arity, false, false, false);
+        proto_id
+    }
+
+    fn end_private_access_fn(&mut self, proto_id: u32, result: u16) {
+        self.cur_mut().emit(Instr::Return { val: result });
+        let mut proto = self.pop_builder();
+        proto.is_method = true;
+        self.functions[proto_id as usize] = proto;
+    }
+
+    /// Creates in `ctx` the context object that a decorator of `target` receives.
+    fn emit_new_decorator_context(&mut self, ctx: u16, target: DecoratorTarget) {
+        self.cur_mut().emit(Instr::NewDecoratorContext {
+            dst: ctx,
+            name: target.name_reg,
+            inits: target.inits_reg,
+            kind: target.kind,
+        });
+        let Some(PrivateAccess { has, get, set }) = target.private_access else {
+            return;
+        };
+        // The instruction describes a public element. Replace the two properties that differ.
+        let save = self.cur().next_reg;
+        let access = self.cur_mut().alloc_reg();
+        let value = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::NewObject {
+            dst: access,
+            cap: 3,
+        });
+        for (name, proto_id) in [("has", Some(has)), ("get", get), ("set", set)] {
+            if let Some(proto_id) = proto_id {
+                self.cur_mut().emit(Instr::MakeClosure {
+                    dst: value,
+                    proto_id,
+                });
+                let key = self.intern_str(name);
+                self.cur_mut().emit(Instr::DefineOwnProp {
+                    obj: access,
+                    key,
+                    val: value,
+                });
+            }
+        }
+        let access_key = self.intern_str("access");
+        self.cur_mut().emit(Instr::DefineOwnProp {
+            obj: ctx,
+            key: access_key,
+            val: access,
+        });
+        self.cur_mut().emit(Instr::LoadTrue { dst: value });
+        let private_key = self.intern_str("private");
+        self.cur_mut().emit(Instr::DefineOwnProp {
+            obj: ctx,
+            key: private_key,
+            val: value,
+        });
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Evaluates the expression of a decorator and returns the registers of the decorator
+    /// and of its receiver. A decorator written as a member expression (`@obj.dec`) keeps
+    /// `obj` as its receiver; any other decorator has the receiver `undefined`. The parser
+    /// drops parentheses, so a parenthesized member expression keeps its receiver too.
+    fn compile_decorator_expr(&mut self, expr: Expr<B>) -> CompileResult<(u16, u16)> {
+        let this_reg = self.cur_mut().alloc_reg();
+        let dec_reg = self.cur_mut().alloc_reg();
+        if let ExprData::MemberExpression(mem) = self.ast.expr_data(expr) {
+            self.compile_member_callee(mem, this_reg, dec_reg)?;
+        } else {
+            self.cur_mut().emit(Instr::LoadUndef { dst: this_reg });
+            self.compile_expr_into(expr, dec_reg)?;
+        }
+        Ok((dec_reg, this_reg))
+    }
+
+    /// Calls each decorator in `dec_regs` (the registers of a decorator and of its
+    /// receiver), last first, with the value in `value_reg` and a
+    /// new context object for `target`. A function that a decorator returns
+    /// replaces `value_reg`, or is appended to the array in `collect_into`. The decorator
+    /// has to return `undefined` or a function.
+    fn emit_apply_decorators(
+        &mut self,
+        dec_regs: &[(u16, u16)],
+        target: DecoratorTarget,
+        value_reg: u16,
+        collect_into: Option<u16>,
+    ) {
+        for &(dec_reg, dec_this) in dec_regs.iter().rev() {
+            let save = self.cur().next_reg;
+            let ctx = self.cur_mut().alloc_reg();
+            self.emit_new_decorator_context(ctx, target);
+            let args = self.cur_mut().alloc_regs(2);
+            self.cur_mut().emit(Instr::Move {
+                dst: args,
+                src: value_reg,
+            });
+            self.cur_mut().emit(Instr::Move {
+                dst: args + 1,
+                src: ctx,
+            });
+            let res = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::CallWithThis {
+                dst: res,
+                callee: dec_reg,
+                this_reg: dec_this,
+                args_start: args,
+                argc: 2,
+            });
+            self.cur_mut().emit(Instr::CloseDecoratorContext { ctx });
+            self.emit_take_function_result(res, value_reg, collect_into);
+            self.cur_mut().next_reg = save;
+        }
+    }
+
+    /// When the register `res` does not hold `undefined`, requires that it holds a function
+    /// and moves it to `dst`, or appends it to the array in `collect_into`.
+    fn emit_take_function_result(&mut self, res: u16, dst: u16, collect_into: Option<u16>) {
+        let undef = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+        let is_undef = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::StrictEq {
+            dst: is_undef,
+            lhs: res,
+            rhs: undef,
+        });
+        let skip = self.cur_mut().emit(Instr::JumpIfTrue {
+            cond: is_undef,
+            target: 0,
+        });
+        let ty = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::TypeOf { dst: ty, src: res });
+        let function = self.emit_str_const("function");
+        let is_fn = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::StrictEq {
+            dst: is_fn,
+            lhs: ty,
+            rhs: function,
+        });
+        let ok = self.cur_mut().emit(Instr::JumpIfTrue {
+            cond: is_fn,
+            target: 0,
+        });
+        let msg = self.intern_str("A decorator must return a function or undefined");
+        self.cur_mut().emit(Instr::ThrowTypeError { msg });
+        let ok_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(ok, ok_pc);
+        match collect_into {
+            Some(arr) => self.cur_mut().emit(Instr::ArrayPush { arr, val: res }),
+            None => self.cur_mut().emit(Instr::Move { dst, src: res }),
+        };
+        let done_pc = self.cur().current_pc();
+        self.cur_mut().patch_jump(skip, done_pc);
+    }
+
+    /// Writes the string `text` to a new register and returns the register.
+    fn emit_str_const(&mut self, text: &'a str) -> u16 {
+        let dst = self.cur_mut().alloc_reg();
+        let sid = self.intern_str(text);
+        let idx = self.add_const(ConstValue::Str(sid));
+        self.cur_mut().emit(Instr::LoadConst { dst, idx });
+        dst
+    }
+
+    /// Returns a register with the property key of the field `pd`: its computed key
+    /// from the binding `key_var`, or its key evaluated to a property key.
+    fn emit_field_key(
+        &mut self,
+        pd: PropertyDefinition<B>,
+        key_var: Option<&String>,
+    ) -> CompileResult<u16> {
+        let key_reg = self.cur_mut().alloc_reg();
+        match key_var {
+            Some(var) => self.emit_load_lexical_var(key_reg, var),
+            None => {
+                self.compile_element_key_into(pd.key(self.ast), key_reg)?;
+            }
+        }
+        Ok(key_reg)
+    }
+
+    /// Returns whether `pd` is an `accessor` field that defines a getter and a setter over a
+    /// separate private slot. An `accessor` field with a private key and no decorators stays
+    /// a private field, because no code can observe the difference.
+    fn has_accessor_slot(&self, pd: PropertyDefinition<B>) -> bool {
+        pd.accessor(self.ast)
+            && (pd.computed(self.ast)
+                || self.private_key_name(pd.key(self.ast)).is_none()
+                || !pd.decorators(self.ast).is_empty())
+    }
+
+    /// Creates in `fn_reg` the getter or setter of the `accessor` field `pd`. The function
+    /// reads or writes the private slot `slot` of the brand in the binding `brand_var`,
+    /// where the field keeps its value. The register `key_reg` holds the property key.
+    fn emit_accessor_fn(
+        &mut self,
+        fn_reg: u16,
+        pd: PropertyDefinition<B>,
+        is_setter: bool,
+        key_reg: u16,
+        brand_var: &str,
+        slot: u32,
+    ) {
+        let prefix = if is_setter { "set " } else { "get " };
+        let static_name = self.property_fn_name(pd.key(self.ast), pd.computed(self.ast), prefix);
+        let name_str = match &static_name {
+            Some(name) => self.intern_cow(name.clone()),
+            None => self.intern_str(""),
+        };
+        let proto_id = self.reserve_proto();
+        self.push_builder(name_str, u16::from(is_setter), false, false, false);
+        let this_reg = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::LoadThis { dst: this_reg });
+        let brand = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(brand, brand_var);
+        let result = self.cur_mut().alloc_reg();
+        if is_setter {
+            self.cur_mut().emit(Instr::SetPrivate {
+                obj: this_reg,
+                brand,
+                slot_id: slot,
+                val: 0,
+            });
+            self.cur_mut().emit(Instr::LoadUndef { dst: result });
+        } else {
+            self.cur_mut().emit(Instr::GetPrivate {
+                dst: result,
+                obj: this_reg,
+                brand,
+                slot_id: slot,
+            });
+        }
+        self.cur_mut().emit(Instr::Return { val: result });
+        let mut proto = self.pop_builder();
+        proto.is_method = true;
+        self.functions[proto_id as usize] = proto;
+        self.cur_mut().emit(Instr::MakeClosure {
+            dst: fn_reg,
+            proto_id,
+        });
+        if static_name.is_none() {
+            self.cur_mut().emit(Instr::SetFunctionName {
+                func: fn_reg,
+                key: key_reg,
+                prefix: if is_setter {
+                    FN_NAME_PREFIX_SET
+                } else {
+                    FN_NAME_PREFIX_GET
+                },
+            });
+        }
+    }
+
+    /// Applies the decorators of the `accessor` field `pd` while the class is defined.
+    /// `accessor_regs` holds the registers of its getter and setter, which the decorators
+    /// can replace. The initializers that they return, and that `addInitializer` adds, go
+    /// to the lists in the bindings `cells`, which the field definition runs.
+    fn emit_decorate_accessor(
+        &mut self,
+        pd: PropertyDefinition<B>,
+        dec_regs: &[(u16, u16)],
+        cells: &(String, String),
+        key_var: Option<&String>,
+        (get_reg, set_reg): (u16, u16),
+    ) -> CompileResult {
+        let name_reg = self.emit_field_key(pd, key_var)?;
+        let value_inits = self.emit_new_empty_array();
+        self.store_synth_cell(&cells.0, value_inits);
+        let extra_inits = self.emit_new_empty_array();
+        self.store_synth_cell(&cells.1, extra_inits);
+        let kind = DECORATOR_KIND_ACCESSOR
+            | if pd.r#static(self.ast) {
+                DECORATOR_FLAG_STATIC
+            } else {
+                0
+            };
+        let target = DecoratorTarget {
+            kind,
+            name_reg,
+            inits_reg: extra_inits,
+            private_access: self.compile_private_access(
+                pd.key(self.ast),
+                pd.computed(self.ast),
+                kind,
+            )?,
+        };
+        let get_key = self.intern_str("get");
+        let set_key = self.intern_str("set");
+        let init_key = self.intern_str("init");
+        for &(dec_reg, dec_this) in dec_regs.iter().rev() {
+            let save = self.cur().next_reg;
+            let ctx = self.cur_mut().alloc_reg();
+            self.emit_new_decorator_context(ctx, target);
+            let value = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::NewObject { dst: value, cap: 2 });
+            self.cur_mut().emit(Instr::DefineOwnProp {
+                obj: value,
+                key: get_key,
+                val: get_reg,
+            });
+            self.cur_mut().emit(Instr::DefineOwnProp {
+                obj: value,
+                key: set_key,
+                val: set_reg,
+            });
+            let args = self.cur_mut().alloc_regs(2);
+            self.cur_mut().emit(Instr::Move {
+                dst: args,
+                src: value,
+            });
+            self.cur_mut().emit(Instr::Move {
+                dst: args + 1,
+                src: ctx,
+            });
+            let res = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::CallWithThis {
+                dst: res,
+                callee: dec_reg,
+                this_reg: dec_this,
+                args_start: args,
+                argc: 2,
+            });
+            self.cur_mut().emit(Instr::CloseDecoratorContext { ctx });
+            // A decorator returns `undefined` or an object with the optional functions
+            // `get`, `set`, and `init`.
+            let undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+            let is_undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: is_undef,
+                lhs: res,
+                rhs: undef,
+            });
+            let skip = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: is_undef,
+                target: 0,
+            });
+            let ty = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::TypeOf { dst: ty, src: res });
+            let object = self.emit_str_const("object");
+            let function = self.emit_str_const("function");
+            let is_object = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: is_object,
+                lhs: ty,
+                rhs: object,
+            });
+            let ok_object = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: is_object,
+                target: 0,
+            });
+            let is_fn = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::StrictEq {
+                dst: is_fn,
+                lhs: ty,
+                rhs: function,
+            });
+            let ok_fn = self.cur_mut().emit(Instr::JumpIfTrue {
+                cond: is_fn,
+                target: 0,
+            });
+            let msg = self.intern_str("A decorator must return an object or undefined");
+            self.cur_mut().emit(Instr::ThrowTypeError { msg });
+            let ok_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(ok_object, ok_pc);
+            self.cur_mut().patch_jump(ok_fn, ok_pc);
+            for (key, dst, collect_into) in [
+                (get_key, get_reg, None),
+                (set_key, set_reg, None),
+                (init_key, 0, Some(value_inits)),
+            ] {
+                let save = self.cur().next_reg;
+                let member = self.cur_mut().alloc_reg();
+                let ic = self.cur_mut().alloc_ic();
+                self.cur_mut().emit(Instr::GetProp {
+                    dst: member,
+                    obj: res,
+                    key,
+                    ic,
+                });
+                self.emit_take_function_result(member, dst, collect_into);
+                self.cur_mut().next_reg = save;
+            }
+            let done_pc = self.cur().current_pc();
+            self.cur_mut().patch_jump(skip, done_pc);
+            self.cur_mut().next_reg = save;
+        }
+        Ok(())
+    }
+
+    /// Applies the decorators of the field `pd` while the class is defined. The
+    /// initializers that they return, and that `addInitializer` adds, go to the lists in
+    /// the bindings `cells`, which the field definition runs.
+    fn emit_decorate_field(
+        &mut self,
+        pd: PropertyDefinition<B>,
+        dec_regs: &[(u16, u16)],
+        cells: &(String, String),
+        key_var: Option<&String>,
+    ) -> CompileResult {
+        let name_reg = self.emit_field_key(pd, key_var)?;
+        let value_inits = self.emit_new_empty_array();
+        self.store_synth_cell(&cells.0, value_inits);
+        let extra_inits = self.emit_new_empty_array();
+        self.store_synth_cell(&cells.1, extra_inits);
+        let undef = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+        let kind = DECORATOR_KIND_FIELD
+            | if pd.r#static(self.ast) {
+                DECORATOR_FLAG_STATIC
+            } else {
+                0
+            };
+        let target = DecoratorTarget {
+            kind,
+            name_reg,
+            inits_reg: extra_inits,
+            private_access: self.compile_private_access(
+                pd.key(self.ast),
+                pd.computed(self.ast),
+                kind,
+            )?,
+        };
+        self.emit_apply_decorators(dec_regs, target, undef, Some(value_inits));
+        Ok(())
+    }
+
+    /// Runs the functions in the list that the binding `var` holds (`RunInitializers`).
+    fn emit_run_decorator_initializers(&mut self, var: &str, this_reg: u16, val: Option<u16>) {
+        let save = self.cur().next_reg;
+        let list = self.cur_mut().alloc_reg();
+        self.emit_load_lexical_var(list, var);
+        self.emit_run_initializers_reg(list, this_reg, val);
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Runs the functions in the list in `list` with `this_reg` as `this`. With `val`, each
+    /// call receives that value and the register takes the result (the initializers that
+    /// field decorators return).
+    fn emit_run_initializers_reg(&mut self, list: u16, this_reg: u16, val: Option<u16>) {
+        let save = self.cur().next_reg;
+        let (val, chain) = match val {
+            Some(val) => (val, 1),
+            None => {
+                let val = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::LoadUndef { dst: val });
+                (val, 0)
+            }
+        };
+        self.cur_mut().emit(Instr::RunInitializers {
+            list,
+            this_reg,
+            val,
+            chain,
+        });
+        self.cur_mut().next_reg = save;
+    }
+
+    /// Creates the closure of the method, getter, or setter `md` in `fn_reg`, and sets its
+    /// name and home object (`dst` for a static method, `proto_reg` otherwise).
+    fn emit_method_closure(
+        &mut self,
+        fn_reg: u16,
+        md: MethodDefinition<B>,
+        is_static: bool,
+        computed_key: Option<u16>,
+        dst: u16,
+        proto_reg: u16,
+    ) -> CompileResult {
+        let home = if is_static { dst } else { proto_reg };
+        let mname = self.method_fn_name(md);
+        let method_proto = self.compile_function_into(md.value(self.ast), None, false, mname)?;
+        self.functions[method_proto as usize].is_method = true;
+        self.set_function_source(method_proto, self.method_source_span(md));
+        self.cur_mut().emit(Instr::MakeClosure {
+            dst: fn_reg,
+            proto_id: method_proto,
+        });
+        self.emit_set_method_name(fn_reg, md, computed_key);
+        self.cur_mut()
+            .emit(Instr::SetHomeObject { func: fn_reg, home });
+        Ok(())
     }
 
     fn emit_install_class_method(
@@ -9477,7 +11533,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 let inner_binding = func.id(self.ast).and_then(|id| {
                     // Allocating a cell for an unused name would force otherwise
                     // native functions to fall back to the interpreter.
-                    if let SemanticData::Full { semantic, .. } = &self.semantic
+                    // Code of a direct eval call can use the name.
+                    if !self.has_eval_ref
+                        && let SemanticData::Full { semantic, .. } = &self.semantic
                         && let Some(symbol) = semantic.symbol_of(id.node_id().into_raw())
                         && semantic.uses(symbol).is_empty()
                     {
@@ -9776,6 +11834,75 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 _ => return true,
             }
         }
+    }
+
+    /// Returns `false` only when evaluating `expr` cannot call a function that the script
+    /// declares or creates, so it cannot replace a global function binding.
+    ///
+    /// The check is conservative: expression kinds that it does not inspect return `true`.
+    /// A conversion of an operand or a getter can run script code, which this check ignores.
+    fn expr_may_call(&self, mut expr: Expr<B>) -> bool {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::NumericLiteral(_)
+                | ExprData::StringLiteral(_)
+                | ExprData::BooleanLiteral(_)
+                | ExprData::NullLiteral(_)
+                | ExprData::BigIntLiteral(_)
+                | ExprData::RegExpLiteral(_)
+                | ExprData::ThisExpression(_)
+                | ExprData::IdentifierReference(_)
+                | ExprData::Function(_)
+                | ExprData::ArrowFunctionExpression(_) => return false,
+                ExprData::ParenthesizedExpression(p) => expr = p.expression(self.ast),
+                ExprData::UnaryExpression(un) => expr = un.argument(self.ast),
+                ExprData::BinaryExpression(bin) => {
+                    if self.expr_may_call(bin.left(self.ast)) {
+                        return true;
+                    }
+                    expr = bin.right(self.ast);
+                }
+                ExprData::LogicalExpression(log) => {
+                    if self.expr_may_call(log.left(self.ast)) {
+                        return true;
+                    }
+                    expr = log.right(self.ast);
+                }
+                ExprData::ConditionalExpression(cond) => {
+                    if self.expr_may_call(cond.test(self.ast))
+                        || self.expr_may_call(cond.consequent(self.ast))
+                    {
+                        return true;
+                    }
+                    expr = cond.alternate(self.ast);
+                }
+                ExprData::MemberExpression(mem) => {
+                    if mem.computed(self.ast) {
+                        match self.ast.property_key_data(mem.property(self.ast)) {
+                            PropertyKeyData::Expr(e) => {
+                                if self.expr_may_call(e) {
+                                    return true;
+                                }
+                            }
+                            PropertyKeyData::IdentifierName(_) => return true,
+                        }
+                    }
+                    expr = mem.object(self.ast);
+                }
+                _ => return true,
+            }
+        }
+    }
+
+    /// Returns `false` only when evaluating `args` cannot call a function that the script
+    /// declares or creates.
+    fn args_may_call(&self, args: SubRange<Argument<B>>) -> bool {
+        args.iter().any(
+            |id| match self.ast.argument_data(self.ast.get_node_in_sub_range(id)) {
+                ArgumentData::Expr(e) => self.expr_may_call(e),
+                ArgumentData::SpreadElement(_) => true,
+            },
+        )
     }
 
     /// Compiles `expr` whose value nobody reads into the scratch register `dst`.
@@ -11384,6 +13511,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Fast path 1: Direct call to known immutable top-level function (`CallKnown`).
         if !self.known_functions.is_empty()
             && !call.optional(self.ast)
+            // A call of the function binding takes the callee before it evaluates the
+            // arguments, so an argument that calls code cannot be allowed to replace it.
+            && !self.args_may_call(args)
             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
         {
             let name = self.ast.get_utf8(ident.name(self.ast));
@@ -11466,12 +13596,31 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             && let ExprData::IdentifierReference(ident) = self.ast.expr_data(callee)
             && self.ast.get_utf8(ident.name(self.ast)) == "eval"
         {
-            let ctx = self.direct_eval_context(ident).encode();
-            let ctx = self.intern_cow(Cow::Owned(ctx));
+            let mut eval_ctx = self.direct_eval_context(ident);
+            eval_ctx.bindings = self.eval_bindings_in_scope();
+            if self.is_fast() && (!eval_ctx.bindings.is_empty() || self.fn_stack.len() > 1) {
+                // The fast path does not capture the bindings that the eval code can access,
+                // and it does not bind `arguments`.
+                return Err(CompileFailure::Bail);
+            }
+            let ctx = self.intern_cow(Cow::Owned(eval_ctx.encode()));
             let save = self.cur().next_reg;
             let callee_reg = self.cur_mut().alloc_reg();
             self.compile_expr_into(callee, callee_reg)?;
-            let (args_start, argc) = self.compile_call_args(args)?;
+            // The environment closure is the first argument.
+            let env_reg = if eval_ctx.bindings.is_empty() {
+                None
+            } else {
+                let env_reg = self.cur_mut().alloc_reg();
+                self.emit_eval_environment(&eval_ctx.bindings, env_reg);
+                Some(env_reg)
+            };
+            let (mut args_start, mut argc) = self.compile_call_args(args)?;
+            if let Some(env_reg) = env_reg {
+                debug_assert!(argc == 0 || args_start == env_reg + 1);
+                args_start = env_reg;
+                argc += 1;
+            }
             self.cur_mut().emit(Instr::DirectEval {
                 dst,
                 callee: callee_reg,
@@ -11533,6 +13682,100 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         Ok(())
     }
 
+    /// Returns the bindings that the code of a direct eval call at the current position can
+    /// access, from the outermost to the innermost: the local bindings of the functions that
+    /// are being compiled, and their variable objects.
+    fn eval_bindings_in_scope(&self) -> Vec<EvalBinding> {
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut bindings = Vec::new();
+        let last = self.fn_stack.len() - 1;
+        for (fn_idx, fb) in self.fn_stack.iter().enumerate().rev() {
+            let param_env = fb.cold().and_then(|c| c.param_env_locals);
+            for (local_idx, binding) in fb.locals.iter().enumerate().rev() {
+                let name = binding.name.as_ref();
+                let kind = if name.starts_with("%evalvars") {
+                    EvalBindingKind::VarObject
+                } else if !is_identifier_name(name) || !seen.insert(name) {
+                    continue;
+                } else {
+                    match binding.kind {
+                        BindingKind::Mutable => EvalBindingKind::Mutable,
+                        BindingKind::Const => EvalBindingKind::Const,
+                        BindingKind::FunctionName => EvalBindingKind::FunctionName,
+                    }
+                };
+                // A binding in a register has no cell to share.
+                if matches!(binding.storage, VarStorage::LocalReg(_)) {
+                    continue;
+                }
+                // The bindings of the main function of eval code are the bindings around its
+                // call: their scope depths are their levels.
+                let (level, own, param) =
+                    if fn_idx == 0 && binding.scope_depth <= self.eval_level_base {
+                        // The imported bindings belong to the function of the outer call, not
+                        // to a function that this code defines.
+                        (
+                            binding.scope_depth,
+                            fn_idx == last && self.eval_own_names.iter().any(|n| n == name),
+                            fb.cold()
+                                .is_some_and(|c| c.param_env_names.iter().any(|n| n == name)),
+                        )
+                    } else {
+                        let in_function = fn_idx != 0 && binding.scope_depth == 0;
+                        let param = in_function
+                            && kind != EvalBindingKind::VarObject
+                            && param_env.is_some_and(|count| local_idx < count);
+                        (
+                            self.eval_level_base + fn_idx as u32 + 1,
+                            fn_idx == last && in_function && !param,
+                            param,
+                        )
+                    };
+                let exports = if fn_idx != 0 || kind == EvalBindingKind::VarObject {
+                    Vec::new()
+                } else if binding.scope_depth <= self.eval_level_base {
+                    self.eval_exports.get(name).cloned().unwrap_or_default()
+                } else if self.is_module && binding.scope_depth == 1 {
+                    self.cold
+                        .as_deref()
+                        .and_then(|c| c.exported_locals.get(name))
+                        .map(|names| names.iter().map(|n| n.to_string()).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                bindings.push(EvalBinding {
+                    name: name.to_owned(),
+                    kind,
+                    level,
+                    own,
+                    param,
+                    exports,
+                });
+            }
+        }
+        bindings.reverse();
+        bindings
+    }
+
+    /// Emits code that writes to `dst` a closure whose upvalues are the cells of `bindings`,
+    /// which [`Self::eval_bindings_in_scope`] returned.
+    fn emit_eval_environment(&mut self, bindings: &[EvalBinding], dst: u16) {
+        let proto_id = self.reserve_proto();
+        let name_str = self.intern_str("");
+        self.push_builder(name_str, 0, false, true, false);
+        for binding in bindings {
+            let storage = self.resolve_variable_untracked(&binding.name);
+            debug_assert!(matches!(storage, Some(VarStorage::Upvalue(_))));
+        }
+        let undef = self.cur_mut().alloc_reg();
+        self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+        self.cur_mut().emit(Instr::Return { val: undef });
+        let proto = self.pop_builder();
+        self.functions[proto_id as usize] = proto;
+        self.cur_mut().emit(Instr::MakeClosure { dst, proto_id });
+    }
+
     /// Computes the static context of a direct eval call whose callee is `ident`.
     fn direct_eval_context(&self, ident: IdentifierReference<B>) -> DirectEvalContext {
         let in_class_field_initializer = self
@@ -11543,9 +13786,9 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             .is_some_and(|b| b.is_field_init);
         let mut ctx = DirectEvalContext {
             in_class_field_initializer,
-            function_var_env: self.fn_stack.len() > 1
-                || self.local_var_env
-                || self.eval_in_function,
+            // The variable object of a function holds the `var` bindings of non-strict eval
+            // code.
+            function_var_env: self.cur().cold().is_some_and(|c| c.eval_vars.is_some()),
             ..DirectEvalContext::default()
         };
         let SemanticData::Full {
@@ -11560,6 +13803,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         let mut scope_id = semantic.reference(ref_id).scope;
         ctx.strict = semantic.scope(scope_id).flags.strict;
         if ctx.strict {
+            ctx.function_var_env = false;
             // Strict eval code has its own variable environment.
             return ctx;
         }
@@ -11864,7 +14108,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                     };
                     self.compile_named_expr_into(val_expr, val_reg, fn_name)?;
                     if p.method(self.ast) || kind != PropertyKind::Init {
-                        self.mark_closure_method(val_reg);
+                        self.mark_closure_method(val_reg, self.ast.span(p.node_id()));
                     }
                     // A method, getter, or setter uses the object as its [[HomeObject]], so that
                     // `super` in its body refers to the prototype of the object. Only a function
@@ -11927,15 +14171,42 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
     }
 
     /// Marks the function of the closure that the current function last created in `reg`
-    /// as a method, getter, or setter of an object literal.
-    fn mark_closure_method(&mut self, reg: u16) {
+    /// as a method, getter, or setter of an object literal. The source text of the function
+    /// is the property `span`.
+    fn mark_closure_method(&mut self, reg: u16, span: Span) {
         let proto_id = self.cur().code.iter().rev().find_map(|instr| match *instr {
             Instr::MakeClosure { dst, proto_id } if dst == reg => Some(proto_id),
             _ => None,
         });
         if let Some(proto_id) = proto_id {
             self.functions[proto_id as usize].is_method = true;
+            self.set_function_source(proto_id, span);
         }
+    }
+
+    /// Returns the source range of the method, getter, or setter `md`. Its source text omits
+    /// the `static` keyword (ECMA-262 MethodDefinition).
+    fn method_source_span(&self, md: MethodDefinition<B>) -> Span {
+        let span = self.ast.span(md.node_id());
+        if !md.r#static(self.ast) {
+            return span;
+        }
+        let Some(text) = self.source.get(span.start as usize..span.end as usize) else {
+            return span;
+        };
+        let mut rest = text.strip_prefix("static").unwrap_or(text);
+        loop {
+            let trimmed = rest.trim_start();
+            rest = if let Some(comment) = trimmed.strip_prefix("//") {
+                comment.trim_start_matches(|c| !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            } else if let Some(comment) = trimmed.strip_prefix("/*") {
+                comment.split_once("*/").map_or("", |(_, tail)| tail)
+            } else {
+                rest = trimmed;
+                break;
+            };
+        }
+        Span::new(span.end - rest.len() as u32, span.end)
     }
 
     /// Returns `true` if the closure that the current function last created in `reg` uses a
@@ -12171,7 +14442,11 @@ impl<'a, B: Copy> Visit<'a, B> for ArrowSuperCallFinder<'a, B> {
 /// registers, and reports whether the program contains any hoisting `var`
 /// declaration. Unless `local_top_level` is set, the top-level function, class,
 /// `let`, and `const` declarations of a script bind globals and are skipped.
-fn analyze_symbols(semantic: &Semantic<'_>, local_top_level: bool) -> (CapturedSymbols, bool) {
+fn analyze_symbols(
+    semantic: &Semantic<'_>,
+    raw_ast: &Ast<'_>,
+    local_top_level: bool,
+) -> (CapturedSymbols, bool, bool) {
     let mut captured = CapturedSymbols::new();
     let mut has_any_var = false;
     let mut scope_cache = ScopeFnCache::new();
@@ -12212,7 +14487,50 @@ fn analyze_symbols(semantic: &Semantic<'_>, local_top_level: bool) -> (CapturedS
             }
         }
     }
-    (captured, has_any_var)
+    let has_eval_ref =
+        capture_eval_visible_symbols(semantic, raw_ast, local_top_level, &mut captured);
+    (captured, has_any_var, has_eval_ref)
+}
+
+/// Whether `name` is the name of a source identifier, not of a hidden binding of the compiler.
+fn is_identifier_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c == '$' || c == '_' || c.is_alphabetic())
+}
+
+/// Marks as captured the symbols that the code of a direct eval call can access. The call
+/// passes the cells of these bindings to the eval code, so they cannot be in registers.
+/// Returns whether the code references an identifier named `eval`.
+fn capture_eval_visible_symbols(
+    semantic: &Semantic<'_>,
+    raw_ast: &Ast<'_>,
+    local_top_level: bool,
+    captured: &mut CapturedSymbols,
+) -> bool {
+    let mut visited: FxHashSet<ScopeId> = FxHashSet::default();
+    let mut has_eval_ref = false;
+    for entry in semantic.iter_references() {
+        if raw_ast.get_utf8(entry.reference.name) != "eval" {
+            continue;
+        }
+        has_eval_ref = true;
+        let mut scope = Some(entry.reference.scope);
+        while let Some(scope_id) = scope {
+            // The outer scopes of a visited scope are already marked.
+            if !visited.insert(scope_id) {
+                break;
+            }
+            // The bindings of a script scope are global bindings, not locals.
+            if local_top_level || scope_id != ScopeId::ROOT {
+                for sym_id in semantic.bindings(scope_id) {
+                    captured.insert(sym_id);
+                }
+            }
+            scope = semantic.scope(scope_id).parent;
+        }
+    }
+    has_eval_ref
 }
 
 #[cfg(test)]
@@ -12257,6 +14575,75 @@ mod tests {
             ConstKey::from_const(&ConstValue::Float(-0.0)),
             ConstKey::from_const(&ConstValue::Float(-0.0))
         );
+    }
+
+    #[test]
+    fn function_source_text() {
+        fn sources(src: &str) -> Vec<&str> {
+            let module = compile_source(src, "source.js").unwrap();
+            assert_eq!(module.source, src);
+            let mut texts: Vec<_> = module
+                .functions
+                .iter()
+                .filter(|f| !f.source.is_empty())
+                .map(|f| (f.source.start as usize, f.source.end as usize))
+                .collect();
+            texts.sort();
+            texts.into_iter().map(|(s, e)| &src[s..e]).collect()
+        }
+
+        assert_eq!(
+            sources("function f(a) { return a; }"),
+            ["function f(a) { return a; }"]
+        );
+
+        assert_eq!(sources("(async (a) => a);"), ["async (a) => a"]);
+
+        assert_eq!(sources("({ async *m() {} });"), ["async *m() {}"]);
+
+        assert_eq!(
+            sources("({ get [k]() { return 1; } });"),
+            ["get [k]() { return 1; }"]
+        );
+
+        assert_eq!(
+            sources("class A { m() {} }"),
+            ["class A { m() {} }", "m() {}"]
+        );
+
+        assert_eq!(
+            sources("class A { static s() {} }"),
+            ["class A { static s() {} }", "s() {}"]
+        );
+
+        assert_eq!(
+            sources("class A { static /* c */ async s() {} }"),
+            ["class A { static /* c */ async s() {} }", "async s() {}"]
+        );
+
+        assert_eq!(
+            sources("class A { static static() {} }"),
+            ["class A { static static() {} }", "static() {}"]
+        );
+
+        assert_eq!(sources("class A extends B {}"), ["class A extends B {}"]);
+
+        assert_eq!(
+            sources("function f() { return () => 1; }"),
+            ["function f() { return () => 1; }", "() => 1"]
+        );
+
+        assert_eq!(
+            sources("function f() { return 'é'; }"),
+            ["function f() { return 'é'; }"]
+        );
+    }
+
+    #[test]
+    fn typescript_keeps_no_source_text() {
+        let module = compile_module_source("function f(a: number) { return a; }", "m.ts").unwrap();
+        assert!(module.source.is_empty());
+        assert!(module.functions.iter().all(|f| f.source.is_empty()));
     }
 
     #[test]
@@ -12579,6 +14966,7 @@ mod tests {
                 let raw_ast = unsafe { parsed.ast.ast() };
                 parsed.ast.with(|ast| {
                     let mut ctx = ModuleCompiler::new(ast, raw_ast, semantic, false, false);
+                    ctx.set_source(source);
                     ctx.compile_program(ast.root_program())
                         .map_err(CompileFailure::into_error)?;
                     Ok(ctx.finish())
@@ -12684,6 +15072,31 @@ mod tests {
         );
 
         assert_parity("{ const g = () => x; let x = 1; g(); }", false);
+
+        assert_parity("function f() { let x = x + 1; return x; }\nf();", false);
+
+        assert_parity("function f() { x = 1; let x = 2; return x; }\nf();", false);
+
+        assert_parity(
+            "function f() { let a = z; let z = 1; return a; }\nf();",
+            false,
+        );
+
+        assert_parity("function f() { let a = 1; { let y = y; } }\nf();", false);
+
+        assert_parity("function f() { let a = 1; { a; let a = 2; } }\nf();", false);
+
+        assert_parity(
+            "function f() { const a = 1; { const b = a; return b; } }\nf();",
+            true,
+        );
+
+        assert_parity(
+            "function f() { let i = 0; { let j = i; i = j + 1; } return i; }\nf();",
+            true,
+        );
+
+        assert_parity("function f() { const g = () => g; return g; }\nf();", true);
 
         assert_parity(
             "function f() { function g() { return 1; } return g(); }\nf();",
@@ -12826,6 +15239,63 @@ mod tests {
 
         let ctx = eval_ctx("class C { x = function () { return eval('1'); }; }");
         assert!(!ctx.in_class_field_initializer);
+    }
+
+    #[test]
+    fn direct_eval_bindings() {
+        fn eval_ctx(source: &str) -> DirectEvalContext {
+            let module = compile_source(source, "eval.js").unwrap();
+            let ctx = module
+                .functions
+                .iter()
+                .flat_map(|f| &f.code)
+                .find_map(|i| match *i {
+                    Instr::DirectEval { ctx, .. } => Some(ctx),
+                    _ => None,
+                })
+                .expect(source);
+            DirectEvalContext::decode(&module.strings[ctx as usize])
+        }
+        // The names and the `own` flags of the bindings, without variable objects.
+        fn bindings(ctx: &DirectEvalContext) -> Vec<(&str, bool)> {
+            let named = ctx.bindings.iter();
+            let named = named.filter(|b| b.kind != EvalBindingKind::VarObject);
+            named.map(|b| (b.name.as_str(), b.own)).collect()
+        }
+
+        let ctx = eval_ctx("eval('1');");
+        assert!(ctx.bindings.is_empty());
+
+        let ctx = eval_ctx("function f(a) { var v; eval('1'); }");
+        assert_eq!(
+            bindings(&ctx),
+            [("arguments", true), ("a", true), ("v", true)]
+        );
+        assert!(ctx.function_var_env);
+
+        let ctx = eval_ctx("function f(a) { 'use strict'; eval('1'); }");
+        assert_eq!(bindings(&ctx), [("arguments", true), ("a", true)]);
+        assert!(!ctx.function_var_env);
+
+        let ctx = eval_ctx("function f(a) { return () => eval('1'); }");
+        assert_eq!(bindings(&ctx), [("arguments", false), ("a", false)]);
+
+        let ctx = eval_ctx("function f(a = 1, g = () => a) { var v; eval('1'); }");
+        assert_eq!(
+            bindings(&ctx),
+            [
+                ("arguments", false),
+                ("a", false),
+                ("g", false),
+                ("v", true)
+            ]
+        );
+
+        let ctx = eval_ctx("function f() { let l; { const c = 1; eval('1'); } }");
+        assert_eq!(
+            bindings(&ctx),
+            [("arguments", true), ("l", true), ("c", false)]
+        );
     }
 
     #[test]

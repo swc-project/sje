@@ -1178,6 +1178,7 @@ version = "0.0.0"
 dependencies = [
  "sje_aot_rt",
  "sje_malloc",
+ "sje_runtime",
 ]
 
 [[package]]

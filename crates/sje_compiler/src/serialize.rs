@@ -11,12 +11,12 @@ use std::{
 use crate::ir::{
     CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep,
     ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
-    UpvalueDesc,
+    SourceRange, UpvalueDesc,
 };
 use crate::validate::validate_module;
 
 const MAGIC: &[u8; 4] = b"SJEC";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 6;
 const FILE_HEADER: u64 = (u32::from_le_bytes(*MAGIC) as u64) | ((FORMAT_VERSION as u64) << 32);
 const HEADER_BYTES: usize = 8;
 const MAGIC_AND_VERSION: [u8; HEADER_BYTES] = [
@@ -41,6 +41,8 @@ const HAS_REST_BIT: u8 = 1;
 const HAS_REST_STRICT_BIT: u8 = 2;
 /// Bit of the function header byte 6 that holds `FunctionProto::is_method`.
 const IS_METHOD_BIT: u8 = 4;
+/// Bit of the function header byte 6 that holds `FunctionProto::is_class_constructor`.
+const IS_CLASS_CONSTRUCTOR_BIT: u8 = 8;
 const FUNC_MIN_BYTES: usize = FUNC_HEADER_BYTES + 4 * 5;
 const CAPTURED_PARAM_BYTES: usize = 4;
 const UPVALUE_BYTES: usize = 3;
@@ -52,6 +54,8 @@ const MODULE_IMPORT_BYTES: usize = 8;
 const MODULE_LOCAL_EXPORT_BYTES: usize = 8;
 const MODULE_INDIRECT_EXPORT_BYTES: usize = 12;
 const MODULE_STAR_EXPORT_BYTES: usize = 4;
+/// Size of the source range of one function in the source section.
+const SOURCE_RANGE_BYTES: usize = 8;
 
 /// Serializes a compiled module into the `.sjec` binary format.
 pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
@@ -93,6 +97,18 @@ pub fn encode_module(module: &CompiledModule) -> Vec<u8> {
         w.write_u32(module.functions.len() as u32);
         for func in &module.functions {
             encode_function(&mut w, func);
+        }
+
+        // Source text of the module and the source range of each function
+        w.write_u32(module.source.len() as u32);
+        w.write_bytes(module.source.as_bytes());
+        if !module.source.is_empty() {
+            for func in &module.functions {
+                w.write_packed_u64(
+                    (func.source.start as u64) | ((func.source.end as u64) << 32),
+                    SOURCE_RANGE_BYTES,
+                );
+            }
         }
 
         // Tagged template sites, static ES module dependencies, and the module record
@@ -162,6 +178,9 @@ fn max_encoded_len(module: &CompiledModule) -> usize {
         len = add(len, mul(f.return_handlers.len(), HANDLER_BYTES));
         len = add(len, mul(f.code.len(), MAX_INSTR_BYTES));
     }
+    len = add(len, 4);
+    len = add(len, module.source.len());
+    len = add(len, mul(module.functions.len(), SOURCE_RANGE_BYTES));
 
     for (cooked, raw) in &module.template_sites {
         len = add(len, TEMPLATE_SITE_MIN_BYTES);
@@ -357,6 +376,8 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         functions
     };
 
+    let (source, functions) = decode_source(&mut cur, functions)?;
+
     let (template_sites, module_deps) = if let Some(counts) = cur.rest.first_chunk::<8>()
         && u64::from_ne_bytes(*counts) == 0
     {
@@ -368,6 +389,7 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let module_record = decode_module_record(&mut cur)?;
 
     Ok(CompiledModule {
+        source,
         module_record,
         strings,
         constants,
@@ -375,6 +397,33 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         template_sites,
         module_deps,
     })
+}
+
+/// Decodes the source text of the module and sets the source range of each function.
+fn decode_source(
+    cur: &mut Reader<'_>,
+    mut functions: Vec<FunctionProto>,
+) -> Result<(String, Vec<FunctionProto>), DecodeErr> {
+    let len = cur.read_u32()? as usize;
+    if len == 0 {
+        return Ok((String::new(), functions));
+    }
+    let source = std::str::from_utf8(cur.read_bytes(len)?)
+        .map_err(|_| DecodeErr::InvalidUtf8)?
+        .to_owned();
+    let ranges = cur.read_table::<SOURCE_RANGE_BYTES>(functions.len())?;
+    for (func, bytes) in functions.iter_mut().zip(ranges) {
+        let start = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let end = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let range = SourceRange { start, end };
+        if !range.is_empty()
+            && !(source.is_char_boundary(start as usize) && source.is_char_boundary(end as usize))
+        {
+            return Err(DecodeErr::InvalidSourceRange);
+        }
+        func.source = range;
+    }
+    Ok((source, functions))
 }
 
 #[cold]
@@ -627,7 +676,12 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
         | (u64::from(
             if f.has_rest { HAS_REST_BIT } else { 0 }
                 | if f.strict { HAS_REST_STRICT_BIT } else { 0 }
-                | if f.is_method { IS_METHOD_BIT } else { 0 },
+                | if f.is_method { IS_METHOD_BIT } else { 0 }
+                | if f.is_class_constructor {
+                    IS_CLASS_CONSTRUCTOR_BIT
+                } else {
+                    0
+                },
         ) << 48)
         | (u64::from(f.is_arrow) << 56);
     let hdr1 = u64::from(f.is_generator)
@@ -783,6 +837,7 @@ unsafe fn write_function_proto(
     // SAFETY: Caller guarantees `dst` is valid for writes and properly aligned.
     unsafe {
         dst.write(FunctionProto {
+            source: SourceRange::default(),
             name_str: u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]),
             arity: u16::from_le_bytes([prefix[4], prefix[5]]),
             length: u16::from_le_bytes([prefix[19], prefix[20]]),
@@ -794,6 +849,7 @@ unsafe fn write_function_proto(
             mapped_arguments: prefix[10] & 2 != 0,
             strict: prefix[6] & HAS_REST_STRICT_BIT != 0,
             is_method: prefix[6] & IS_METHOD_BIT != 0,
+            is_class_constructor: prefix[6] & IS_CLASS_CONSTRUCTOR_BIT != 0,
             num_regs: u16::from_le_bytes([prefix[11], prefix[12]]),
             num_local_cells: u16::from_le_bytes([prefix[13], prefix[14]]),
             captured_params,
@@ -859,8 +915,9 @@ const OPCODE_COUNT: usize = 123;
 /// Assigned wire opcodes above the dense range, in ascending order. Other opcodes from
 /// `OPCODE_COUNT` to 255 are unassigned. To add an instruction here, add its opcode to this list,
 /// to the dispatch macros, and its sample to `HIGH_SAMPLES` in the layout checks.
-const HIGH_OPCODES: [u8; 15] = [
+const HIGH_OPCODES: [u8; 19] = [
     180, 181, // Global declarations and `delete` of global bindings.
+    182, // Initialization of global lexical bindings.
     190, 191, // Temporal dead zone checks.
     192, 193, 194, 195, // Super property references.
     200, // Property key conversion before evaluating an assigned value.
@@ -868,6 +925,7 @@ const HIGH_OPCODES: [u8; 15] = [
     211, // Defer phase `import()`.
     220, // `super()` in an arrow function.
     230, // `for-in` key checks.
+    231, 232, 233, // Decorator contexts and initializers.
     240, // RegExp literal with an exact UTF-16 pattern.
     250, // `new` with spread arguments.
 ];
@@ -934,7 +992,7 @@ macro_rules! dispatch_op_shape {
         match $op {
             73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 | 192 => $u16,
+            | 113 | 190 | 192 | 233 => $u16,
             45 | 96 | 180 | 195 => $u32,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 53 | 55 | 56 | 57 | 63 | 64 | 75
             | 81 | 82 | 83 | 86 | 101 | 102 | 112 | 121 | 200 => $u16x2,
@@ -942,9 +1000,9 @@ macro_rules! dispatch_op_shape {
             | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 111 | 115
             | 116 | 118 | 193 | 210 | 211 | 250 => $u16x3,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            9 | 107 => $u32_u16,
+            9 | 107 | 182 => $u32_u16,
             50 | 51 | 52 | 92 => $u16x2_u32,
-            66 | 69 | 70 | 117 | 194 | 220 | 230 => $u16x4,
+            66 | 69 | 70 | 117 | 194 | 220 | 230 | 231 | 232 => $u16x4,
             93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -984,14 +1042,14 @@ macro_rules! dispatch_le_decode_shape {
         match $op {
             73 | 120 => $empty,
             2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 77 | 78 | 79 | 80 | 91 | 100 | 106 | 108
-            | 113 | 190 | 192 => $u16,
+            | 113 | 190 | 192 | 233 => $u16,
             7 | 10 | 11 | 12 | 13 | 22 | 23 | 32 | 33 | 34 | 45 | 53 | 55 | 56 | 57 | 63 | 64
             | 75 | 81 | 82 | 83 | 86 | 96 | 101 | 102 | 112 | 121 | 180 | 195 | 200 => $payload4,
             9 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36
             | 37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 54 | 60 | 61 | 62 | 84 | 99 | 105 | 107
-            | 111 | 115 | 116 | 118 | 193 | 210 | 211 | 250 => $payload6,
+            | 111 | 115 | 116 | 118 | 182 | 193 | 210 | 211 | 250 => $payload6,
             0 | 1 | 8 | 46 | 47 | 48 | 49 | 65 | 76 | 85 | 114 | 181 | 191 => $u16_u32,
-            50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 => $payload8,
+            50 | 51 | 52 | 66 | 69 | 70 | 92 | 117 | 194 | 220 | 230 | 231 | 232 => $payload8,
             93 | 110 => $u16_u32_u16,
             68 | 94 => $u16_u32_u16x2,
             58 => $get_prop,
@@ -1448,8 +1506,22 @@ const _: () = {
             Instr::Dispose { .. } => check_rare(instr, 95),
             Instr::AddDisposable { .. } => check_rare(instr, 122),
             Instr::ThrowTypeError { msg } => check_u32(&instr, 96, msg),
+            Instr::NewDecoratorContext {
+                dst,
+                name,
+                inits,
+                kind,
+            } => check_u16x4(&instr, 231, dst, name, inits, kind),
+            Instr::RunInitializers {
+                list,
+                this_reg,
+                val,
+                chain,
+            } => check_u16x4(&instr, 232, list, this_reg, val, chain),
+            Instr::CloseDecoratorContext { ctx } => check_u16(&instr, 233, ctx),
             Instr::DeclareGlobals { decls } => check_u32(&instr, 180, decls),
             Instr::DeleteGlobal { dst, name } => check_u16_u32(&instr, 181, dst, name),
+            Instr::InitGlobal { name, src } => check_u32_u16(&instr, 182, name, src),
             Instr::LoadEmpty { dst } => check_u16(&instr, 190, dst),
             Instr::CheckTdz { src, name } => check_u16_u32(&instr, 191, src, name),
             Instr::CallWithThis { .. } => check_rare(instr, 97),
@@ -1904,6 +1976,7 @@ const _: () = {
     const HIGH_SAMPLES: [Instr; HIGH_OPCODES.len()] = [
         Instr::DeclareGlobals { decls: 0 },
         Instr::DeleteGlobal { dst: 0, name: 0 },
+        Instr::InitGlobal { name: 0, src: 0 },
         Instr::LoadEmpty { dst: 0 },
         Instr::CheckTdz { src: 0, name: 0 },
         Instr::GetSuperBase { dst: 0 },
@@ -1942,6 +2015,19 @@ const _: () = {
             key: 0,
             idx: 0,
         },
+        Instr::NewDecoratorContext {
+            dst: 0,
+            name: 0,
+            inits: 0,
+            kind: 0,
+        },
+        Instr::RunInitializers {
+            list: 0,
+            this_reg: 0,
+            val: 0,
+            chain: 0,
+        },
+        Instr::CloseDecoratorContext { ctx: 0 },
         Instr::NewRegExpUtf16 {
             dst: 0,
             pattern: 0,
@@ -3252,6 +3338,18 @@ impl<'a> BufWriter<'a> {
     }
 
     #[inline(always)]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        #[cfg(debug_assertions)]
+        debug_assert!(unsafe { self.end.offset_from(self.ptr) } >= bytes.len() as isize);
+        // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes,
+        // which includes `module.source.len()` bytes for the source text.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr, bytes.len());
+        }
+        self.advance(bytes.len());
+    }
+
+    #[inline(always)]
     fn write_strings(&mut self, strings: &[String]) {
         self.write_u32(strings.len() as u32);
         // SAFETY: Caller pre-allocated `max_encoded_len(module) + BUF_SLACK_BYTES` bytes,
@@ -3280,6 +3378,7 @@ enum DecodeErr {
     UnsupportedVersion(u32),
     InvalidUtf8,
     InvalidUtf16Literal,
+    InvalidSourceRange,
     UnknownConstTag(u8),
     UnknownOpcode(u8),
     Invalid(&'static str),
@@ -3296,6 +3395,7 @@ impl DecodeErr {
                 format!("unsupported .sjec format version {version}")
             }
             Self::InvalidUtf16Literal => "invalid UTF-16 literal in .sjec constant pool".to_owned(),
+            Self::InvalidSourceRange => "invalid function source range in .sjec".to_owned(),
             Self::InvalidUtf8 => "invalid UTF-8 in .sjec string pool".to_owned(),
             Self::UnknownConstTag(tag) => format!("unknown constant tag {tag}"),
             Self::UnknownOpcode(op) => format!("unknown instruction opcode {op}"),
@@ -3357,6 +3457,7 @@ mod tests {
         let decoded = decode_module(&encoded).unwrap();
         let reencoded = encode_module(&decoded);
         assert_eq!(encoded, reencoded);
+        assert_eq!(decoded.source, module.source);
         assert_eq!(decoded.strings, module.strings);
         assert_eq!(decoded.constants, module.constants);
         assert_eq!(decoded.template_sites, module.template_sites);
@@ -3364,6 +3465,7 @@ mod tests {
         assert_eq!(decoded.module_record, module.module_record);
         assert_eq!(decoded.functions.len(), module.functions.len());
         for (dec, orig) in decoded.functions.iter().zip(&module.functions) {
+            assert_eq!(dec.source, orig.source);
             assert_eq!(dec.name_str, orig.name_str);
             assert_eq!(dec.arity, orig.arity);
             assert_eq!(dec.length, orig.length);
@@ -3375,6 +3477,7 @@ mod tests {
             assert_eq!(dec.mapped_arguments, orig.mapped_arguments);
             assert_eq!(dec.strict, orig.strict);
             assert_eq!(dec.is_method, orig.is_method);
+            assert_eq!(dec.is_class_constructor, orig.is_class_constructor);
             assert_eq!(dec.num_regs, orig.num_regs);
             assert_eq!(dec.num_local_cells, orig.num_local_cells);
             assert_eq!(dec.captured_params, orig.captured_params);
@@ -3396,6 +3499,7 @@ mod tests {
             is_generator: true,
             is_async: true,
             is_method: true,
+            is_class_constructor: true,
             uses_arguments: true,
             mapped_arguments: false,
             strict: true,
@@ -3425,6 +3529,7 @@ mod tests {
                 handler_pc: 10,
                 ret_reg: 4,
             }],
+            source: Default::default(),
             code,
         }
     }
@@ -3780,6 +3885,7 @@ mod tests {
             Instr::CheckTdz { src: 2, name: 809 },
             Instr::DeclareGlobals { decls: 810 },
             Instr::DeleteGlobal { dst: 1, name: 811 },
+            Instr::InitGlobal { name: 812, src: 1 },
             Instr::CallWithThis {
                 dst: 1,
                 callee: 2,
@@ -3879,6 +3985,19 @@ mod tests {
                 func: 3,
                 kind: 2,
             },
+            Instr::NewDecoratorContext {
+                dst: 1,
+                name: 2,
+                inits: 3,
+                kind: 0x101,
+            },
+            Instr::RunInitializers {
+                list: 1,
+                this_reg: 2,
+                val: 3,
+                chain: 1,
+            },
+            Instr::CloseDecoratorContext { ctx: 4 },
             Instr::ObjectRest {
                 dst: 1,
                 src: 2,
@@ -3968,6 +4087,7 @@ mod tests {
             ic: 0x9abc_def0,
         });
         let module = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: vec!["".to_owned(), "fn".to_owned(), "utf8-日本語".to_owned()],
             constants: vec![
@@ -4006,6 +4126,7 @@ mod tests {
             ic: 6,
         };
         let tail_module = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: vec![],
             constants: vec![],
@@ -4848,6 +4969,7 @@ mod tests {
             is_generator: false,
             is_async: false,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: false,
             mapped_arguments: false,
             strict: false,
@@ -4858,6 +4980,7 @@ mod tests {
             ic_count: 2,
             handlers: Vec::new(),
             return_handlers: Vec::new(),
+            source: Default::default(),
             code,
         }
     }
@@ -4872,6 +4995,7 @@ mod tests {
             is_generator: false,
             is_async: true,
             is_method: false,
+            is_class_constructor: false,
             uses_arguments: true,
             mapped_arguments: false,
             strict: false,
@@ -4882,6 +5006,7 @@ mod tests {
             ic_count: 0xbbcc_ddee,
             handlers: vec![],
             return_handlers: vec![],
+            source: Default::default(),
             code,
         }
     }
@@ -4916,6 +5041,7 @@ mod tests {
 
     fn module_with_function(func: FunctionProto) -> CompiledModule {
         CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: vec![],
             constants: vec![],
@@ -4972,6 +5098,7 @@ mod tests {
         }
 
         let empty_module = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -4982,6 +5109,7 @@ mod tests {
         assert_module_roundtrip(&empty_module);
 
         let ascii_and_utf8_module = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: vec![
                 String::new(),
@@ -5003,6 +5131,7 @@ mod tests {
         let mut only_captured = empty_tables_function(vec![Instr::Return { val: 0 }]);
         only_captured.captured_params = vec![(0, 1)];
         assert_module_roundtrip(&CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -5017,6 +5146,7 @@ mod tests {
             index: 3,
         }];
         assert_module_roundtrip(&CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -5033,6 +5163,7 @@ mod tests {
             catch_reg: 2,
         }];
         assert_module_roundtrip(&CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -5049,6 +5180,7 @@ mod tests {
             ret_reg: 2,
         }];
         assert_module_roundtrip(&CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -5058,6 +5190,7 @@ mod tests {
         });
 
         assert_module_roundtrip(&CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: vec!["a".to_owned()],
             constants: Vec::new(),
@@ -5067,6 +5200,7 @@ mod tests {
         });
 
         assert_module_roundtrip(&CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: vec!["./dep.js".to_owned()],
             constants: Vec::new(),
@@ -5494,6 +5628,36 @@ mod tests {
     }
 
     #[test]
+    fn roundtrips_function_source() {
+        let module = compile_source("function f(a) { return 'é'; }\nf(1);", "t.js").unwrap();
+        assert_eq!(module.source, "function f(a) { return 'é'; }\nf(1);");
+        assert_module_roundtrip(&module);
+        let decoded = decode_module(&encode_module(&module)).unwrap();
+        let range = decoded.functions[1].source;
+        let text = &decoded.source[range.start as usize..range.end as usize];
+        assert_eq!(text, "function f(a) { return 'é'; }");
+    }
+
+    #[test]
+    fn rejects_invalid_source_ranges() {
+        fn with_range(start: u32, end: u32) -> Vec<u8> {
+            let mut module = module_with_strings(Vec::new());
+            module.source = "é".to_owned();
+            module.functions[0].source = SourceRange { start, end };
+            encode_module(&module)
+        }
+
+        let res = decode_rejection(&with_range(0, 2));
+        assert_eq!(res, (Ok(()), false));
+
+        let res = decode_rejection(&with_range(0, 1));
+        assert_eq!(res, (Err(DecodeErr::InvalidSourceRange), true));
+
+        let res = decode_rejection(&with_range(0, 3));
+        assert_eq!(res, (Err(DecodeErr::InvalidSourceRange), true));
+    }
+
+    #[test]
     fn rejects_corrupt_and_truncated_inputs() {
         let res = decode_rejection(b"XXXX\x01\x00\x00\x00");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
@@ -5501,8 +5665,8 @@ mod tests {
         let res = decode_rejection(b"XXXX\x01");
         assert_eq!(res, (Err(DecodeErr::InvalidMagic), true));
 
-        let res = decode_rejection(b"SJEC\x05\x00\x00\x00");
-        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(5)), true));
+        let res = decode_rejection(b"SJEC\x07\x00\x00\x00");
+        assert_eq!(res, (Err(DecodeErr::UnsupportedVersion(7)), true));
 
         let res = decode_rejection(b"SJE");
         assert_eq!(res, (Err(DecodeErr::Eof), true));
@@ -5949,6 +6113,41 @@ mod tests {
     }
 
     #[test]
+    fn validates_decorator_instruction_operands() {
+        let valid = Instr::NewDecoratorContext {
+            dst: 0,
+            name: 0,
+            inits: 0,
+            kind: 1,
+        };
+        assert!(!rejects_instr(OPERAND_SOURCE, valid));
+
+        let invalid = Instr::NewDecoratorContext {
+            dst: 0,
+            name: u16::MAX,
+            inits: 0,
+            kind: 1,
+        };
+        assert!(rejects_instr(OPERAND_SOURCE, invalid));
+
+        let valid = Instr::RunInitializers {
+            list: 0,
+            this_reg: 0,
+            val: 0,
+            chain: 1,
+        };
+        assert!(!rejects_instr(OPERAND_SOURCE, valid));
+
+        let invalid = Instr::RunInitializers {
+            list: 0,
+            this_reg: 0,
+            val: u16::MAX,
+            chain: 0,
+        };
+        assert!(rejects_instr(OPERAND_SOURCE, invalid));
+    }
+
+    #[test]
     fn validates_function_metadata() {
         let mut module = compiled_script("1;");
         module.functions[0].handlers.push(ExceptionHandler {
@@ -5984,6 +6183,7 @@ mod tests {
 
     fn module_with_strings(strings: Vec<String>) -> CompiledModule {
         CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings,
             constants: vec![ConstValue::Int(42), ConstValue::Str(0)],
@@ -6313,6 +6513,7 @@ mod tests {
 
         // Every prefix truncation of a rich multi-function module returns EOF cleanly
         let rich = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: vec![
                 "a".to_owned(),
@@ -6377,6 +6578,7 @@ mod tests {
         .concat();
         bytes.extend_from_slice(&4u32.to_le_bytes()); // code_len
         bytes.extend_from_slice(&rare_bool_code);
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // source_len
         bytes.extend_from_slice(&0u32.to_le_bytes()); // template_sites
         bytes.extend_from_slice(&1u32.to_le_bytes()); // 1 module_dep
         bytes.extend_from_slice(&[0, 0, 0, 0, 0x99]); // spec = 0, is_json = 0x99 -> true

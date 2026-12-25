@@ -118,6 +118,25 @@ pub unsafe fn run_linked_module_with_limits(
     module: &LinkedModule,
     limits: ExecutionLimits,
 ) -> JsResult<(JsValue, Heap)> {
+    let mut heap = Heap::with_limits(limits);
+    // SAFETY: The caller upholds the requirements of this function.
+    let value = unsafe { run_linked_module_in_heap(module, &mut heap)? };
+    Ok((value, heap))
+}
+
+/// Runs a linked module in a heap that the caller created.
+///
+/// This behaves like [`run_linked_module_with_limits`] with the limits of
+/// `heap`. The caller keeps the heap when the script throws, so it can format
+/// the thrown value, for example with [`Heap::format_uncaught`].
+///
+/// # Safety
+///
+/// The requirements of [`run_linked_module_with_limits`] apply.
+pub unsafe fn run_linked_module_in_heap(
+    module: &LinkedModule,
+    heap: &mut Heap,
+) -> JsResult<JsValue> {
     if module.abi_version != AOT_ABI_VERSION {
         return Err(JsError::error(
             "the native code was compiled for a different version of the SJE runtime",
@@ -139,9 +158,8 @@ pub unsafe fn run_linked_module_with_limits(
         ));
     }
     let entry = (!module.entry.is_null()).then_some(module.entry);
-    let mut heap = Heap::with_limits(limits);
     heap.track_rejections();
-    let mut vm = Vm::new(compiled, &mut heap);
+    let mut vm = Vm::new(compiled, heap);
     if !referrer.is_empty() {
         let referrer = core::str::from_utf8(referrer)
             .map_err(|_| JsError::error("the script path of the native code is not UTF-8"))?;
@@ -149,8 +167,7 @@ pub unsafe fn run_linked_module_with_limits(
     }
     // SAFETY: The caller guarantees that the code is native code that
     // `sje_aot` generated for this module and target.
-    let value = unsafe { execute_native(entry, native_fns, &mut vm, &mut heap)? };
-    Ok((value, heap))
+    unsafe { execute_native(entry, native_fns, &mut vm, heap) }
 }
 
 unsafe fn slice_or_empty<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
@@ -238,6 +255,7 @@ pub unsafe fn execute_native(
         native_stack_bytes: 0,
         global_cache_ptr,
         globals_version_ptr,
+        known_guard_ptr: vm.prepared().known_guard_ptr(),
         proto_set_version_ptr,
         for_in_initial_state_ptr,
         pure_ctor_mru: PureCtorMruCache::EMPTY,
@@ -252,15 +270,21 @@ pub unsafe fn execute_native(
     // of the module, which has this signature.
     let entry_fn: extern "C" fn(*mut AotContext, u64) -> u64 =
         unsafe { std::mem::transmute(entry) };
+    vm.enter_native_host();
     let raw = entry_fn(&mut ctx as *mut AotContext, global_this);
+    vm.leave_native_host();
     if raw == EXCEPTION_SENTINEL {
         Err(ctx
             .last_error
             .unwrap_or_else(|| JsError::error("Unknown native exception")))
     } else {
+        let value = JsValue::from_raw_bits(raw);
         if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(vm)?;
+            let mark = heap.push_gc_root(value);
+            let drained = heap.drain_microtasks(vm);
+            heap.truncate_gc_roots(mark);
+            drained?;
         }
-        Ok(JsValue::from_raw_bits(raw))
+        Ok(value)
     }
 }

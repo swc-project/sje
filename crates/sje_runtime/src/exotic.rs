@@ -88,6 +88,10 @@ pub enum PromiseReaction {
     /// Awaits the argument of an external `asyncGen.return(val)` call before
     /// settling the queued request and draining subsequent requests.
     AsyncGenReturn { gen_obj: ObjId, promise_id: ObjId },
+    /// Settles the asynchronous evaluation of the module with namespace object `namespace`
+    /// (ECMA-262 AsyncModuleExecutionFulfilled and AsyncModuleExecutionRejected) when the
+    /// promise of its body settles.
+    ModuleAsync { namespace: ObjId },
 }
 
 impl PromiseReaction {
@@ -125,6 +129,7 @@ impl PromiseReaction {
                 f(JsValue::from_obj_id(gen_obj));
                 f(JsValue::from_obj_id(promise_id));
             }
+            Self::ModuleAsync { namespace } => f(JsValue::from_obj_id(namespace)),
         }
     }
 }
@@ -429,6 +434,24 @@ pub enum ExoticObject {
     PrimitiveWrapper(JsValue),
     /// The `[[ParameterMap]]` of a mapped arguments object (ECMA-262 10.4.4).
     MappedArguments(Box<crate::arguments::MappedArgumentsState>),
+    /// A frozen object created by `JSON.rawJSON` (ECMA-262 `[[IsRawJSON]]` internal slot).
+    /// Its `rawJSON` own property holds the text that `JSON.stringify` writes.
+    RawJson,
+}
+
+/// A dynamic `import()` whose module the host loads, links, and evaluates once the
+/// microtask queue is empty, as the completion of an asynchronous host load does.
+#[derive(Clone, Debug)]
+pub struct DynamicImport {
+    /// The promise that `import()` returned.
+    pub promise: ObjId,
+    pub specifier: String,
+    /// The key of the module or script that called `import()`, which resolves `specifier`.
+    pub referrer: Option<String>,
+    /// Whether the import has the attribute `type: "json"`.
+    pub is_json: bool,
+    /// Whether the import is `import.defer()`.
+    pub is_defer: bool,
 }
 
 /// FIFO microtask job executed during `Heap::drain_microtasks`.

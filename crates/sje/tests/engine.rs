@@ -176,3 +176,49 @@ fn unhandled_rejections() {
     let out = run("Promise.reject(1).catch(() => {})");
     assert!(out.status.success());
 }
+
+#[test]
+fn closed_output_pipe() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = Command::new(SJE)
+        .args(["-e", "for (let i = 0; i < 100000; i++) console.log(i)"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 1];
+    child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!stderr(&output).contains("panicked"));
+    assert!(output.status.success());
+}
+
+#[test]
+fn uncaught() {
+    fn eval_error(source: &str) -> (bool, String) {
+        let output = Command::new(SJE).args(["-e", source]).output().unwrap();
+        (output.status.success(), stderr(&output))
+    }
+
+    let (ok, error) = eval_error("throw new Error('boom')");
+    assert!(!ok);
+    assert_eq!(error, "Uncaught Error: boom\n");
+
+    let (ok, error) =
+        eval_error("class V extends Error { get name() { return 'V'; } }; throw new V('bad')");
+    assert!(!ok);
+    assert_eq!(error, "Uncaught V: bad\n");
+
+    let (ok, error) = eval_error("throw 5");
+    assert!(!ok);
+    assert_eq!(error, "Uncaught 5\n");
+
+    let (ok, error) = eval_error("null.x");
+    assert!(!ok);
+    assert_eq!(
+        error,
+        "TypeError: Cannot read properties of null (reading 'x')\n"
+    );
+}

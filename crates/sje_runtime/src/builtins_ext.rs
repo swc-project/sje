@@ -169,14 +169,14 @@ pub(crate) fn make_date_ms(
     time_clip(day_ms)
 }
 
-/// Parses a `Date.parse` string: the ISO 8601 date time string format, then the formats
-/// of `Date.prototype.toString` and `Date.prototype.toUTCString`.
+/// Parses a `Date.parse` string: the ISO 8601 date time string format, then the legacy layouts
+/// of `parse_legacy_date_string`.
 fn parse_date_string(s: &str) -> f64 {
     let iso = parse_iso_date_string(s);
     if !iso.is_nan() {
         return iso;
     }
-    parse_display_date_string(s).unwrap_or(f64::NAN)
+    parse_legacy_date_string(s).unwrap_or(f64::NAN)
 }
 
 /// Parses ISO 8601 date strings (e.g. `2026-12-18`, `2026-12-18T12:34:56.789Z`, `+02:00`).
@@ -189,6 +189,18 @@ fn parse_iso_date_string(s: &str) -> f64 {
     let (date_part, time_part) = match s.find(['T', 't', ' ']) {
         Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
         None => (s, None),
+    };
+    // A space separates the zone from the clock in `2021-06-15 10:00:00 +0900`; join them.
+    let joined_time;
+    let time_part = match time_part {
+        Some(tp) if s.as_bytes()[date_part.len()] == b' ' => match tp.rsplit_once(' ') {
+            Some((clock, zone)) if zone.starts_with(['Z', 'z', '+', '-']) => {
+                joined_time = format!("{}{zone}", clock.trim_end());
+                Some(joined_time.as_str())
+            }
+            _ => Some(tp),
+        },
+        other => other,
     };
     let mut sign = 1i64;
     let dp = if let Some(rest) = date_part.strip_prefix('-') {
@@ -228,6 +240,20 @@ fn parse_iso_date_string(s: &str) -> f64 {
         1
     };
 
+    // Only the padded `YYYY-MM-DD` form is a UTC date-only string; `2021-6-15` is read as
+    // local time, as other engines do.
+    let padded = dparts.iter().skip(1).all(|part| part.len() == 2);
+    if time_part.is_none() && !padded {
+        return utc_from_local(make_date_ms(
+            year as f64,
+            month as f64,
+            day as f64,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ));
+    }
     let (mut hour, mut min, mut sec, mut ms, mut tz_offset_ms) = (0.0, 0.0, 0.0, 0.0, 0.0);
     if let Some(tp) = time_part {
         let (hms, tz) = if let Some(stripped) = tp.strip_suffix(['Z', 'z']) {
@@ -241,7 +267,7 @@ fn parse_iso_date_string(s: &str) -> f64 {
                     a.parse::<f64>().unwrap_or(f64::NAN),
                     b.parse::<f64>().unwrap_or(f64::NAN),
                 )
-            } else if tz_body.len() == 4 {
+            } else if tz_body.len() == 4 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
                 (
                     tz_body[..2].parse::<f64>().unwrap_or(f64::NAN),
                     tz_body[2..].parse::<f64>().unwrap_or(f64::NAN),
@@ -302,7 +328,7 @@ fn parse_iso_date_string(s: &str) -> f64 {
     time_clip(raw - tz_offset_ms)
 }
 
-fn format_iso(ms: f64) -> JsResult<String> {
+pub(crate) fn format_iso(ms: f64) -> JsResult<String> {
     let Some((y, m, d, _, hh, mm, ss, msec)) = decompose_ms(ms) else {
         return Err(JsError::range_error("Invalid time value"));
     };
@@ -399,88 +425,248 @@ fn format_utc_string(ms: f64) -> String {
     )
 }
 
-/// Parses the strings that `Date.prototype.toString` (`Www Mmm DD YYYY HH:mm:ss GMT±HHmm`
-/// with an optional ` (zone name)`), `toDateString`, and `toUTCString`
-/// (`Www, DD Mmm YYYY HH:mm:ss GMT`) produce.
-fn parse_display_date_string(s: &str) -> Option<f64> {
-    let s = s.trim();
-    // Drop the optional time zone name.
-    let s = match s.find(" (") {
-        Some(idx) if s.ends_with(')') => &s[..idx],
-        _ => s,
+const WEEKDAY_FULL_NAMES: [&str; 7] = [
+    "sunday",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+];
+const MONTH_FULL_NAMES: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// Parses a non-empty run of at most `max_len` ASCII digits.
+fn ascii_number(s: &str, max_len: usize) -> Option<u32> {
+    (!s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// Maps a one- or two-digit year to 1950..=2049 and keeps longer years as they are.
+fn legacy_year(digits: &str) -> Option<i64> {
+    let year = i64::from(ascii_number(digits, 6)?);
+    Some(match digits.len() {
+        1 | 2 => year + if year < 50 { 2000 } else { 1900 },
+        _ => year,
+    })
+}
+
+/// Parses a numeric zone offset `±HH`, `±HHMM`, or `±HH:MM` into milliseconds.
+fn legacy_offset_ms(s: &str) -> Option<f64> {
+    let sign = match s.as_bytes().first()? {
+        b'+' => 1.0,
+        b'-' => -1.0,
+        _ => return None,
     };
-    let mut tokens = s.split_ascii_whitespace();
-    let weekday = tokens.next()?;
-    let (weekday, utc_form) = match weekday.strip_suffix(',') {
-        Some(name) => (name, true),
-        None => (weekday, false),
-    };
-    if !WEEKDAY_NAMES.contains(&weekday) {
-        return None;
-    }
-    let parse_month = |name: &str| MONTH_NAMES.iter().position(|&m| m == name);
-    let parse_day = |day: &str| {
-        (day.len() == 2 && day.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| day.parse::<u32>().ok())
-            .flatten()
-            .filter(|day| (1..=31).contains(day))
-    };
-    let (month, day) = if utc_form {
-        let day = parse_day(tokens.next()?)?;
-        (parse_month(tokens.next()?)?, day)
-    } else {
-        let month = parse_month(tokens.next()?)?;
-        (month, parse_day(tokens.next()?)?)
-    };
-    let year = tokens.next()?;
-    let digits = year.strip_prefix('-').unwrap_or(year);
-    if !(4..=6).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let year = year.parse::<i64>().ok()?;
-    let (mut hour, mut min, mut sec) = (0, 0, 0);
-    let mut offset_ms = None;
-    if let Some(time) = tokens.next() {
-        let mut fields = time.split(':').map(|field| {
-            (field.len() == 2 && field.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| field.parse::<u32>().ok())
-                .flatten()
-        });
-        hour = fields.next()??;
-        min = fields.next()??;
-        sec = fields.next()??;
-        if fields.next().is_some() || hour > 23 || min > 59 || sec > 59 {
-            return None;
+    let body = &s[1..];
+    let (hours, minutes) = match body.split_once(':') {
+        Some((hours, minutes)) => (ascii_number(hours, 2)?, ascii_number(minutes, 2)?),
+        None if body.len() == 4 && body.is_ascii() => {
+            (ascii_number(&body[..2], 2)?, ascii_number(&body[2..], 2)?)
         }
-        let zone = tokens.next()?;
-        let offset = zone.strip_prefix("GMT")?;
-        offset_ms = Some(if offset.is_empty() {
-            0.0
-        } else {
-            let (sign, digits) = match offset.as_bytes()[0] {
-                b'+' => (1.0, &offset[1..]),
-                b'-' => (-1.0, &offset[1..]),
-                _ => return None,
-            };
-            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        None => (ascii_number(body, 2)?, 0),
+    };
+    (hours <= 23 && minutes <= 59)
+        .then(|| sign * (f64::from(hours) * 60.0 + f64::from(minutes)) * 60_000.0)
+}
+
+/// Parses `HH:mm[:ss[.sss]]` into `(hour, minute, second, millisecond)`.
+fn legacy_time(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut fields = s.split(':');
+    let hour = ascii_number(fields.next()?, 2)?;
+    let min = ascii_number(fields.next()?, 2)?;
+    let (sec, ms) = match fields.next() {
+        None => (0, 0),
+        Some(field) => match field.split_once('.') {
+            None => (ascii_number(field, 2)?, 0),
+            Some((sec, fraction)) => {
+                if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let ms = fraction
+                    .bytes()
+                    .chain(std::iter::repeat(b'0'))
+                    .take(3)
+                    .fold(0, |ms, digit| ms * 10 + u32::from(digit - b'0'));
+                (ascii_number(sec, 2)?, ms)
+            }
+        },
+    };
+    let end_of_day = hour == 24 && min == 0 && sec == 0 && ms == 0;
+    (fields.next().is_none() && (hour <= 23 || end_of_day) && min <= 59 && sec <= 59)
+        .then_some((hour, min, sec, ms))
+}
+
+/// Stores `value` in an empty slot; a filled slot means the string repeats a field.
+fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(value);
+    Some(())
+}
+
+/// Splits a hyphenated date token with a month name, such as `15-Jun-2021`, `Jun-15-2021`, or the
+/// `06-Nov-94` of an RFC 850 date, into its three fields. Other tokens stay whole, so that a zone
+/// such as `GMT-0500` is not split.
+fn split_hyphenated_date(token: &str) -> Vec<&str> {
+    let fields: Vec<&str> = token.split('-').collect();
+    let is_month =
+        |field: &str| !field.is_empty() && field.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_number = |field: &str| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit());
+    let hyphenated_date = fields.len() == 3
+        && fields.iter().filter(|field| is_month(field)).count() == 1
+        && fields
+            .iter()
+            .all(|field| is_month(field) || is_number(field));
+    if hyphenated_date { fields } else { vec![token] }
+}
+
+/// Returns whether `token` is a hyphenated date that starts with a year, such as `2021-06-15`.
+fn is_year_first_date(token: &str) -> bool {
+    token
+        .split_once('-')
+        .is_some_and(|(year, _)| year.len() >= 4 && ascii_number(year, 6).is_some())
+}
+
+/// Parses the date layouts that ECMA-262 leaves implementation-defined and that other engines
+/// accept: the output of `Date.prototype.toString` and `toUTCString`, month names in either
+/// order (`Jun 15, 2021`, `15 June 2021`), slash dates (`6/15/2021`, `2021/06/15`), a
+/// year-first date (`2021-06-15`) that the ISO parser rejects because of the text after it, an
+/// optional weekday and `(comment)`, a 12-hour clock with `AM`/`PM`, and a `UTC`, `GMT`, `Z`, or
+/// numeric zone (`GMT+0900`, `+02:00`). A zone name can follow a numeric
+/// zone, as in `10:00 +0000 UTC`, and then applies instead of it. Without a zone the time is local.
+fn parse_legacy_date_string(s: &str) -> Option<f64> {
+    let mut text = String::with_capacity(s.len());
+    let mut depth = 0u32;
+    for c in s.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                text.push(' ');
+            }
+            ')' => depth = depth.checked_sub(1)?,
+            _ if depth == 0 => text.push(c),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let (mut year, mut month, mut day) = (None, None, None);
+    let (mut time, mut offset_ms, mut pm) = (None, None, None);
+    let tokens = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|token| !token.is_empty())
+        .flat_map(split_hyphenated_date);
+    for token in tokens {
+        let first = token.as_bytes()[0];
+        let slash_date = token.contains('/');
+        if slash_date || is_year_first_date(token) {
+            let mut parts = token.split(if slash_date { '/' } else { '-' });
+            let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() {
                 return None;
             }
-            let hours: f64 = digits[..2].parse().ok()?;
-            let minutes: f64 = digits[2..].parse().ok()?;
-            sign * (hours * 60.0 + minutes) * 60_000.0
-        });
+            let (y, m, d) = if a.len() > 2 { (a, b, c) } else { (c, a, b) };
+            set_once(&mut year, legacy_year(y)?)?;
+            set_once(
+                &mut month,
+                ascii_number(m, 2).filter(|m| (1..=12).contains(m))? - 1,
+            )?;
+            set_once(
+                &mut day,
+                ascii_number(d, 2).filter(|d| (1..=31).contains(d))?,
+            )?;
+        } else if first.is_ascii_digit() && token.contains(':') {
+            set_once(&mut time, legacy_time(token)?)?;
+        } else if first.is_ascii_alphabetic() {
+            let end = token
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(token.len());
+            let (word, rest) = token.split_at(end);
+            let word = word.to_ascii_lowercase();
+            let named = |names: &[&str]| {
+                names.iter().position(|name| {
+                    word == *name
+                        || (word.len() == 3 && name.starts_with(&word))
+                        || (word == "sept" && *name == "september")
+                })
+            };
+            // An abbreviation may end with a period (`Sep.`, `Jun.`).
+            let rest = if rest == "."
+                && (named(&MONTH_FULL_NAMES).is_some() || named(&WEEKDAY_FULL_NAMES).is_some())
+            {
+                ""
+            } else {
+                rest
+            };
+            if !rest.is_empty() {
+                if !matches!(word.as_str(), "gmt" | "utc" | "ut") {
+                    return None;
+                }
+                set_once(&mut offset_ms, legacy_offset_ms(rest)?)?;
+            } else if matches!(word.as_str(), "z" | "gmt" | "utc" | "ut") {
+                offset_ms = Some(0.0);
+            } else if matches!(word.as_str(), "am" | "pm") {
+                set_once(&mut pm, word == "pm")?;
+            } else if let Some(index) = named(&MONTH_FULL_NAMES) {
+                set_once(&mut month, index as u32)?;
+            } else if named(&WEEKDAY_FULL_NAMES).is_none() {
+                return None;
+            }
+        } else if first == b'+' || first == b'-' {
+            let digits = &token[1..];
+            if first == b'-'
+                && time.is_none()
+                && year.is_none()
+                && (4..=6).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                set_once(&mut year, -i64::from(ascii_number(digits, 6)?))?;
+            } else {
+                // A bare offset belongs to a clock; `2021-06-15 +0900` is not a date.
+                time?;
+                set_once(&mut offset_ms, legacy_offset_ms(token)?)?;
+            }
+        } else if token.len() >= 3 || day.is_some() {
+            set_once(&mut year, legacy_year(token)?)?;
+        } else {
+            set_once(
+                &mut day,
+                ascii_number(token, 2).filter(|d| (1..=31).contains(d))?,
+            )?;
+        }
     }
-    if tokens.next().is_some() || (utc_form && offset_ms != Some(0.0)) {
-        return None;
+    let (mut hour, min, sec, ms) = time.unwrap_or_default();
+    if let Some(pm) = pm {
+        if time.is_none() || !(1..=12).contains(&hour) {
+            return None;
+        }
+        hour = hour % 12 + if pm { 12 } else { 0 };
     }
     let date = make_date_ms(
-        year as f64,
-        month as f64,
-        f64::from(day),
+        year? as f64,
+        f64::from(month?),
+        f64::from(day?),
         f64::from(hour),
         f64::from(min),
         f64::from(sec),
-        0.0,
+        f64::from(ms),
     );
     Some(match offset_ms {
         Some(offset_ms) => time_clip(date - offset_ms),
@@ -1903,7 +2089,7 @@ fn map_group_by(
                     map.entries.push(Some((key, JsValue::from_arr_id(aid))));
                     map.index.insert(ck, slot);
                     map.len += 1;
-                    h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+                    h.charge_map_entry();
                 }
                 Ok(())
             })();
@@ -1942,7 +2128,7 @@ fn map_get_or_insert(
     map.entries.push(Some((key, default_val)));
     map.index.insert(ck, slot);
     map.len += 1;
-    h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+    h.charge_map_entry();
     Ok(default_val)
 }
 
@@ -1980,7 +2166,7 @@ fn map_get_or_insert_computed(
         map.entries.push(Some((key, computed)));
         map.index.insert(ck, slot);
         map.len += 1;
-        h.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        h.charge_map_entry();
     }
     Ok(computed)
 }
@@ -2155,6 +2341,7 @@ fn copy_set(h: &mut Heap, sid: sje_value::SetId) -> sje_value::SetId {
     let bytes = copy.len * size_of::<Option<JsValue>>();
     *h.get_set_mut(out) = copy;
     h.charge_heap(bytes);
+    h.charge_gc_growth(bytes);
     out
 }
 
@@ -2171,7 +2358,7 @@ fn set_insert_elem(h: &mut Heap, sid: sje_value::SetId, v: JsValue) {
         s.entries.push(Some(v));
         s.index.insert(ck, slot);
         s.len += 1;
-        h.charge_heap(size_of::<Option<JsValue>>());
+        h.charge_set_entry();
     }
 }
 
@@ -3020,19 +3207,9 @@ fn function_bind(
     heap.push_gc_roots(&bound_args);
     let result = (|| -> JsResult<JsValue> {
         // BoundFunctionCreate: the bound function inherits from the prototype of its
-        // target. A bound function object cannot inherit from a function value, so
-        // that case keeps `%Function.prototype%`.
-        let target_proto = heap.get_prototype_of_val(invoker, this_val)?;
-        heap.push_gc_root(target_proto);
-        let bound_proto = if target_proto.is_null() {
-            None
-        } else {
-            Some(
-                target_proto
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.function_proto),
-            )
-        };
+        // target, which can be any object-like value, including a function.
+        let bound_proto = heap.get_prototype_of_val(invoker, this_val)?;
+        heap.push_gc_root(bound_proto);
         let len_key = heap.well_known.length;
         let bound_len = if heap.has_own_property_invoker(invoker, this_val, len_key)? {
             let target_len_val = heap.get_property_invoker(invoker, this_val, len_key)?;
@@ -3061,7 +3238,7 @@ fn function_bind(
             .unwrap_or_default();
         let bound_name = format!("bound {target_name}");
 
-        let bound_obj = heap.alloc_exotic_object(
+        let bound_obj = heap.alloc_exotic_object_with_proto_value(
             bound_proto,
             ExoticObject::BoundFunction(Box::new(BoundFunctionState {
                 target: this_val,
@@ -3097,7 +3274,7 @@ fn function_bind(
 }
 fn function_to_string(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     this_val: JsValue,
     _: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -3105,6 +3282,11 @@ fn function_to_string(
         return Err(JsError::type_error(
             "Function.prototype.toString requires a callable receiver",
         ));
+    }
+    if let Some(fid) = this_val.as_func_id()
+        && let Some(source) = invoker.closure_source_text(heap, fid)
+    {
+        return Ok(JsValue::from_str_id(heap.alloc_string(source)));
     }
     let name = if let Some(fid) = this_val.as_func_id() {
         heap.get_str(heap.get_closure(fid).name).to_owned()
@@ -3164,21 +3346,10 @@ fn json_raw_json(
             "JSON.rawJSON text must represent a JSON primitive value",
         ));
     }
-    let obj = heap.alloc_object_with_proto(None);
+    let obj = heap.alloc_exotic_object(None, ExoticObject::RawJson);
     let k_raw = heap.intern("rawJSON");
-    let k_marker = heap.intern("__is_raw_json__");
     let text_v = JsValue::from_str_id(heap.alloc_string(text));
     heap.set_object_prop(obj, k_raw, text_v);
-    let _ = heap.object_define_own_property(
-        obj,
-        crate::heap::PropKey::Str(k_marker),
-        Some(JsValue::TRUE),
-        Some(false),
-        None,
-        None,
-        Some(false),
-        Some(false),
-    );
     heap.object_freeze(obj);
     Ok(JsValue::from_obj_id(obj))
 }
@@ -3190,10 +3361,9 @@ fn json_is_raw_json(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ok = val.as_obj_id().is_some_and(|oid| {
-        let k = heap.intern("__is_raw_json__");
-        heap.get_object_prop(oid, k).as_bool() == Some(true)
-    });
+    let ok = val
+        .as_obj_id()
+        .is_some_and(|oid| matches!(heap.get_object(oid).exotic(), Some(ExoticObject::RawJson)));
     Ok(JsValue::from_bool(ok))
 }
 
@@ -3517,13 +3687,12 @@ fn serialize_json_prop(
         }
 
         // Check JSON.rawJSON
-        if let Some(oid) = val.as_obj_id() {
-            let k_marker = heap.intern("__is_raw_json__");
-            if heap.get_object_prop(oid, k_marker).as_bool() == Some(true) {
-                let k_raw = heap.intern("rawJSON");
-                if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
-                    return Ok(Some(heap.get_str(rsid).to_owned()));
-                }
+        if let Some(oid) = val.as_obj_id()
+            && matches!(heap.get_object(oid).exotic(), Some(ExoticObject::RawJson))
+        {
+            let k_raw = heap.intern("rawJSON");
+            if let Some(rsid) = heap.get_object_prop(oid, k_raw).as_str_id() {
+                return Ok(Some(heap.get_str(rsid).to_owned()));
             }
         }
 
@@ -3574,31 +3743,35 @@ fn serialize_json_prop(
                     )))
                 }
             }
-        } else if let Some(oid) = val.as_obj_id() {
+        } else {
             let keys = match replacer {
                 JsonReplacer::AllowList(list) => list.clone(),
-                _ => {
-                    heap.module_namespace_evaluate(invoker, oid, None)?;
-                    if heap.is_proxy_obj(oid) {
-                        // EnumerableOwnProperties(val, key)
-                        let mut ks = Vec::new();
-                        for k in heap.proxy_own_keys(invoker, oid)? {
-                            let PropKey::Str(s) = k else {
-                                continue;
-                            };
-                            heap.push_gc_root(JsValue::from_str_id(s));
-                            if heap
-                                .get_own_prop_attrs_invoker(invoker, val, k)?
-                                .is_some_and(|a| a.enumerable)
-                            {
-                                ks.push(s);
+                _ => match val.as_obj_id() {
+                    Some(oid) => {
+                        heap.module_namespace_evaluate(invoker, oid, None)?;
+                        if heap.is_proxy_obj(oid) {
+                            // EnumerableOwnProperties(val, key)
+                            let mut ks = Vec::new();
+                            for k in heap.proxy_own_keys(invoker, oid)? {
+                                let PropKey::Str(s) = k else {
+                                    continue;
+                                };
+                                heap.push_gc_root(JsValue::from_str_id(s));
+                                if heap
+                                    .get_own_prop_attrs_invoker(invoker, val, k)?
+                                    .is_some_and(|a| a.enumerable)
+                                {
+                                    ks.push(s);
+                                }
                             }
+                            ks
+                        } else {
+                            heap.object_own_keys_mut(oid)
                         }
-                        ks
-                    } else {
-                        heap.object_own_keys_mut(oid)
                     }
-                }
+                    // A `Map` or `Set` is an ordinary object whose entries are not serialized.
+                    None => heap.extra_props_enumerable_keys(val)?,
+                },
             };
             let mut pairs = Vec::new();
             for k in keys {
@@ -3631,8 +3804,6 @@ fn serialize_json_prop(
                     pairs.join(&sep)
                 )))
             }
-        } else {
-            Ok(Some("{}".to_owned()))
         };
 
         stack.pop();

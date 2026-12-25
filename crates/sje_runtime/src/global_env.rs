@@ -27,13 +27,8 @@ pub struct GlobalDeclarationNames<'a> {
     /// Whether the code is eval code (ECMA-262 EvalDeclarationInstantiation). Its bindings
     /// are then deletable.
     pub eval: bool,
-    /// Whether the `var` and function bindings of the eval code are in
-    /// [`Heap::eval_bindings`]: non-strict eval code from a direct eval call in a function,
-    /// and strict eval code that contains a direct eval call.
-    pub in_function: bool,
-    /// The `let`, `const`, and `class` names, with `true` for `const`. The lexical names of
-    /// eval code are only the ones of eval code that contains a direct eval call, and their
-    /// bindings are in [`Heap::eval_bindings`].
+    /// The `let`, `const`, and `class` names, with `true` for `const`. Eval code has none:
+    /// it keeps its lexical bindings in its own environment.
     pub lexical: &'a [(StrId, bool)],
     /// The names of the top-level function declarations.
     pub functions: &'a [StrId],
@@ -65,11 +60,6 @@ impl Heap {
     /// property, or is inherited by the global object.
     #[inline]
     pub fn global_binding_cacheable(&self, key: StrId) -> Option<JsValue> {
-        if !self.eval_bindings.is_empty()
-            && let Some(&value) = self.eval_bindings.get(&key)
-        {
-            return Some(value);
-        }
         if !self.global_lexicals.is_empty()
             && let Some(binding) = self.global_lexicals.get(&key)
         {
@@ -88,6 +78,15 @@ impl Heap {
         is_data.then_some(value)
     }
 
+    /// Returns whether the global binding `key` currently holds a closure of the function
+    /// `proto_id`, without running JavaScript code.
+    #[inline]
+    pub fn global_holds_function(&self, key: StrId, proto_id: u32) -> bool {
+        self.global_binding_cacheable(key)
+            .and_then(JsValue::as_func_id)
+            .is_some_and(|fid| self.get_closure(fid).proto_id == proto_id)
+    }
+
     /// Returns the value of the global binding `key` (ECMA-262 GetBindingValue of the
     /// global environment), or `None` when no global binding has the name.
     pub fn get_global_binding(
@@ -95,9 +94,6 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         key: StrId,
     ) -> JsResult<Option<JsValue>> {
-        if let Some(&value) = self.eval_bindings.get(&key) {
-            return Ok(Some(value));
-        }
         if let Some(binding) = self.global_lexicals.get(&key) {
             if binding.value == JsValue::EMPTY {
                 return Err(self.uninitialized_global_error(key));
@@ -120,13 +116,6 @@ impl Heap {
     /// of the global object. Returns `false` and does nothing for other bindings.
     #[inline]
     pub fn try_set_global_binding_fast(&mut self, key: StrId, value: JsValue) -> bool {
-        if !self.eval_bindings.is_empty()
-            && let Some(slot) = self.eval_bindings.get_mut(&key)
-        {
-            *slot = value;
-            self.bump_globals_version();
-            return true;
-        }
         if !self.global_lexicals.is_empty()
             && let Some(binding) = self.global_lexicals.get_mut(&key)
         {
@@ -163,8 +152,8 @@ impl Heap {
     }
 
     /// Assigns `value` to the global binding `key` (ECMA-262 PutValue and SetMutableBinding of
-    /// the global environment) from code that is strict mode code when `strict` is set. Also
-    /// initializes a global lexical binding whose declaration runs.
+    /// the global environment) from code that is strict mode code when `strict` is set. Throws
+    /// a `ReferenceError` for a global lexical binding that its declaration has not initialized.
     ///
     /// Creates a property of the global object when no global binding has the name, except in
     /// strict mode code, which throws a `ReferenceError`. A failed `[[Set]]` on the global
@@ -180,7 +169,10 @@ impl Heap {
             return Ok(());
         }
         if let Some(binding) = self.global_lexicals.get_mut(&key) {
-            if binding.value != JsValue::EMPTY && !binding.mutable {
+            if binding.value == JsValue::EMPTY {
+                return Err(self.uninitialized_global_error(key));
+            }
+            if !binding.mutable {
                 return Err(JsError::type_error("Assignment to constant variable."));
             }
             binding.value = value;
@@ -200,6 +192,24 @@ impl Heap {
         Ok(())
     }
 
+    /// Initializes the global lexical binding `key` when its declaration runs (ECMA-262
+    /// InitializeBinding of the global environment), even when the binding is a constant. For
+    /// any other global binding, assigns `value` like [`Self::set_global_binding`].
+    pub fn init_global_binding(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        key: StrId,
+        value: JsValue,
+        strict: bool,
+    ) -> JsResult<()> {
+        if let Some(binding) = self.global_lexicals.get_mut(&key) {
+            binding.value = value;
+            self.bump_globals_version();
+            return Ok(());
+        }
+        self.set_global_binding(invoker, key, value, strict)
+    }
+
     /// Deletes the global binding `key` (ECMA-262 DeleteBinding of the global environment)
     /// and returns whether the binding no longer exists.
     pub fn delete_global_binding(
@@ -207,10 +217,6 @@ impl Heap {
         invoker: &mut dyn JsInvoker,
         key: StrId,
     ) -> JsResult<bool> {
-        if self.eval_bindings.remove(&key).is_some() {
-            self.bump_globals_version();
-            return Ok(true);
-        }
         if self.global_lexicals.contains_key(&key) {
             return Ok(false);
         }
@@ -289,22 +295,8 @@ impl Heap {
     /// EvalDeclarationInstantiation) against the global bindings, and creates their bindings.
     ///
     /// Lexical bindings start uninitialized, `var` bindings start as `undefined`, and the code
-    /// assigns function objects to their bindings. The bindings that go to
-    /// [`Heap::eval_bindings`] start as `undefined` and are not checked.
+    /// assigns function objects to their bindings.
     pub fn declare_global_bindings(&mut self, decls: GlobalDeclarationNames<'_>) -> JsResult<()> {
-        if decls.eval {
-            for &(name, _) in decls.lexical {
-                self.eval_bindings.entry(name).or_insert(JsValue::UNDEFINED);
-            }
-        }
-        if decls.in_function {
-            let names = decls.functions.iter().chain(decls.vars);
-            for &name in names.chain(decls.annex_b_functions) {
-                self.eval_bindings.entry(name).or_insert(JsValue::UNDEFINED);
-            }
-            self.bump_globals_version();
-            return Ok(());
-        }
         let global = self.global_obj;
         if !decls.eval {
             for &(name, _) in decls.lexical {
@@ -347,9 +339,7 @@ impl Heap {
                 self.create_global_var_binding(name, decls.eval)?;
             }
         }
-        // The lexical bindings of eval code are already in `eval_bindings`.
-        let script_lexical = if decls.eval { &[][..] } else { decls.lexical };
-        for &(name, is_const) in script_lexical {
+        for &(name, is_const) in decls.lexical {
             self.global_lexicals.insert(
                 name,
                 GlobalLexical {

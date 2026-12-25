@@ -15,13 +15,11 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     error::{JsError, JsResult},
-    heap::{Heap, JsInvoker, JsString},
+    heap::{Heap, JsInvoker, MAX_STRING_BYTES},
     ops::from_usize_len,
     regexp_protocol::is_regexp,
+    utf16_index::{utf16_count, utf16_to_byte},
 };
-
-/// The largest result, in bytes, of a method that builds a long string.
-const MAX_STRING_BYTES: usize = (1 << 30) - 25;
 
 // ============================================================================
 // Abstract operations
@@ -125,7 +123,7 @@ fn reject_regexp(
 
 /// Throws a `RangeError` if a result of `bytes` bytes is too long, and checks
 /// the heap limit of the execution.
-fn check_string_bytes(heap: &mut Heap, bytes: usize) -> JsResult<()> {
+pub(crate) fn check_string_bytes(heap: &mut Heap, bytes: usize) -> JsResult<()> {
     if bytes > MAX_STRING_BYTES {
         return Err(JsError::range_error("Invalid string length"));
     }
@@ -135,40 +133,6 @@ fn check_string_bytes(heap: &mut Heap, bytes: usize) -> JsResult<()> {
 // ============================================================================
 // UTF-16 helpers
 // ============================================================================
-
-/// Returns the number of UTF-16 code units of `s`.
-#[inline]
-fn utf16_count(s: &str) -> usize {
-    s.bytes()
-        .map(|b| usize::from((b as i8) >= -0x40) + usize::from(b >= 0xF0))
-        .sum()
-}
-
-/// Returns the byte offset of the UTF-16 index `idx` in the non-ASCII `s`, and
-/// whether `idx` falls between the two halves of a surrogate pair. In that
-/// case the offset is that of the pair. An index past the end maps to `s.len()`.
-fn utf16_to_byte(s: &str, idx: usize) -> (usize, bool) {
-    let mut pos = 0;
-    for (byte, ch) in s.char_indices() {
-        if pos == idx {
-            return (byte, false);
-        }
-        pos += ch.len_utf16();
-        if pos > idx {
-            return (byte, true);
-        }
-    }
-    (s.len(), false)
-}
-
-/// Returns the UTF-16 code unit at `idx`, if any.
-#[inline]
-fn code_unit_at(s: &JsString, idx: usize) -> Option<u16> {
-    if s.is_ascii() {
-        return s.as_bytes().get(idx).map(|&b| u16::from(b));
-    }
-    s.as_str().encode_utf16().nth(idx)
-}
 
 /// Allocates the code units `start..end` of `sid`, which must satisfy
 /// 0 <= start < end <= length.
@@ -186,10 +150,15 @@ pub(crate) fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: 
         return heap.alloc_utf16(&slice);
     }
     let s = js.as_str();
-    let (b_start, start_split) = utf16_to_byte(s, start);
-    let (b_end, end_split) = utf16_to_byte(s, end);
+    let (b_start, start_split) = heap.string_utf16_to_byte(sid, start);
+    let (b_end, end_split) = heap.string_utf16_to_byte(sid, end);
     if start_split || end_split {
-        let units: Vec<_> = s.encode_utf16().skip(start).take(end - start).collect();
+        let (from, unit) = heap.string_utf16_checkpoint(sid, start);
+        let units: Vec<_> = s[from..]
+            .encode_utf16()
+            .skip(start - unit)
+            .take(end - start)
+            .collect();
         return heap.alloc_utf16(&units);
     }
     if b_start == 0 && b_end == s.len() {
@@ -199,7 +168,9 @@ pub(crate) fn alloc_utf16_range(heap: &mut Heap, sid: StrId, start: usize, end: 
 }
 
 /// `StringIndexOf(hay, needle, from)` for a `from` of at most the length of `hay`.
-fn index_of(hay: &JsString, needle: &JsString, from: usize) -> JsValue {
+fn index_of(heap: &Heap, hay_id: StrId, needle: StrId, from: usize) -> JsValue {
+    let hay = heap.get_string(hay_id);
+    let needle = heap.get_string(needle);
     if hay.is_ascii() {
         let bytes = hay.as_bytes();
         let from = from.min(bytes.len());
@@ -214,22 +185,24 @@ fn index_of(hay: &JsString, needle: &JsString, from: usize) -> JsValue {
     // An empty needle matches at `from` itself, also between the two halves of
     // a surrogate pair, so the index must not round to a character boundary.
     if n.is_empty() {
-        return from_usize_len(from.min(hay.utf16_len()));
+        return from_usize_len(from.min(heap.string_utf16_len(hay_id)));
     }
-    let (mut b, split) = utf16_to_byte(s, from);
+    let (mut b, split) = heap.string_utf16_to_byte(hay_id, from);
     // A needle cannot start with the second half of a surrogate pair.
     if split {
         b += 4;
     }
     match s[b..].find(n) {
-        Some(p) => from_usize_len(utf16_count(&s[..b + p])),
+        Some(p) => from_usize_len(heap.string_byte_to_utf16(hay_id, b + p)),
         None => JsValue::from_i32(-1),
     }
 }
 
 /// Returns the largest index `i <= start` where `needle` occurs in `hay`, or -1.
 /// `start` must be at most the length of `hay`.
-fn last_index_of(hay: &JsString, needle: &JsString, start: usize) -> JsValue {
+fn last_index_of(heap: &Heap, hay_id: StrId, needle: StrId, start: usize) -> JsValue {
+    let hay = heap.get_string(hay_id);
+    let needle = heap.get_string(needle);
     let s = hay.as_str();
     let n = needle.as_str();
     // An empty needle matches at `start` itself, also between the two halves
@@ -240,18 +213,13 @@ fn last_index_of(hay: &JsString, needle: &JsString, start: usize) -> JsValue {
     if hay.is_ascii() && !needle.is_ascii() {
         return JsValue::from_i32(-1);
     }
-    let (limit, _) = if hay.is_ascii() {
-        (start.min(s.len()), false)
-    } else {
-        utf16_to_byte(s, start)
-    };
+    let (limit, _) = heap.string_utf16_to_byte(hay_id, start);
     let mut end = limit.saturating_add(n.len()).min(s.len());
     while !s.is_char_boundary(end) {
         end -= 1;
     }
     match s[..end].rfind(n) {
-        Some(p) if hay.is_ascii() => from_usize_len(p),
-        Some(p) => from_usize_len(utf16_count(&s[..p])),
+        Some(p) => from_usize_len(heap.string_byte_to_utf16(hay_id, p)),
         None => JsValue::from_i32(-1),
     }
 }
@@ -284,7 +252,7 @@ pub(crate) fn char_at(
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let char_value = |heap: &mut Heap, sid: StrId, pos: f64| {
-        let len = heap.get_string(sid).utf16_len();
+        let len = heap.string_utf16_len(sid);
         if pos < 0.0 || pos >= len as f64 {
             return JsValue::from_str_id(heap.well_known.empty);
         }
@@ -316,7 +284,7 @@ pub(crate) fn char_code_at(
                 .get(pos as usize)
                 .map_or(JsValue::NAN, |&u| JsValue::from_i32(i32::from(u)));
         }
-        code_unit_at(heap.get_string(sid), pos as usize)
+        heap.string_code_unit_at(sid, pos as usize)
             .map_or(JsValue::NAN, |u| JsValue::from_i32(i32::from(u)))
     };
     if let (Some(sid), Some(pos)) = (this.as_str_id(), arg(args, 0).as_i32()) {
@@ -340,7 +308,7 @@ pub(crate) fn code_point_at(
         let sid = this_str(heap, inv, this, "codePointAt")?;
         let pos = to_integer(heap, inv, arg(args, 0))?;
         let js = heap.get_string(sid);
-        if pos < 0.0 || pos >= js.utf16_len() as f64 {
+        if pos < 0.0 || pos >= heap.string_utf16_len(sid) as f64 {
             return Ok(JsValue::UNDEFINED);
         }
         let pos = pos as usize;
@@ -355,7 +323,7 @@ pub(crate) fn code_point_at(
             return Ok(JsValue::from_i32(i32::from(js.as_bytes()[pos])));
         }
         let s = js.as_str();
-        let (b, split) = utf16_to_byte(s, pos);
+        let (b, split) = heap.string_utf16_to_byte(sid, pos);
         let ch = s[b..].chars().next().expect("index is in bounds");
         let cp = if split {
             // The second half of a surrogate pair.
@@ -378,7 +346,7 @@ pub(crate) fn at(
     rooted(heap, inv, |heap, inv| {
         let sid = this_str(heap, inv, this, "at")?;
         let rel = to_integer(heap, inv, arg(args, 0))?;
-        let len = heap.get_string(sid).utf16_len() as f64;
+        let len = heap.string_utf16_len(sid) as f64;
         let k = if rel >= 0.0 { rel } else { len + rel };
         if k < 0.0 || k >= len {
             return Ok(JsValue::UNDEFINED);
@@ -403,7 +371,7 @@ pub(crate) fn slice(
         } else {
             to_integer(heap, inv, end)?
         };
-        let len = heap.get_string(sid).utf16_len();
+        let len = heap.string_utf16_len(sid);
         let from = relative_index(start, len);
         let to = relative_index(end, len);
         if from >= to {
@@ -429,7 +397,7 @@ pub(crate) fn substring(
         } else {
             to_integer(heap, inv, end)?
         };
-        let len = heap.get_string(sid).utf16_len();
+        let len = heap.string_utf16_len(sid);
         let a = clamp_index(start, len);
         let b = clamp_index(end, len);
         let (from, to) = if a <= b { (a, b) } else { (b, a) };
@@ -452,19 +420,14 @@ pub(crate) fn index_of_method(
         && (pos.is_undefined() || pos.as_i32().is_some())
     {
         let from = pos.as_i32().unwrap_or(0).max(0) as usize;
-        return Ok(index_of(
-            heap.get_string(hay),
-            heap.get_string(needle),
-            from,
-        ));
+        return Ok(index_of(heap, hay, needle, from));
     }
     rooted(heap, inv, |heap, inv| {
         let hay = this_str(heap, inv, this, "indexOf")?;
         let needle = to_str(heap, inv, arg(args, 0))?;
         let pos = to_integer(heap, inv, pos)?;
-        let hay = heap.get_string(hay);
-        let from = clamp_index(pos, hay.utf16_len());
-        Ok(index_of(hay, heap.get_string(needle), from))
+        let from = clamp_index(pos, heap.string_utf16_len(hay));
+        Ok(index_of(heap, hay, needle, from))
     })
 }
 
@@ -489,9 +452,8 @@ pub(crate) fn last_index_of_method(
         } else {
             num.trunc()
         };
-        let hay = heap.get_string(hay);
-        let start = clamp_index(pos, hay.utf16_len());
-        Ok(last_index_of(hay, heap.get_string(needle), start))
+        let start = clamp_index(pos, heap.string_utf16_len(hay));
+        Ok(last_index_of(heap, hay, needle, start))
     })
 }
 
@@ -507,7 +469,7 @@ pub(crate) fn includes(
         && (pos.is_undefined() || pos.as_i32().is_some())
     {
         let from = pos.as_i32().unwrap_or(0).max(0) as usize;
-        let idx = index_of(heap.get_string(hay), heap.get_string(needle), from);
+        let idx = index_of(heap, hay, needle, from);
         return Ok(JsValue::from_bool(idx.as_i32() != Some(-1)));
     }
     rooted(heap, inv, |heap, inv| {
@@ -516,23 +478,23 @@ pub(crate) fn includes(
         reject_regexp(heap, inv, search, "includes")?;
         let needle = to_str(heap, inv, search)?;
         let pos = to_integer(heap, inv, pos)?;
-        let hay = heap.get_string(hay);
-        let from = clamp_index(pos, hay.utf16_len());
-        let idx = index_of(hay, heap.get_string(needle), from);
+        let from = clamp_index(pos, heap.string_utf16_len(hay));
+        let idx = index_of(heap, hay, needle, from);
         Ok(JsValue::from_bool(idx.as_i32() != Some(-1)))
     })
 }
 
 /// Returns whether `needle` occurs in `hay` at the UTF-16 index `start`.
-fn starts_with_at(hay: &JsString, needle: &JsString, start: usize) -> bool {
-    let n = needle.as_bytes();
+fn starts_with_at(heap: &Heap, hay_id: StrId, needle: StrId, start: usize) -> bool {
+    let n = heap.get_string(needle).as_bytes();
     if n.is_empty() {
         return true;
     }
+    let hay = heap.get_string(hay_id);
     let b = if hay.is_ascii() {
         start
     } else {
-        match utf16_to_byte(hay.as_str(), start) {
+        match heap.string_utf16_to_byte(hay_id, start) {
             // A needle cannot start with the second half of a surrogate pair.
             (_, true) => return false,
             (b, false) => b,
@@ -542,15 +504,16 @@ fn starts_with_at(hay: &JsString, needle: &JsString, start: usize) -> bool {
 }
 
 /// Returns whether `needle` ends at the UTF-16 index `end` of `hay`.
-fn ends_with_at(hay: &JsString, needle: &JsString, end: usize) -> bool {
-    let n = needle.as_bytes();
+fn ends_with_at(heap: &Heap, hay_id: StrId, needle: StrId, end: usize) -> bool {
+    let n = heap.get_string(needle).as_bytes();
     if n.is_empty() {
         return true;
     }
+    let hay = heap.get_string(hay_id);
     let b = if hay.is_ascii() {
         end
     } else {
-        match utf16_to_byte(hay.as_str(), end) {
+        match heap.string_utf16_to_byte(hay_id, end) {
             // A needle cannot end with the first half of a surrogate pair.
             (_, true) => return false,
             (b, false) => b,
@@ -581,13 +544,8 @@ pub(crate) fn starts_with(
         reject_regexp(heap, inv, search, "startsWith")?;
         let needle = to_str(heap, inv, search)?;
         let pos = to_integer(heap, inv, pos)?;
-        let hay = heap.get_string(hay);
-        let start = clamp_index(pos, hay.utf16_len());
-        Ok(JsValue::from_bool(starts_with_at(
-            hay,
-            heap.get_string(needle),
-            start,
-        )))
+        let start = clamp_index(pos, heap.string_utf16_len(hay));
+        Ok(JsValue::from_bool(starts_with_at(heap, hay, needle, start)))
     })
 }
 
@@ -617,13 +575,8 @@ pub(crate) fn ends_with(
         } else {
             to_integer(heap, inv, pos)?
         };
-        let hay = heap.get_string(hay);
-        let end = clamp_index(end, hay.utf16_len());
-        Ok(JsValue::from_bool(ends_with_at(
-            hay,
-            heap.get_string(needle),
-            end,
-        )))
+        let end = clamp_index(end, heap.string_utf16_len(hay));
+        Ok(JsValue::from_bool(ends_with_at(heap, hay, needle, end)))
     })
 }
 
@@ -823,7 +776,7 @@ fn pad(
         let sid = this_str(heap, inv, this, method)?;
         // `ToLength(maxLength)`.
         let max_len = to_integer(heap, inv, arg(args, 0))?;
-        let len = heap.get_string(sid).utf16_len();
+        let len = heap.string_utf16_len(sid);
         if max_len <= len as f64 {
             return Ok(JsValue::from_str_id(sid));
         }

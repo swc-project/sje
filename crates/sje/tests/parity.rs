@@ -37,7 +37,7 @@ fn eager(mode: &str) -> ExitCode {
     let module = compile_source(&source, "main.js").unwrap();
     let mut heap = Heap::new();
     let mut vm = Vm::new(module, &mut heap);
-    heap.gc_threshold = 1;
+    heap.set_gc_threshold(1);
     let result = match mode {
         "vm" => vm.run(&mut heap),
         #[cfg(feature = "jit")]
@@ -60,7 +60,7 @@ fn eager(mode: &str) -> ExitCode {
     match result {
         Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{}", heap.format_uncaught(&error));
             ExitCode::FAILURE
         }
     }
@@ -161,21 +161,6 @@ fn script(dir: &Path, file: &str, engine: &str) -> Output {
     output
 }
 
-// An uncaught object currently includes its heap slot, which changes under
-// eager GC. Normalize only that number. The fixture logs the name and message.
-fn normalize(mut output: Output) -> Output {
-    if let Some(slot) = output
-        .stderr
-        .strip_prefix(b"Uncaught JsValue::Object(ObjId(")
-        .and_then(|rest| rest.strip_suffix(b"))\n"))
-        && !slot.is_empty()
-        && slot.iter().all(u8::is_ascii_digit)
-    {
-        output.stderr = b"Uncaught JsValue::Object(ObjId(_))\n".to_vec();
-    }
-    output
-}
-
 fn compare(lib: &Path, name: &str, source: &str, stdout: &str, error: Option<&str>) {
     eprintln!("parity: {name}");
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -198,11 +183,7 @@ fn compare(lib: &Path, name: &str, source: &str, stdout: &str, error: Option<&st
         if name == "roots" {
             child.env("SJE_REQUIRE_GC", "1");
         }
-        assert_eq!(
-            normalize(run(&dir, &mut child)),
-            normalize(vm.clone()),
-            "eager GC {engine}"
-        );
+        assert_eq!(run(&dir, &mut child), vm.clone(), "eager GC {engine}");
     };
     check_eager("vm");
     #[cfg(feature = "jit")]
@@ -409,7 +390,7 @@ fn executable() {
         "throw",
         "function fail() { try { throw new Error('boom'); } catch (e) { console.log(e.name, e.message); throw e; } }\nconsole.log('before');\nfail();",
         "before\nError boom\n",
-        Some("Uncaught "),
+        Some("Uncaught Error: boom\n"),
     );
 
     compare(

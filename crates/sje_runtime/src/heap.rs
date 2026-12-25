@@ -19,7 +19,7 @@ use smallvec::SmallVec;
 
 use crate::{
     error::JsResult,
-    exotic::{ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
+    exotic::{DynamicImport, ExoticObject, GeneratorResumeKind, Microtask, PromiseStatus},
     global_env::GlobalLexical,
     shape::{ShapeIc, ShapeTable},
 };
@@ -31,6 +31,16 @@ use crate::{
 /// buffer allocations while keeping small allocations (< 512 bytes) at their
 /// baseline cost of 1.
 pub(crate) const GC_BYTES_PER_UNIT: usize = 512;
+
+/// Live heap size, in GC units, below which the collection trigger is not
+/// scaled.
+///
+/// After a collection the trigger becomes `gc_threshold` plus the live units
+/// above this size, so with the default threshold a collection starts after
+/// as many allocation units as the surviving heap holds. The work to mark the
+/// live heap is then proportional to the allocation that triggered the
+/// collection, instead of repeating for every `gc_threshold` allocation units.
+const GC_PACING_FREE_UNITS: usize = 100_000;
 
 /// Callback interface allowing built-in methods (such as `Array.prototype.map`
 /// or `Array.prototype.sort`) to invoke JavaScript closures or native functions
@@ -47,6 +57,12 @@ pub trait JsInvoker {
     /// Returns whether the code of the closure `fid` is strict mode code, or
     /// `None` when the engine does not record it.
     fn closure_is_strict(&self, _heap: &Heap, _fid: FuncId) -> Option<bool> {
+        None
+    }
+
+    /// Returns the source text of the function that the closure `fid` runs, or `None` when the
+    /// engine does not keep it.
+    fn closure_source_text(&self, _heap: &Heap, _fid: FuncId) -> Option<String> {
         None
     }
 
@@ -98,6 +114,26 @@ pub trait JsInvoker {
     ) -> JsResult<()> {
         Err(crate::JsError::type_error(
             "async functions require an active VM",
+        ))
+    }
+
+    /// Settles the asynchronous evaluation of the module with namespace object `namespace`
+    /// after the promise of its body settled with `outcome`.
+    fn finish_async_module(
+        &mut self,
+        _heap: &mut Heap,
+        _namespace: ObjId,
+        _outcome: Result<JsValue, JsValue>,
+    ) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "module evaluation requires an active VM",
+        ))
+    }
+
+    /// Loads, links, and evaluates the module of a dynamic `import()` and settles its promise.
+    fn run_dynamic_import(&mut self, _heap: &mut Heap, _import: DynamicImport) -> JsResult<()> {
+        Err(crate::JsError::type_error(
+            "dynamic import requires an active VM",
         ))
     }
 
@@ -254,8 +290,18 @@ const _: () = {
     assert!(core::mem::size_of::<UpvalueId>() == 4);
 };
 
+/// Largest number of spare bytes that a concatenation result reserves for later appends.
+const MAX_SHARED_SPARE: usize = 64 << 20;
+
 /// Maximum byte length of a non-interned string stored in [`StringArena`].
 pub(crate) const STRING_ARENA_MAX_LEN: usize = 256;
+
+/// The largest string, in UTF-8 bytes, that a script can build. Longer results
+/// throw a `RangeError`, which keeps every length below the `u32` length field.
+pub(crate) const MAX_STRING_BYTES: usize = (1 << 30) - 25;
+
+/// The most bytes that the decimal form of an `i32` takes.
+const I32_DECIMAL_MAX_LEN: usize = 11;
 
 /// Size of each bump-allocated byte chunk in [`StringArena`] (64 KiB).
 const STRING_ARENA_CHUNK_SIZE: usize = 64 * 1024;
@@ -263,14 +309,25 @@ const STRING_ARENA_CHUNK_SIZE: usize = 64 * 1024;
 pub(crate) const STR_FLAG_ASCII: u32 = 1 << 31;
 const STR_FLAG_INTERNED: u32 = 1 << 30;
 const STR_FLAG_ARENA: u32 = 1 << 29;
-const STR_CHUNK_MASK: u32 = (1 << 29) - 1;
+/// The bytes live in a [`SharedStringBufs`](crate::shared_string::SharedStringBufs) buffer
+/// that other strings may share.
+const STR_FLAG_SHARED: u32 = 1 << 28;
+const STR_CHUNK_MASK: u32 = (1 << 28) - 1;
+/// The garbage collector may free the interned string once nothing uses it. Only an
+/// interned string with neither [`STR_FLAG_ARENA`] nor [`STR_FLAG_SHARED`] carries this
+/// flag, because those two use the low bits for an id.
+const STR_FLAG_WEAK_INTERNED: u32 = 1;
+/// Tag in the [`Heap::intern_map`] value of a weakly interned string.
+const WEAK_INTERN_TAG: u32 = 1 << 31;
 
 /// Heap-allocated JavaScript string with cached ASCII flag.
 ///
 /// Stores a direct non-null UTF-8 byte pointer and byte length so `as_str()`
 /// has zero branches and `Option<JsString>` occupies 16 bytes via the `NonNull`
 /// niche. Short dynamic strings point into [`StringArena`] chunks; longer and
-/// interned strings own an exact-sized `Box<[u8]>`.
+/// interned strings own an exact-sized `Box<[u8]>`. The results of long
+/// concatenations point into a shared buffer, so appending to the end of such a
+/// string does not copy it.
 pub struct JsString {
     ptr: NonNull<u8>,
     len: u32,
@@ -292,8 +349,8 @@ impl fmt::Debug for JsString {
 impl Drop for JsString {
     #[inline]
     fn drop(&mut self) {
-        if !self.is_arena() && self.len > 0 {
-            // SAFETY: Non-arena `JsString` with `len > 0` owns a `Box<[u8]>` of exact
+        if !self.is_arena() && !self.is_shared() && self.len > 0 {
+            // SAFETY: Non-arena, non-shared `JsString` with `len > 0` owns a `Box<[u8]>` of exact
             // length `self.len` produced via `Box::into_raw`.
             unsafe {
                 let slice =
@@ -399,6 +456,20 @@ impl JsString {
     }
 
     #[inline(always)]
+    pub(crate) fn from_shared(ptr: NonNull<u8>, len: usize, buf_id: u32, is_ascii: bool) -> Self {
+        debug_assert!(len > 0 && buf_id <= STR_CHUNK_MASK);
+        let mut meta = STR_FLAG_SHARED | buf_id;
+        if is_ascii {
+            meta |= STR_FLAG_ASCII;
+        }
+        Self {
+            ptr,
+            len: u32::try_from(len).expect("string length exceeds u32::MAX"),
+            meta,
+        }
+    }
+
+    #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: `self.ptr` is valid for `self.len` readable UTF-8 bytes for the lifetime
         // of `self` (either an owned `Box<[u8]>`, `NonNull::dangling()` for `len == 0`, or
@@ -449,8 +520,42 @@ impl JsString {
     }
 
     #[inline(always)]
+    pub(crate) fn is_shared(&self) -> bool {
+        (self.meta & STR_FLAG_SHARED) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn shared_id(&self) -> u32 {
+        debug_assert!(self.is_shared());
+        self.meta & STR_CHUNK_MASK
+    }
+
+    #[inline(always)]
     fn set_interned(&mut self) {
         self.meta |= STR_FLAG_INTERNED;
+    }
+
+    /// Returns whether the string is interned only weakly: the garbage collector frees it
+    /// when nothing uses it, unlike a pinned interned string.
+    #[inline(always)]
+    pub(crate) fn is_weak_interned(&self) -> bool {
+        const MASK: u32 =
+            STR_FLAG_INTERNED | STR_FLAG_ARENA | STR_FLAG_SHARED | STR_FLAG_WEAK_INTERNED;
+        self.meta & MASK == STR_FLAG_INTERNED | STR_FLAG_WEAK_INTERNED
+    }
+
+    /// Marks an owned interned string as weakly interned.
+    #[inline(always)]
+    fn set_weak_interned(&mut self) {
+        debug_assert!(self.is_interned() && !self.is_arena() && !self.is_shared());
+        self.meta |= STR_FLAG_WEAK_INTERNED;
+    }
+
+    /// Makes a weakly interned string pinned.
+    #[inline(always)]
+    fn clear_weak_interned(&mut self) {
+        debug_assert!(self.is_weak_interned());
+        self.meta &= !STR_FLAG_WEAK_INTERNED;
     }
 
     #[inline(always)]
@@ -458,16 +563,6 @@ impl JsString {
         debug_assert!(self.is_arena());
         debug_assert!(chunk_id <= STR_CHUNK_MASK);
         self.meta = (self.meta & !STR_CHUNK_MASK) | chunk_id;
-    }
-
-    /// Length in UTF-16 code units per ECMAScript semantics.
-    #[inline]
-    pub fn utf16_len(&self) -> usize {
-        if self.is_ascii() {
-            self.len as usize
-        } else {
-            self.as_str().encode_utf16().count()
-        }
     }
 }
 
@@ -917,6 +1012,59 @@ pub struct ObjectRareData {
     pub overflow_slots: Option<Vec<JsValue>>,
 }
 
+impl ObjectRareData {
+    /// Returns the keys of `dict` in insertion order, or `None` when the object keeps no
+    /// order list.
+    ///
+    /// Deleting a key leaves its entry in `dict_order` until a later compaction, and
+    /// adding the key again appends a second entry. A key's position is its last entry,
+    /// and an entry of a key that `dict` no longer has is stale.
+    pub(crate) fn dict_keys_in_order(&self) -> Option<std::borrow::Cow<'_, [StrId]>> {
+        let order = self.dict_order.as_deref()?;
+        let live = self.dict.as_ref().map_or(0, FxHashMap::len);
+        if order.len() == live {
+            return Some(std::borrow::Cow::Borrowed(order));
+        }
+        let dict = self.dict.as_ref()?;
+        let mut seen = FxHashSet::default();
+        let mut keys: Vec<StrId> = order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|k| dict.contains_key(k) && seen.insert(*k))
+            .collect();
+        keys.reverse();
+        Some(std::borrow::Cow::Owned(keys))
+    }
+
+    /// Records that `key` was removed from `dict`, in amortized constant time.
+    ///
+    /// The entry of the key stays in `dict_order` as a stale entry, which
+    /// [`ObjectRareData::dict_keys_in_order`] skips. The list is rebuilt once the stale
+    /// entries outnumber an eighth of the live keys, so scanning it again stays linear
+    /// in the number of deletes.
+    fn forget_dict_key(&mut self, key: StrId) {
+        let (Some(order), Some(dict)) = (&mut self.dict_order, &self.dict) else {
+            return;
+        };
+        if order.last() == Some(&key) {
+            order.pop();
+        }
+        if order.len() - dict.len().min(order.len()) <= dict.len() / 8 + 8 {
+            return;
+        }
+        let mut seen = FxHashSet::default();
+        let mut keys: Vec<StrId> = order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|k| dict.contains_key(k) && seen.insert(*k))
+            .collect();
+        keys.reverse();
+        *order = keys;
+    }
+}
+
 /// Bit flags packing object integrity and rare-data presence into one byte
 /// so [`JsObject::is_fast_shape`] compiles to a single `flags == 0` check.
 const OBJ_FLAG_NON_EXTENSIBLE: u8 = 1 << 0;
@@ -1262,6 +1410,13 @@ impl JsArray {
     }
 }
 
+/// Shape and slot of the `push` property of `Array.prototype`.
+#[derive(Clone, Copy, Debug)]
+struct ArrayPushSlot {
+    shape_id: u32,
+    slot: u32,
+}
+
 /// State of the `length` or `name` own property of a closure or native function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FnNameSlot {
@@ -1317,9 +1472,10 @@ pub struct JsClosure {
     /// until the `prototype` object is lazily allocated.
     pub prototype: Option<ObjId>,
     /// Value of the `prototype` own property when it is not an ordinary object, for
-    /// example after `F.prototype = 1`. Then `prototype` holds `%Object.prototype%`,
-    /// which `new` uses as the `[[Prototype]]` of new objects (ECMA-262
-    /// GetPrototypeFromConstructor).
+    /// example after `F.prototype = 1` or `F.prototype = []`. Then `prototype` holds
+    /// `%Object.prototype%`. `new` uses the value as the `[[Prototype]]` of new objects
+    /// when it is object-like, and `%Object.prototype%` otherwise (ECMA-262
+    /// GetPrototypeFromConstructor). Use [`Heap::closure_instance_prototype`].
     pub prototype_value: Option<JsValue>,
     pub prototype_writable: bool,
     pub bound_this: Option<JsValue>,
@@ -1327,6 +1483,9 @@ pub struct JsClosure {
     /// `true` when the closure has a `[[Construct]]` method: it is not an
     /// arrow, generator, async function, or method.
     pub is_constructor: bool,
+    /// `true` when the closure is the constructor of a class. Calling it without `new`
+    /// throws a `TypeError` (ECMA-262 [[Call]] of a class constructor).
+    pub is_class_constructor: bool,
     /// `true` when the closure has an own `prototype` property: it is a constructor or a
     /// generator function (ECMA-262 MakeConstructor and the generator `prototype`).
     pub has_prototype: bool,
@@ -1726,7 +1885,18 @@ pub struct Heap {
     // cannot move an arena-backed `JsString` out of its owning `Heap`.
     pub(crate) strings: Vec<Option<JsString>>,
     string_arena: StringArena,
+    shared_strings: crate::shared_string::SharedStringBufs,
+    /// Position tables for the UTF-16 indices of long non-ASCII strings.
+    pub(crate) utf16_index: crate::utf16_index::Utf16IndexCache,
+    /// Maps interned text to its string. The `StrId` of a weakly interned string carries
+    /// [`WEAK_INTERN_TAG`].
     intern_map: FxHashMap<String, StrId>,
+    /// Number of weakly interned strings.
+    weak_interned: usize,
+    /// Whether a collection may free weakly interned strings and the shapes that use them.
+    /// Native code that runs JavaScript can hold such a key in a Rust local, so the VM
+    /// turns this off while it runs nested.
+    weak_intern_sweep: bool,
     free_strings: Vec<u32>,
     /// Exact code units for strings with unpaired surrogates. Their UTF-8
     /// view has one replacement character per unpaired unit.
@@ -1802,19 +1972,8 @@ pub struct Heap {
     /// The declarative record of the global environment: the `let`, `const`, and `class`
     /// declarations of scripts.
     pub global_lexicals: FxHashMap<StrId, GlobalLexical>,
-    /// The bindings of eval code that cannot be local to the eval code, in one environment
-    /// that all code shares, before the global environment:
-    ///
-    /// - the `var` and function bindings that non-strict direct eval code in a function
-    ///   creates in the variable environment of the function, because eval code cannot
-    ///   access the environments of the function;
-    /// - the bindings of eval code that contains a direct eval call, whose code cannot access
-    ///   the local bindings of the eval code: its lexical bindings, and its `var` and
-    ///   function bindings when it is strict mode code.
-    pub eval_bindings: FxHashMap<StrId, JsValue>,
     /// Monotonic version counter bumped on every change to the global environment: to
-    /// `global_lexicals`, to `eval_bindings`, and to any state of the global object. A cached
-    /// value of a global
+    /// `global_lexicals` and to any state of the global object. A cached value of a global
     /// binding stays valid while the counter does not change.
     pub globals_version: u64,
     /// Monotonic version counter bumped whenever any object gains a prototype-set
@@ -1839,6 +1998,11 @@ pub struct Heap {
 
     /// Built-in method dispatch tables for fast primitive/collection method lookup.
     pub array_methods: FxHashMap<StrId, NativeFnId>,
+    /// Location of the intrinsic `Array.prototype.push` in the shape-mode slots of
+    /// `Array.prototype`, which the one-argument push fast paths check.
+    array_push_slot: Option<ArrayPushSlot>,
+    /// The native function of the intrinsic `Array.prototype.push`.
+    pub array_push_fn: Option<NativeFnId>,
     pub string_methods: FxHashMap<StrId, NativeFnId>,
     pub number_methods: FxHashMap<StrId, NativeFnId>,
     pub boolean_methods: FxHashMap<StrId, NativeFnId>,
@@ -1847,6 +2011,9 @@ pub struct Heap {
     pub map_methods: FxHashMap<StrId, NativeFnId>,
     pub set_methods: FxHashMap<StrId, NativeFnId>,
     pub function_methods: FxHashMap<StrId, NativeFnId>,
+    /// The `[[Construct]]` functions of `Map`, `Set`, `WeakMap` and `WeakSet`, in the
+    /// order of [`crate::builtins::CollectionKind`].
+    pub(crate) collection_construct_fns: [Option<NativeFnId>; 4],
     /// Direct-mapped slot caches of own data properties of the built-in prototypes
     /// that a property read on a primitive or a function starts at, indexed by
     /// [`proto_slot_cache_index`].
@@ -1862,6 +2029,8 @@ pub struct Heap {
     pub(crate) unhandled_rejections: Option<FxHashSet<ObjId>>,
     /// FIFO microtask queue for Promises, `async`/`await`, and `queueMicrotask`.
     pub microtasks: VecDeque<Microtask>,
+    /// Dynamic imports that the host starts when the microtask queue is empty.
+    pub(crate) dynamic_imports: VecDeque<DynamicImport>,
     /// Pending `Atomics.waitAsync` waiters awaiting `Atomics.notify` or timeout.
     pub atomic_waiters: Vec<crate::binary::AtomicWaiter>,
 
@@ -1879,7 +2048,13 @@ pub struct Heap {
 
     /// Allocation counters for GC scheduling.
     pub alloc_since_gc: usize,
+    /// Allocation units that start a collection. Each collection raises it with
+    /// the live heap size; see [`Heap::set_gc_threshold`] for the base value.
     pub gc_threshold: usize,
+    /// Base allocation units between collections, before scaling by live size.
+    gc_threshold_base: usize,
+    /// Container growth bytes not yet charged as a whole GC unit.
+    gc_growth_bytes: usize,
     pub gc_collections: usize,
     /// Temporary runtime GC roots held across reentrant JS invocations.
     pub(crate) temp_roots: Vec<JsValue>,
@@ -2065,7 +2240,11 @@ impl Heap {
             shapes: ShapeTable::new(),
             strings,
             string_arena: StringArena::new(),
+            shared_strings: crate::shared_string::SharedStringBufs::default(),
+            utf16_index: crate::utf16_index::Utf16IndexCache::default(),
             intern_map,
+            weak_interned: 0,
+            weak_intern_sweep: true,
             free_strings: Vec::new(),
             unpaired_strings: FxHashMap::default(),
             interned_unpaired: FxHashMap::default(),
@@ -2150,7 +2329,6 @@ impl Heap {
             eval_fn: None,
             global_obj,
             global_lexicals: FxHashMap::default(),
-            eval_bindings: FxHashMap::default(),
             globals_version: 1,
             proto_set_version: 1,
             for_in_empty_protos: [(ObjId(0), 0, 0); 4],
@@ -2161,6 +2339,8 @@ impl Heap {
             for_in_initial_state: JsValue::TRUE,
             throw_type_error: None,
             array_methods: FxHashMap::default(),
+            array_push_slot: None,
+            array_push_fn: None,
             string_methods: FxHashMap::default(),
             number_methods: FxHashMap::default(),
             boolean_methods: FxHashMap::default(),
@@ -2169,12 +2349,14 @@ impl Heap {
             map_methods: FxHashMap::default(),
             set_methods: FxHashMap::default(),
             function_methods: FxHashMap::default(),
+            collection_construct_fns: [None; 4],
             proto_slot_cache: Box::new([ProtoSlotCache::default(); PROTO_SLOT_CACHE_LEN]),
             builtin_iter_fns: BuiltinIterFns::default(),
             next_private_brand: 1,
             has_deferred_namespaces: false,
             unhandled_rejections: None,
             microtasks: VecDeque::new(),
+            dynamic_imports: VecDeque::new(),
             atomic_waiters: Vec::new(),
             captured_output: None,
             console_groups: 0,
@@ -2187,6 +2369,8 @@ impl Heap {
             ),
             alloc_since_gc: 0,
             gc_threshold: 100_000,
+            gc_threshold_base: 100_000,
+            gc_growth_bytes: 0,
             gc_collections: 0,
             temp_roots: Vec::new(),
             host_owner: None,
@@ -2256,9 +2440,14 @@ impl Heap {
     }
 
     /// Interns a string slice, returning a pinned `StrId` valid for the lifetime of the heap.
+    ///
+    /// Use [`Self::intern_weak`] for text that a script computes.
     #[inline]
     pub fn intern(&mut self, s: &str) -> StrId {
         if let Some(&id) = self.intern_map.get(s) {
+            if id.0 & WEAK_INTERN_TAG != 0 {
+                return self.pin_weak_interned(s);
+            }
             return id;
         }
         let id = self.alloc_string_raw(JsString::new(s.to_owned(), true));
@@ -2266,7 +2455,48 @@ impl Heap {
         id
     }
 
-    /// Ensures an existing `StrId` is interned, returning the canonical pinned `StrId`.
+    /// Makes the weakly interned string `s` pinned.
+    #[cold]
+    fn pin_weak_interned(&mut self, s: &str) -> StrId {
+        let tagged = self.intern_map.get_mut(s).expect("weakly interned text");
+        let id = StrId(tagged.0 & !WEAK_INTERN_TAG);
+        *tagged = id;
+        self.strings[id.index()]
+            .as_mut()
+            .expect("valid StrId")
+            .clear_weak_interned();
+        self.weak_interned -= 1;
+        self.shapes.clear_weak_key(id);
+        id
+    }
+
+    /// Interns the text of a property key that a script computes, such as a JSON key.
+    ///
+    /// The string stays valid while a live string value, object property or shape uses it.
+    /// Once nothing does, a garbage collection frees it, and so it frees the shapes that
+    /// have it as a key. Native code must not keep the result in a Rust local across a call
+    /// that can run JavaScript.
+    #[inline]
+    pub fn intern_weak(&mut self, s: &str) -> StrId {
+        if let Some(&id) = self.intern_map.get(s) {
+            return StrId(id.0 & !WEAK_INTERN_TAG);
+        }
+        let mut js_str = JsString::new(s.to_owned(), true);
+        js_str.set_weak_interned();
+        let id = self.alloc_string_raw(js_str);
+        self.register_weak_interned(s.to_owned(), id);
+        id
+    }
+
+    fn register_weak_interned(&mut self, text: String, id: StrId) {
+        assert!(id.0 & WEAK_INTERN_TAG == 0, "string ids exhausted");
+        self.intern_map.insert(text, StrId(id.0 | WEAK_INTERN_TAG));
+        self.weak_interned += 1;
+        self.shapes.set_weak_key(id);
+    }
+
+    /// Ensures an existing `StrId` is interned, returning the canonical `StrId`. A string
+    /// that this call interns is weakly interned; see [`Self::intern_weak`].
     #[inline]
     pub fn intern_str_id(&mut self, sid: StrId) -> StrId {
         let s = self.get_string(sid);
@@ -2288,7 +2518,7 @@ impl Heap {
             return id;
         }
         if let Some(&id) = self.intern_map.get(s.as_str()) {
-            return id;
+            return StrId(id.0 & !WEAK_INTERN_TAG);
         }
         let key = s.as_str().to_owned();
         let is_ascii = s.is_ascii();
@@ -2298,14 +2528,31 @@ impl Heap {
             let owned = JsString::from_owned_with_ascii(key.clone(), is_ascii, true);
             self.strings[sid.index()] = Some(owned);
             self.string_arena.release_string_live(chunk_id, len);
+        } else if s.is_shared() {
+            // An interned string must not pin a shared buffer.
+            let buf_id = s.shared_id();
+            let owned = JsString::from_owned_with_ascii(key.clone(), is_ascii, true);
+            self.strings[sid.index()] = Some(owned);
+            self.shared_strings.release(buf_id);
         } else {
             self.strings[sid.index()]
                 .as_mut()
                 .expect("valid StrId")
                 .set_interned();
         }
-        self.intern_map.insert(key, sid);
+        self.strings[sid.index()]
+            .as_mut()
+            .expect("valid StrId")
+            .set_weak_interned();
+        self.register_weak_interned(key, sid);
         sid
+    }
+
+    /// Sets whether a garbage collection may free weakly interned strings and the shapes
+    /// that use them. The VM clears it while native code that holds keys in Rust locals
+    /// can run.
+    pub fn set_weak_intern_sweep(&mut self, allowed: bool) {
+        self.weak_intern_sweep = allowed;
     }
 
     /// Returns the exact UTF-16 units when a string has unpaired surrogates.
@@ -2395,13 +2642,15 @@ impl Heap {
     #[inline]
     pub(crate) unsafe fn alloc_concat_two_raw_inner<const CHECK_LIMITS: bool>(
         &mut self,
+        a_id: StrId,
         a_ptr: *const u8,
         a_len: usize,
         b_ptr: *const u8,
         b_len: usize,
         is_ascii: bool,
     ) -> StrId {
-        let total = a_len.checked_add(b_len).expect("string length overflow");
+        debug_assert!(a_len.saturating_add(b_len) <= MAX_STRING_BYTES);
+        let total = a_len + b_len;
         if total == 0 {
             return self.well_known.empty;
         }
@@ -2417,42 +2666,79 @@ impl Heap {
                 dst, total, chunk_id, is_ascii, false,
             ));
         }
-        unsafe { self.alloc_concat_two_raw_large(a_ptr, a_len, b_ptr, b_len, total, is_ascii) }
+        // SAFETY: `b_ptr..b_ptr+b_len` is valid UTF-8 and stays valid while the buffer
+        // is allocated, and `write` initializes exactly `b_len` bytes.
+        unsafe {
+            self.alloc_concat_append(a_id, b_len, is_ascii, |dst| {
+                core::ptr::copy_nonoverlapping(b_ptr, dst, b_len);
+            })
+        }
     }
 
+    /// Allocates the string `a` followed by `tail_len` bytes that `write` produces, for
+    /// a result longer than [`STRING_ARENA_MAX_LEN`].
+    ///
+    /// The result shares the buffer of `a` when `a` ends at the used end of the buffer
+    /// and the buffer has room, so appending to a string in a loop does not copy it.
+    /// Otherwise the result gets a new buffer. The new buffer has room for further
+    /// appends when `a` is already the result of an append.
+    ///
+    /// # Safety
+    /// - `write` must initialize exactly `tail_len` bytes starting at its argument, and
+    ///   those bytes must be valid UTF-8 that begins at a character boundary.
+    /// - `is_ascii` must accurately reflect whether all result bytes are `< 0x80`.
     #[cold]
     #[inline(never)]
-    unsafe fn alloc_concat_two_raw_large(
+    unsafe fn alloc_concat_append(
         &mut self,
-        a_ptr: *const u8,
-        a_len: usize,
-        b_ptr: *const u8,
-        b_len: usize,
-        total: usize,
+        a_id: StrId,
+        tail_len: usize,
         is_ascii: bool,
+        write: impl FnOnce(*mut u8),
     ) -> StrId {
-        let mut out = Vec::<u8>::with_capacity(total);
-        // SAFETY: `out` has capacity >= `total`, and `a` + `b` are valid UTF-8.
-        unsafe {
-            let dst = out.as_mut_ptr();
-            core::ptr::copy_nonoverlapping(a_ptr, dst, a_len);
-            core::ptr::copy_nonoverlapping(b_ptr, dst.add(a_len), b_len);
-            out.set_len(total);
-            let s = String::from_utf8_unchecked(out);
-            self.alloc_string_with_ascii(s, is_ascii)
+        let a = self.get_string(a_id);
+        let (a_ptr, a_len, a_shared) = (a.ptr, a.len(), a.is_shared());
+        let a_buf = a_shared.then(|| a.shared_id());
+        let total = a_len.checked_add(tail_len).expect("string length overflow");
+        u32::try_from(total).expect("string length exceeds u32::MAX");
+        if let Some(buf_id) = a_buf {
+            // SAFETY: `a_ptr + a_len` is the end of the bytes of `a`.
+            let end = unsafe { a_ptr.as_ptr().add(a_len) };
+            if let Some(dst) = self.shared_strings.try_extend(buf_id, end, tail_len) {
+                write(dst.as_ptr());
+                self.charge_alloc::<JsString>(tail_len);
+                return self.place_string(JsString::from_shared(a_ptr, total, buf_id, is_ascii));
+            }
         }
+        // Room for the next appends, so that building a string piece by piece
+        // reallocates a number of times that is logarithmic in its length.
+        let spare = if a_shared {
+            (total / 2).min(MAX_SHARED_SPARE)
+        } else {
+            0
+        };
+        let cap = total + spare;
+        let (buf_id, base) = self.shared_strings.alloc(cap);
+        // SAFETY: The buffer has `cap >= total` bytes and is disjoint from `a`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(a_ptr.as_ptr(), base.as_ptr(), a_len);
+            write(base.as_ptr().add(a_len));
+        }
+        self.shared_strings.set_used(buf_id, total);
+        self.charge_alloc::<JsString>(cap);
+        self.place_string(JsString::from_shared(base, total, buf_id, is_ascii))
     }
 
     /// Allocates a new string by concatenating `sa_id` with base-10 `n` directly
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
-    pub fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> StrId {
+    pub fn alloc_concat_str_i32(&mut self, sa_id: StrId, n: i32) -> Option<StrId> {
         self.alloc_concat_str_i32_inner::<true>(sa_id, n)
     }
 
     /// No-limits AOT fast path for concatenating `sa_id` with base-10 `n`.
     #[inline]
-    pub fn alloc_concat_str_i32_no_limits(&mut self, sa_id: StrId, n: i32) -> StrId {
+    pub fn alloc_concat_str_i32_no_limits(&mut self, sa_id: StrId, n: i32) -> Option<StrId> {
         self.alloc_concat_str_i32_inner::<false>(sa_id, n)
     }
 
@@ -2461,17 +2747,20 @@ impl Heap {
         &mut self,
         sa_id: StrId,
         n: i32,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let sa = self.get_string(sa_id);
         let a_len = sa.len();
         let is_ascii = sa.is_ascii();
         if !is_ascii && let Some(units) = self.unpaired_units(sa_id) {
+            if a_len > MAX_STRING_BYTES - I32_DECIMAL_MAX_LEN {
+                return None;
+            }
             let joined = units
                 .iter()
                 .copied()
                 .chain(n.to_string().encode_utf16())
                 .collect();
-            return self.alloc_unpaired_string(joined);
+            return Some(self.alloc_unpaired_string(joined));
         }
         let a_ptr = sa.as_bytes().as_ptr();
         if a_len <= STRING_ARENA_MAX_LEN - 11 && a_len + 11 <= self.string_arena.cur_rem {
@@ -2495,26 +2784,31 @@ impl Heap {
                     NonNull::new_unchecked(dst),
                 )
             };
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst_nn, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst_nn, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         // SAFETY: `a_ptr..a_ptr.add(a_len)` remains valid until the slow path finishes
         // copying because no GC or arena compaction runs inside this call.
-        unsafe { self.alloc_concat_str_i32_slow::<CHECK_LIMITS>(a_ptr, a_len, is_ascii, n) }
+        unsafe { self.alloc_concat_str_i32_slow::<CHECK_LIMITS>(sa_id, a_ptr, a_len, is_ascii, n) }
     }
 
     #[cold]
     #[inline(never)]
     unsafe fn alloc_concat_str_i32_slow<const CHECK_LIMITS: bool>(
         &mut self,
+        a_id: StrId,
         a_ptr: *const u8,
         a_len: usize,
         is_ascii: bool,
         n: i32,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let num_len = sje_value::i32_decimal_len(n);
-        let total = a_len.checked_add(num_len).expect("string length overflow");
+        let total = a_len
+            .checked_add(num_len)
+            .filter(|&t| t <= MAX_STRING_BYTES)?;
         if total <= STRING_ARENA_MAX_LEN {
             let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
             // SAFETY: Caller guarantees `a_ptr` points into a fixed owned/arena buffer
@@ -2528,52 +2822,35 @@ impl Heap {
                 );
                 sje_value::write_i32_exact_unchecked(n, num_out);
             }
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         if !CHECK_LIMITS {
             debug_assert!(self.execution.is_none());
         }
-        self.alloc_concat_str_i32_large(a_ptr, a_len, n, num_len, total, is_ascii)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_concat_str_i32_large(
-        &mut self,
-        a_ptr: *const u8,
-        a_len: usize,
-        n: i32,
-        num_len: usize,
-        total: usize,
-        is_ascii: bool,
-    ) -> StrId {
-        let mut out = Vec::<u8>::with_capacity(total);
-        // SAFETY: `out` has capacity >= `total`, `num_out.len() == i32_decimal_len(n)`,
-        // and both parts are valid UTF-8.
-        unsafe {
-            let dst = out.as_mut_ptr();
-            core::ptr::copy_nonoverlapping(a_ptr, dst, a_len);
-            let num_out =
-                core::slice::from_raw_parts_mut(dst.add(a_len).cast::<MaybeUninit<u8>>(), num_len);
-            sje_value::write_i32_exact_unchecked(n, num_out);
-            out.set_len(total);
-            let s = String::from_utf8_unchecked(out);
-            self.alloc_string_with_ascii(s, is_ascii)
-        }
+        // SAFETY: `write` initializes the `num_len` digits of `n`, which are ASCII.
+        Some(unsafe {
+            self.alloc_concat_append(a_id, num_len, is_ascii, |dst| {
+                let num_out =
+                    core::slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), num_len);
+                sje_value::write_i32_exact_unchecked(n, num_out);
+            })
+        })
     }
 
     /// Allocates a new string by concatenating base-10 `n` with `sb_id` directly
     /// into [`StringArena`] without an intermediate stack buffer or `memcpy` call.
     #[inline]
-    pub fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> StrId {
+    pub fn alloc_concat_i32_str(&mut self, n: i32, sb_id: StrId) -> Option<StrId> {
         self.alloc_concat_i32_str_inner::<true>(n, sb_id)
     }
 
     /// No-limits AOT fast path for concatenating base-10 `n` with `sb_id`.
     #[inline]
-    pub fn alloc_concat_i32_str_no_limits(&mut self, n: i32, sb_id: StrId) -> StrId {
+    pub fn alloc_concat_i32_str_no_limits(&mut self, n: i32, sb_id: StrId) -> Option<StrId> {
         self.alloc_concat_i32_str_inner::<false>(n, sb_id)
     }
 
@@ -2582,17 +2859,20 @@ impl Heap {
         &mut self,
         n: i32,
         sb_id: StrId,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let sb = self.get_string(sb_id);
         let b_len = sb.len();
         let is_ascii = sb.is_ascii();
         if !is_ascii && let Some(units) = self.unpaired_units(sb_id) {
+            if b_len > MAX_STRING_BYTES - I32_DECIMAL_MAX_LEN {
+                return None;
+            }
             let joined = n
                 .to_string()
                 .encode_utf16()
                 .chain(units.iter().copied())
                 .collect();
-            return self.alloc_unpaired_string(joined);
+            return Some(self.alloc_unpaired_string(joined));
         }
         let b_ptr = sb.as_bytes().as_ptr();
         if b_len <= STRING_ARENA_MAX_LEN - 11 && b_len + 11 <= self.string_arena.cur_rem {
@@ -2616,9 +2896,11 @@ impl Heap {
                     NonNull::new_unchecked(dst),
                 )
             };
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst_nn, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst_nn, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         // SAFETY: `b_ptr..b_ptr.add(b_len)` remains valid until the slow path finishes
         // copying because no GC or arena compaction runs inside this call.
@@ -2633,9 +2915,11 @@ impl Heap {
         b_ptr: *const u8,
         b_len: usize,
         is_ascii: bool,
-    ) -> StrId {
+    ) -> Option<StrId> {
         let num_len = sje_value::i32_decimal_len(n);
-        let total = num_len.checked_add(b_len).expect("string length overflow");
+        let total = num_len
+            .checked_add(b_len)
+            .filter(|&t| t <= MAX_STRING_BYTES)?;
         if total <= STRING_ARENA_MAX_LEN {
             let (dst, chunk_id) = self.string_arena.alloc_bytes(total);
             // SAFETY: Caller guarantees `b_ptr` points into a fixed owned/arena buffer
@@ -2649,14 +2933,16 @@ impl Heap {
                 sje_value::write_i32_exact_unchecked(n, num_out);
                 copy_short_nonoverlapping(b_ptr, dst.as_ptr().add(num_len), b_len);
             }
-            return self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
-                dst, total, chunk_id, is_ascii, false,
-            ));
+            return Some(
+                self.alloc_arena_string_raw_inner::<CHECK_LIMITS>(JsString::from_arena(
+                    dst, total, chunk_id, is_ascii, false,
+                )),
+            );
         }
         if !CHECK_LIMITS {
             debug_assert!(self.execution.is_none());
         }
-        self.alloc_concat_i32_str_large(n, num_len, b_ptr, b_len, total, is_ascii)
+        Some(self.alloc_concat_i32_str_large(n, num_len, b_ptr, b_len, total, is_ascii))
     }
 
     #[cold]
@@ -3034,12 +3320,30 @@ impl Heap {
             }
             parts
         } else {
+            // Elements are UTF-16 code units, so a supplementary character gives two.
             let mut parts = Vec::new();
-            let mut buf = [0u8; 4];
-            for ch in hay.chars().take(limit) {
-                let s = ch.encode_utf8(&mut buf);
-                let id = self.alloc_str_with_ascii(s, ch.is_ascii());
-                parts.push(JsValue::from_str_id(id));
+            if let Some(units) = self.unpaired_strings.get(&hay_id).cloned() {
+                for &unit in units.iter().take(limit) {
+                    let id = self.alloc_utf16(&[unit]);
+                    parts.push(JsValue::from_str_id(id));
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                for ch in hay.chars() {
+                    if ch.len_utf16() == 1 {
+                        let s = ch.encode_utf8(&mut buf);
+                        let id = self.alloc_str_with_ascii(s, ch.is_ascii());
+                        parts.push(JsValue::from_str_id(id));
+                    } else {
+                        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                            parts.push(JsValue::from_str_id(self.alloc_utf16(&[unit])));
+                        }
+                    }
+                    if parts.len() >= limit {
+                        parts.truncate(limit);
+                        break;
+                    }
+                }
             }
             parts
         };
@@ -3068,6 +3372,58 @@ impl Heap {
             .collect();
         self.strings[hay_id.index()] = Some(hay_js_str);
         parts
+    }
+
+    /// Calls `f` with the function prototype index of every live closure and of every
+    /// suspended generator or async function. A prototype that no call reports cannot start
+    /// running again, unless a running frame uses it.
+    pub fn for_each_live_proto_id(&self, mut f: impl FnMut(u32)) {
+        for closure in self.closures.iter().flatten() {
+            f(closure.proto_id);
+        }
+        for object in self.objects.iter().flatten() {
+            if let Some(ExoticObject::Generator(state)) = object.exotic() {
+                f(state.proto_id);
+            }
+        }
+    }
+
+    /// Sets the base number of allocation units between collections.
+    ///
+    /// Collections of a large live heap start later than this; see
+    /// [`Heap::gc_threshold`].
+    pub fn set_gc_threshold(&mut self, units: usize) {
+        self.gc_threshold = units;
+        self.gc_threshold_base = units;
+    }
+
+    /// Charges `bytes` of container growth as GC pressure without counting an
+    /// allocation, so many small appends add up to whole GC units.
+    #[inline(always)]
+    pub fn charge_gc_growth(&mut self, bytes: usize) {
+        self.gc_growth_bytes = self.gc_growth_bytes.saturating_add(bytes);
+        if self.gc_growth_bytes >= GC_BYTES_PER_UNIT {
+            self.alloc_since_gc = self
+                .alloc_since_gc
+                .saturating_add(self.gc_growth_bytes / GC_BYTES_PER_UNIT);
+            self.gc_growth_bytes %= GC_BYTES_PER_UNIT;
+        }
+    }
+
+    /// Charges a new `Map` entry against the execution limits and the GC trigger.
+    #[inline]
+    pub(crate) fn charge_map_entry(&mut self) {
+        self.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        self.charge_gc_growth(
+            size_of::<Option<(JsValue, JsValue)>>() + size_of::<(CollectionKey, usize)>(),
+        );
+    }
+
+    /// Charges a new `Set` entry against the execution limits and the GC trigger.
+    #[inline]
+    pub(crate) fn charge_set_entry(&mut self) {
+        self.charge_heap(size_of::<Option<JsValue>>());
+        self.charge_gc_growth(size_of::<Option<JsValue>>() + size_of::<(CollectionKey, usize)>());
     }
 
     /// Charges extra GC pressure proportional to a variable-size byte allocation.
@@ -3121,6 +3477,12 @@ impl Heap {
     #[inline]
     fn alloc_string_raw(&mut self, js_str: JsString) -> StrId {
         self.charge_alloc::<JsString>(js_str.len());
+        self.place_string(js_str)
+    }
+
+    /// Stores `js_str` in a free or new string slot without charging it.
+    #[inline]
+    fn place_string(&mut self, js_str: JsString) -> StrId {
         if let Some(slot) = self.free_strings.pop() {
             self.strings[slot as usize] = Some(js_str);
             StrId(slot)
@@ -3129,6 +3491,11 @@ impl Heap {
             self.strings.push(Some(js_str));
             id
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_string_buffers(&self) -> usize {
+        self.shared_strings.len()
     }
 
     #[cfg(test)]
@@ -3255,7 +3622,9 @@ impl Heap {
         self.alloc_object_with_proto_value(prototype.map_or(JsValue::NULL, JsValue::from_obj_id))
     }
 
-    pub(crate) fn alloc_object_with_proto_value(&mut self, prototype: JsValue) -> ObjId {
+    /// Allocates a new object whose `[[Prototype]]` is `prototype`: `null` or an object-like
+    /// value, including an array, `Map`, `Set`, or function.
+    pub fn alloc_object_with_proto_value(&mut self, prototype: JsValue) -> ObjId {
         debug_assert!(prototype.is_null() || prototype.is_object_like());
         self.charge_alloc::<JsObject>(0);
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
@@ -3738,7 +4107,9 @@ impl Heap {
     /// Checks and charges additional dense elements before growing an array.
     #[inline]
     pub fn charge_array_growth(&mut self, count: usize) -> JsResult<()> {
-        self.charge_heap(count.saturating_mul(size_of::<JsValue>()));
+        let bytes = count.saturating_mul(size_of::<JsValue>());
+        self.charge_heap(bytes);
+        self.charge_gc_growth(bytes);
         self.check_execution()
     }
 
@@ -3773,17 +4144,73 @@ impl Heap {
         };
     }
 
+    /// Returns whether `Array.prototype.push` is still the intrinsic function, so
+    /// that `array.push(value)` on a plain array cannot run other code.
+    ///
+    /// A replaced, deleted, or redefined `push` makes the fast paths decline, so
+    /// that the call looks the property up like any other method call.
+    #[inline(always)]
+    pub fn array_push_is_intrinsic(&mut self) -> bool {
+        let proto = self.protos.array_proto;
+        if let Some(cached) = self.array_push_slot
+            && let obj = self.get_object(proto)
+            && obj.shape_id == cached.shape_id
+            && !obj.has_dict()
+        {
+            return self.array_push_value_matches(obj.get_slot(cached.slot as usize));
+        }
+        self.array_push_is_intrinsic_slow()
+    }
+
+    #[inline(always)]
+    fn array_push_value_matches(&self, value: JsValue) -> bool {
+        value.as_native_fn_id().is_some() && value.as_native_fn_id() == self.array_push_fn
+    }
+
+    /// Looks `push` up on `Array.prototype` after its shape changed, and caches the
+    /// slot when the property is a data property of a shape-mode object.
+    #[cold]
+    #[inline(never)]
+    fn array_push_is_intrinsic_slow(&mut self) -> bool {
+        let proto = self.protos.array_proto;
+        let key = self.well_known.push;
+        let Some((owner, attrs, value)) = self.lookup_prop_in_chain(proto, PropKey::Str(key))
+        else {
+            return false;
+        };
+        if owner != proto
+            || !matches!(attrs.kind, PropKind::Data { .. })
+            || !self.array_push_value_matches(value)
+        {
+            return false;
+        }
+        let obj = self.get_object(proto);
+        if !obj.has_dict()
+            && let Some(slot) = self.shapes.lookup_slot(obj.shape_id, key)
+        {
+            self.array_push_slot = Some(ArrayPushSlot {
+                shape_id: obj.shape_id,
+                slot,
+            });
+        }
+        true
+    }
+
     #[inline(always)]
     fn array_push_one_fast_inner<const CHECK_LIMITS: bool>(
         &mut self,
         id: ArrId,
         val: JsValue,
     ) -> Option<usize> {
+        if !self.array_push_is_intrinsic() {
+            return None;
+        }
         let idx = id.index();
-        let arr = self.arrays[idx].as_mut().expect("valid ArrId");
+        let arr = self.arrays[idx].as_ref().expect("valid ArrId");
         if arr.frozen || !arr.length_writable || arr.extra_props.is_some() {
             return None;
         }
+        let arr = self.arrays[idx].as_mut().expect("valid ArrId");
         arr.elements.push(val);
         let len = arr.elements.len();
         self.fast_arrays[idx] = FastArrayView {
@@ -3795,6 +4222,7 @@ impl Heap {
         } else {
             debug_assert!(self.execution.is_none());
         }
+        self.charge_gc_growth(size_of::<JsValue>());
         Some(len)
     }
 
@@ -4595,6 +5023,10 @@ impl Heap {
     ) -> Option<(ObjId, PropAttrs, JsValue)> {
         let mut cur = Some(obj_id);
         while let Some(oid) = cur {
+            if self.get_object(oid).has_exotic() && self.is_proxy_obj(oid) {
+                // A Proxy has no ordinary properties. Its traps decide.
+                return None;
+            }
             if self.string_wrapper_index(oid, key).is_some() {
                 return Some((oid, Self::string_index_attrs(), JsValue::UNDEFINED));
             }
@@ -5597,9 +6029,8 @@ impl Heap {
         if let Some(rare) = self.get_object_mut(obj_id).rare.as_deref_mut() {
             if let Some(dict) = &mut rare.dict
                 && dict.remove(&key).is_some()
-                && let Some(order) = &mut rare.dict_order
             {
-                order.retain(|&k| k != key);
+                rare.forget_dict_key(key);
             }
             if let Some(attrs) = &mut rare.attrs {
                 attrs.remove(&PropKey::Str(key));
@@ -5636,8 +6067,8 @@ impl Heap {
         if matches!(obj.exotic(), Some(ExoticObject::ModuleNamespace(_))) {
             return self.module_export_names(obj_id).to_vec();
         }
-        if let Some(order) = obj.rare().and_then(|r| r.dict_order.as_ref()) {
-            let mut keys = order.clone();
+        if let Some(order) = obj.rare().and_then(ObjectRareData::dict_keys_in_order) {
+            let mut keys = order.into_owned();
             self.sort_index_keys_first(&mut keys);
             return keys;
         }
@@ -5771,6 +6202,39 @@ impl Heap {
             }
             return None;
         }
+        if let Some(mid) = target.as_map_id() {
+            if let Some(extra) = self.get_map(mid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.get_map_mut(mid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
+        if let Some(sid) = target.as_set_id() {
+            if let Some(extra) = self.get_set(sid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.get_set_mut(sid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            if let Some(extra) = self.native_fn(nid).extra_props {
+                return Some(extra);
+            }
+            if create {
+                let id = self.alloc_object();
+                self.native_fn_mut(nid).extra_props = Some(id);
+                return Some(id);
+            }
+            return None;
+        }
         None
     }
 
@@ -5796,6 +6260,24 @@ impl Heap {
         if let Some(fid) = target.as_func_id() {
             return self
                 .get_closure(fid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        if let Some(mid) = target.as_map_id() {
+            return self
+                .get_map(mid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        if let Some(sid) = target.as_set_id() {
+            return self
+                .get_set(sid)
+                .extra_props
+                .is_none_or(|extra| self.get_object(extra).is_extensible());
+        }
+        if let Some(nid) = target.as_native_fn_id() {
+            return self
+                .native_fn(nid)
                 .extra_props
                 .is_none_or(|extra| self.get_object(extra).is_extensible());
         }
@@ -5976,7 +6458,20 @@ impl Heap {
 
     /// Allocates a new object carrying an [`ExoticObject`] payload.
     pub fn alloc_exotic_object(&mut self, proto: Option<ObjId>, exotic: ExoticObject) -> ObjId {
-        let id = self.alloc_object_with_proto(proto);
+        self.alloc_exotic_object_with_proto_value(
+            proto.map_or(JsValue::NULL, JsValue::from_obj_id),
+            exotic,
+        )
+    }
+
+    /// Allocates an exotic object whose `[[Prototype]]` is `proto`: `null` or an object-like
+    /// value, including an array, `Map`, `Set`, or function.
+    pub fn alloc_exotic_object_with_proto_value(
+        &mut self,
+        proto: JsValue,
+        exotic: ExoticObject,
+    ) -> ObjId {
+        let id = self.alloc_object_with_proto_value(proto);
         self.get_object_mut(id).set_exotic(exotic);
         self.sync_object_view(id);
         self.bump_proto_set_version();
@@ -6097,6 +6592,18 @@ impl Heap {
         self.init_closure_prototype(func_id)
     }
 
+    /// Returns the `[[Prototype]]` of an object that `new` creates with the closure
+    /// `func_id` as `new.target`: the value of its `prototype` property when that is an
+    /// Object, else `%Object.prototype%` (ECMA-262 GetPrototypeFromConstructor).
+    pub fn closure_instance_prototype(&mut self, func_id: FuncId) -> JsValue {
+        if let Some(value) = self.get_closure(func_id).prototype_value
+            && value.is_object_like()
+        {
+            return value;
+        }
+        JsValue::from_obj_id(self.closure_prototype(func_id))
+    }
+
     /// Returns the value of the `prototype` own property of a JS closure.
     pub(crate) fn closure_prototype_value(&mut self, func_id: FuncId) -> JsValue {
         if let Some(value) = self.get_closure(func_id).prototype_value {
@@ -6113,10 +6620,16 @@ impl Heap {
             closure.prototype = Some(proto);
             closure.prototype_value = None;
         } else {
-            // Objects can only inherit from ordinary objects, so `new` uses
-            // `%Object.prototype%` for any other value.
+            // `prototype` holds `%Object.prototype%` for a value that is not an ordinary
+            // object. `new` reads the value through `closure_instance_prototype`, which
+            // keeps an array, `Map`, `Set`, or function and ignores a primitive.
             closure.prototype = Some(object_proto);
             closure.prototype_value = Some(value);
+            if value.is_object_like() {
+                // `new` now uses an array, `Map`, `Set`, or function as the prototype,
+                // which caches that expect `closure.prototype` do not see.
+                self.bump_proto_set_version();
+            }
         }
     }
 
@@ -6197,7 +6710,6 @@ impl Heap {
                 + self.temp_roots.len()
                 + root_upvalues.len()
                 + self.global_lexicals.len()
-                + self.eval_bindings.len()
                 + 20,
         );
         worklist.extend_from_slice(roots);
@@ -6216,12 +6728,11 @@ impl Heap {
             }
         }
         worklist.extend(self.global_lexicals.values().map(|binding| binding.value));
-        worklist.extend(self.eval_bindings.values().copied());
         for sym in &self.symbols {
             if let Some(desc) = sym.description
                 && self.strings[desc.index()]
                     .as_ref()
-                    .is_some_and(|s| !s.is_interned())
+                    .is_some_and(|s| !s.is_interned() || s.is_weak_interned())
             {
                 marked.strs.insert(desc.0);
             }
@@ -6338,6 +6849,9 @@ impl Heap {
 
         for mt in &self.microtasks {
             mt.for_each_value(|v| worklist.push(v));
+        }
+        for import in &self.dynamic_imports {
+            worklist.push(JsValue::from_obj_id(import.promise));
         }
 
         loop {
@@ -6507,7 +7021,9 @@ impl Heap {
                                     ExoticObject::TypedArray(ta) => {
                                         worklist.push(JsValue::from_obj_id(ta.buffer));
                                     }
-                                    ExoticObject::Date(_) | ExoticObject::Temporal(_) => {}
+                                    ExoticObject::Date(_)
+                                    | ExoticObject::Temporal(_)
+                                    | ExoticObject::RawJson => {}
                                     ExoticObject::MappedArguments(state) => {
                                         for &uv in state.cells.iter().flatten() {
                                             if marked.upvals.insert(uv.0)
@@ -6683,6 +7199,10 @@ impl Heap {
 
         let mut freed = 0usize;
 
+        let sweep_weak =
+            self.weak_intern_sweep && (self.weak_interned > 0 || self.shapes.has_collectible());
+        let mut used_shapes: Vec<u32> = Vec::new();
+        let mut seen_shapes = IdSet::default();
         for (i, slot) in self.objects.iter_mut().enumerate() {
             if slot.is_some() && !marked.objs.contains(&(i as u32)) {
                 if let Some(obj) = slot.take()
@@ -6693,6 +7213,11 @@ impl Heap {
                 self.fast_objects[i] = FastObjectView::default();
                 self.free_objects.push(i as u32);
                 freed += 1;
+            } else if sweep_weak
+                && let Some(obj) = slot
+                && seen_shapes.insert(obj.shape_id)
+            {
+                used_shapes.push(obj.shape_id);
             }
         }
         for (i, slot) in self.arrays.iter_mut().enumerate() {
@@ -6739,17 +7264,31 @@ impl Heap {
                 freed += 1;
             }
         }
+        if sweep_weak {
+            // A live shape keeps its keys alive; a shape that no live object uses is freed.
+            let strs = &mut marked.strs;
+            self.shapes.collect(&used_shapes, |key| {
+                strs.insert(key.0);
+            });
+        }
         self.string_arena.flush_current();
         let mut had_arena_frees = false;
         for (i, slot) in self.strings.iter_mut().enumerate() {
             if let Some(s) = slot
-                && !s.is_interned()
+                && (!s.is_interned() || (sweep_weak && s.is_weak_interned()))
                 && !marked.strs.contains(&(i as u32))
             {
+                if s.is_interned() {
+                    self.intern_map.remove(s.as_str());
+                    self.weak_interned -= 1;
+                    self.shapes.clear_weak_key(StrId(i as u32));
+                }
                 if s.is_arena() {
                     self.string_arena
                         .release_string_flushed(s.chunk_id(), s.len());
                     had_arena_frees = true;
+                } else if s.is_shared() {
+                    self.shared_strings.release(s.shared_id());
                 }
                 *slot = None;
                 if !self.unpaired_strings.is_empty() {
@@ -6763,6 +7302,7 @@ impl Heap {
             self.string_arena.reclaim_and_compact(&mut self.strings);
         }
         self.regexp_input_cache.invalidate_dead(&self.strings);
+        self.utf16_index.retain_live(&self.strings);
         for (i, slot) in self.bigints.iter_mut().enumerate() {
             if slot.is_some() && !marked.bigints.contains(&(i as u32)) {
                 *slot = None;
@@ -6772,23 +7312,117 @@ impl Heap {
         }
 
         self.alloc_since_gc = 0;
+        self.gc_growth_bytes = 0;
+        self.gc_threshold = self.gc_threshold_base.saturating_add(
+            self.live_gc_units(&marked)
+                .saturating_sub(GC_PACING_FREE_UNITS),
+        );
         self.gc_collections += 1;
         self.bump_proto_set_version();
         freed
+    }
+
+    /// Estimates the size of the surviving heap in the units that allocation
+    /// charges: one per live cell plus one per [`GC_BYTES_PER_UNIT`] bytes of
+    /// variable-size data.
+    fn live_gc_units(&self, marked: &GcMarkSets) -> usize {
+        let cells = marked.objs.len()
+            + marked.arrs.len()
+            + marked.funcs.len()
+            + marked.upvals.len()
+            + marked.maps.len()
+            + marked.sets.len()
+            + marked.errs.len()
+            + marked.strs.len()
+            + marked.bigints.len();
+        let mut bytes = 0usize;
+        for i in marked.arrs.iter() {
+            if let Some(arr) = &self.arrays[i as usize] {
+                bytes += arr.elements.len() * size_of::<JsValue>();
+            }
+        }
+        for i in marked.maps.iter() {
+            if let Some(map) = &self.maps[i as usize] {
+                bytes += map.entries.len()
+                    * (size_of::<Option<(JsValue, JsValue)>>()
+                        + size_of::<(CollectionKey, usize)>());
+            }
+        }
+        for i in marked.sets.iter() {
+            if let Some(set) = &self.sets[i as usize] {
+                bytes += set.entries.len()
+                    * (size_of::<Option<JsValue>>() + size_of::<(CollectionKey, usize)>());
+            }
+        }
+        for i in marked.strs.iter() {
+            if let Some(Some(s)) = self.strings.get(i as usize) {
+                bytes += s.len();
+            }
+        }
+        cells.saturating_add(bytes / GC_BYTES_PER_UNIT)
+    }
+}
+
+/// A set of slot indices stored as a bit vector, sized by the largest index.
+#[derive(Default)]
+struct IdSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl IdSet {
+    /// Adds `id`; returns `false` if it was already present.
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let word = (id >> 6) as usize;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let bit = 1u64 << (id & 63);
+        let present = self.words[word] & bit != 0;
+        self.words[word] |= bit;
+        self.len += usize::from(!present);
+        !present
+    }
+
+    #[inline]
+    fn contains(&self, id: &u32) -> bool {
+        self.words
+            .get((*id >> 6) as usize)
+            .is_some_and(|word| word & (1u64 << (*id & 63)) != 0)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.words.iter().enumerate().flat_map(|(i, &word)| {
+            let mut rest = word;
+            core::iter::from_fn(move || {
+                if rest == 0 {
+                    return None;
+                }
+                let bit = rest.trailing_zeros();
+                rest &= rest - 1;
+                Some((i as u32) << 6 | bit)
+            })
+        })
     }
 }
 
 #[derive(Default)]
 struct GcMarkSets {
-    objs: FxHashSet<u32>,
-    arrs: FxHashSet<u32>,
-    funcs: FxHashSet<u32>,
-    upvals: FxHashSet<u32>,
-    maps: FxHashSet<u32>,
-    sets: FxHashSet<u32>,
-    errs: FxHashSet<u32>,
-    strs: FxHashSet<u32>,
-    bigints: FxHashSet<u32>,
+    objs: IdSet,
+    arrs: IdSet,
+    funcs: IdSet,
+    upvals: IdSet,
+    maps: IdSet,
+    sets: IdSet,
+    errs: IdSet,
+    strs: IdSet,
+    bigints: IdSet,
 }
 
 impl GcMarkSets {

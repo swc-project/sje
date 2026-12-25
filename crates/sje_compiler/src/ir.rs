@@ -65,6 +65,22 @@ pub const METHOD_KIND_GET: u16 = 1;
 /// `DefineMethod` kind: a setter.
 pub const METHOD_KIND_SET: u16 = 2;
 
+/// `NewDecoratorContext` kind: a class decorator.
+pub const DECORATOR_KIND_CLASS: u16 = 0;
+/// `NewDecoratorContext` kind: a method decorator.
+pub const DECORATOR_KIND_METHOD: u16 = 1;
+/// `NewDecoratorContext` kind: a getter decorator.
+pub const DECORATOR_KIND_GETTER: u16 = 2;
+/// `NewDecoratorContext` kind: a setter decorator.
+pub const DECORATOR_KIND_SETTER: u16 = 3;
+/// `NewDecoratorContext` kind: a field decorator.
+pub const DECORATOR_KIND_FIELD: u16 = 4;
+/// `NewDecoratorContext` kind: an `accessor` field decorator.
+pub const DECORATOR_KIND_ACCESSOR: u16 = 5;
+/// `NewDecoratorContext` flag: the decorated element is static. It combines with the kind
+/// by bitwise or.
+pub const DECORATOR_FLAG_STATIC: u16 = 0x100;
+
 /// Register-based bytecode instruction.
 ///
 /// Discriminants match `.sjec` wire opcodes (`0..=121`, `180..=181`, `190..=195`, and `200`)
@@ -136,6 +152,14 @@ pub enum Instr {
         dst: u16,
         name: u32,
     } = 181,
+    /// Evaluates the declaration of the global lexical binding `name` (`let`, `const`, or
+    /// `class` in a script): stores `src` in the binding and so ends its temporal dead zone.
+    /// An assignment to the binding uses `SetGlobal`, which throws a `ReferenceError` while
+    /// the binding is uninitialized.
+    InitGlobal {
+        name: u32,
+        src: u16,
+    } = 182,
     GetUpval {
         dst: u16,
         idx: u16,
@@ -620,6 +644,31 @@ pub enum Instr {
     ThrowTypeError {
         msg: u32,
     } = 96,
+    /// Writes to `dst` the context object that a decorator receives (TC39 decorators):
+    /// `kind` is a `DECORATOR_KIND_*` constant, optionally combined with
+    /// `DECORATOR_FLAG_STATIC`. `name` holds the class name or the property key of the
+    /// element, and `inits` an array that `context.addInitializer` appends to.
+    NewDecoratorContext {
+        dst: u16,
+        name: u16,
+        inits: u16,
+        kind: u16,
+    } = 231,
+    /// Ends the decorator invocation that created the context in `ctx`
+    /// (`NewDecoratorContext`). Afterwards `context.addInitializer` throws a `TypeError`.
+    CloseDecoratorContext {
+        ctx: u16,
+    } = 233,
+    /// Calls each function in the array `list` with the `this` value in `this_reg`. When
+    /// `chain` is not zero, each call receives `val`, and `val` takes the result of each
+    /// call (the initializers that field decorators return). Otherwise the calls have no
+    /// arguments and `val` stays unchanged (the initializers that `addInitializer` adds).
+    RunInitializers {
+        list: u16,
+        this_reg: u16,
+        val: u16,
+        chain: u16,
+    } = 232,
 
     // Closures, calls & exceptions
     MakeClosure {
@@ -643,7 +692,10 @@ pub enum Instr {
     /// when `callee` is the realm's `%eval%` intrinsic, and a plain call otherwise.
     ///
     /// `ctx` is an index into `CompiledModule::strings` holding the static context of the
-    /// call site, encoded by [`DirectEvalContext::encode`].
+    /// call site, encoded by [`DirectEvalContext::encode`]. When the context lists bindings
+    /// ([`DirectEvalContext::bindings`]), the first of the `argc` arguments is an environment
+    /// closure whose upvalues are the cells of these bindings, and the arguments of the call
+    /// follow it.
     DirectEval {
         dst: u16,
         callee: u16,
@@ -834,6 +886,9 @@ pub struct FunctionProto {
     /// literal. A method is not a constructor, and only a generator method has a
     /// `prototype` property.
     pub is_method: bool,
+    /// Whether this function is the constructor of a class, written or implicit. A call
+    /// without `new` throws a `TypeError` before the body runs.
+    pub is_class_constructor: bool,
     /// Whether this function references the `arguments` object.
     pub uses_arguments: bool,
     /// Whether the arguments object of this function is a mapped arguments object
@@ -859,8 +914,26 @@ pub struct FunctionProto {
     pub handlers: Vec<ExceptionHandler>,
     /// Return cleanup handler table for generator `.return()` unwinding.
     pub return_handlers: Vec<ReturnHandler>,
+    /// Byte range of the source text of this function in [`CompiledModule::source`], for
+    /// `Function.prototype.toString`. An empty range means that the function has no source
+    /// text, which is the case for the top-level code and for compiler-generated functions.
+    pub source: SourceRange,
     /// Flat instruction stream.
     pub code: Vec<Instr>,
+}
+
+/// Half-open byte range into [`CompiledModule::source`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl SourceRange {
+    /// Returns whether the range holds no source text.
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
 }
 
 /// Static ES module dependency specifier (`import`, `export ... from`, `export * from`).
@@ -949,6 +1022,10 @@ impl ModuleRecord {
 /// codegen, or `.sjec` serialization.
 #[derive(Clone, Debug)]
 pub struct CompiledModule {
+    /// Source text of the module. The [`FunctionProto::source`] ranges index into it. It is
+    /// empty when the module keeps no source text, for example for TypeScript modules, whose
+    /// source differs from the code that runs.
+    pub source: String,
     /// Interned string table referenced by string indices in constants and instructions.
     pub strings: Vec<String>,
     /// Constant pool referenced by `LoadConst`.
@@ -971,11 +1048,8 @@ pub struct GlobalDeclarations {
     /// Whether the code is eval code. Its `var` and function bindings are then deletable,
     /// and it declares no global lexical bindings.
     pub eval: bool,
-    /// Whether the code is eval code from a direct eval call whose variable environment is a
-    /// function's ([`DirectEvalContext::function_var_env`]).
-    pub in_function: bool,
     /// Names of the top-level `let`, `const`, and `class` declarations, with `true` for
-    /// `const`. Eval code lists them only when it contains a direct eval call.
+    /// `const`. Eval code has none: it keeps its lexical bindings in its own environment.
     pub lexical: Vec<(String, bool)>,
     /// Names of the top-level function declarations.
     pub functions: Vec<String>,
@@ -989,11 +1063,7 @@ pub struct GlobalDeclarations {
 impl GlobalDeclarations {
     /// Encodes the declarations as a string for `Instr::DeclareGlobals::decls`.
     pub fn encode(&self) -> String {
-        let mut out = String::from(match (self.eval, self.in_function) {
-            (false, _) => "s",
-            (true, false) => "e",
-            (true, true) => "f",
-        });
+        let mut out = String::from(if self.eval { "e" } else { "s" });
         let mut push = |kind: char, name: &str| {
             // An identifier never contains a space.
             out.push(' ');
@@ -1020,8 +1090,7 @@ impl GlobalDeclarations {
         let mut parts = encoded.split(' ');
         let flags = parts.next();
         let mut decls = Self {
-            eval: matches!(flags, Some("e" | "f")),
-            in_function: flags == Some("f"),
+            eval: flags == Some("e"),
             ..Self::default()
         };
         for part in parts {
@@ -1068,12 +1137,94 @@ pub struct DirectEvalContext {
     /// environment of the call (ECMA-262 EvalDeclarationInstantiation step 3). Non-strict eval
     /// code must not declare any of these names with `var` or a function declaration.
     pub lexical_names: Vec<String>,
+    /// The bindings that the eval code can see around the call, from the outermost to the
+    /// innermost environment. The upvalues of the environment closure in the call are the
+    /// cells of these bindings, in this order.
+    pub bindings: Vec<EvalBinding>,
+}
+
+/// A binding around a direct eval call that the eval code can access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalBinding {
+    pub name: String,
+    pub kind: EvalBindingKind,
+    /// Nesting level of the function that declares the binding, from 1 for the outermost
+    /// function. A binding of a function hides the variables that eval code declared in an
+    /// outer function.
+    pub level: u32,
+    /// Whether the binding is in the variable environment of the function that contains the
+    /// call. A `var` or function declaration in the eval code then reuses the binding.
+    pub own: bool,
+    /// Whether the binding is a parameter of a function with parameter expressions. The body
+    /// of such a function has a separate variable environment, so the variable object of the
+    /// function hides the parameter, and the binding is not `own`.
+    pub param: bool,
+    /// The names under which a module exports the binding. Eval code that assigns to the
+    /// binding updates them, like the code of the module does.
+    pub exports: Vec<String>,
+}
+
+/// How eval code can use an [`EvalBinding`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalBindingKind {
+    Mutable,
+    Const,
+    /// The immutable binding of the name of a function expression.
+    FunctionName,
+    /// The object that holds the variables that direct eval code declared in a function. Its
+    /// cell holds an object without prototype, and the name is not an identifier.
+    VarObject,
+}
+
+impl EvalBindingKind {
+    fn to_char(self) -> char {
+        match self {
+            Self::Mutable => 'm',
+            Self::Const => 'c',
+            Self::FunctionName => 'n',
+            Self::VarObject => 'o',
+        }
+    }
+
+    fn from_char(c: char) -> Option<Self> {
+        Some(match c {
+            'm' => Self::Mutable,
+            'c' => Self::Const,
+            'n' => Self::FunctionName,
+            'o' => Self::VarObject,
+            _ => return None,
+        })
+    }
 }
 
 impl DirectEvalContext {
     const STRICT: u8 = 1;
     const IN_CLASS_FIELD_INITIALIZER: u8 = 2;
     const FUNCTION_VAR_ENV: u8 = 4;
+    /// Prefix of a binding in the encoded context. An identifier does not start with it.
+    const BINDING_PREFIX: char = '@';
+    /// Separates the export names from the name of a binding. An identifier does not contain
+    /// it.
+    const EXPORT_SEPARATOR: char = '~';
+
+    /// Appends the export name `name` to `out` without the characters that separate the
+    /// parts of the context.
+    fn escape_export(name: &str, out: &mut String) {
+        for ch in name.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                ' ' => out.push_str("%20"),
+                '~' => out.push_str("%7E"),
+                _ => out.push(ch),
+            }
+        }
+    }
+
+    fn unescape_export(name: &str) -> String {
+        name.replace("%20", " ")
+            .replace("%7E", "~")
+            .replace("%25", "%")
+    }
 
     /// Encodes the context as a string for `Instr::DirectEval::ctx`.
     pub fn encode(&self) -> String {
@@ -1093,6 +1244,23 @@ impl DirectEvalContext {
             out.push(' ');
             out.push_str(name);
         }
+        for binding in &self.bindings {
+            out.push(' ');
+            out.push(Self::BINDING_PREFIX);
+            out.push(binding.kind.to_char());
+            out.push(match (binding.own, binding.param) {
+                (true, _) => 'o',
+                (false, true) => 'p',
+                (false, false) => '-',
+            });
+            out.push_str(&binding.level.to_string());
+            out.push(':');
+            out.push_str(&binding.name);
+            for export in &binding.exports {
+                out.push(Self::EXPORT_SEPARATOR);
+                Self::escape_export(export, &mut out);
+            }
+        }
         out
     }
 
@@ -1103,11 +1271,38 @@ impl DirectEvalContext {
             .next()
             .and_then(|f| f.bytes().next())
             .map_or(0, |b| b.wrapping_sub(b'0'));
+        let mut lexical_names = Vec::new();
+        let mut bindings = Vec::new();
+        for part in parts {
+            match part.strip_prefix(Self::BINDING_PREFIX) {
+                Some(binding) => bindings.extend(Self::decode_binding(binding)),
+                None => lexical_names.push(part.to_owned()),
+            }
+        }
         Self {
             strict: flags & Self::STRICT != 0,
             in_class_field_initializer: flags & Self::IN_CLASS_FIELD_INITIALIZER != 0,
             function_var_env: flags & Self::FUNCTION_VAR_ENV != 0,
-            lexical_names: parts.map(str::to_owned).collect(),
+            lexical_names,
+            bindings,
         }
+    }
+
+    fn decode_binding(encoded: &str) -> Option<EvalBinding> {
+        let mut chars = encoded.chars();
+        let kind = EvalBindingKind::from_char(chars.next()?)?;
+        let owner = chars.next()?;
+        let (level, rest) = chars.as_str().split_once(':')?;
+        let mut parts = rest.split(Self::EXPORT_SEPARATOR);
+        let name = parts.next()?;
+        let exports = parts.map(Self::unescape_export).collect();
+        Some(EvalBinding {
+            name: name.to_owned(),
+            kind,
+            level: level.parse().ok()?,
+            own: owner == 'o',
+            param: owner == 'p',
+            exports,
+        })
     }
 }

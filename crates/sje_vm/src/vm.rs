@@ -1,21 +1,26 @@
 //! Register-based bytecode VM with flat register stack and monomorphic inline caches.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     hint::cold_path,
+    ops::Range,
 };
 
 use sje_compiler::{
-    CompiledModule, ConstValue, DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET,
-    FunctionProto, GlobalDeclarations, Instr, METHOD_KIND_GET, METHOD_KIND_SET,
-    compile_direct_eval_source, compile_module_source, compile_source,
+    CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_ACCESSOR,
+    DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER, DECORATOR_KIND_METHOD, DECORATOR_KIND_SETTER,
+    DirectEvalContext, FN_NAME_PREFIX_GET, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations,
+    Instr, METHOD_KIND_GET, METHOD_KIND_SET, compile_direct_eval_source, compile_module_source,
+    compile_source,
 };
 use sje_runtime::{
-    AsyncGenRequest, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
+    AsyncGenRequest, DynamicImport, ExoticObject, FnNameSlot, GeneratorResumeKind, GeneratorState,
     GeneratorStatus, GlobalDeclarationNames, Heap, IC_UNINITIALIZED, JsClosure, JsError, JsInvoker,
-    JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction,
-    PromiseStatus, PropKey, PropKind, ShapeIc, UpvalueId,
+    JsObject, JsResult, MethodKind, ModuleBinding, NativeFn, PrivateSlot, PromiseReaction, PropKey,
+    PropKind, ShapeIc, UpvalueId,
     arguments::ArgumentsCallee,
+    decorators::DecoratorKind,
     from_usize_len,
     promise_iter::{error_to_js_value, invoke_promise_resolver, make_iter_result},
 };
@@ -309,6 +314,11 @@ impl PureCtorFastPath {
     #[cold]
     #[inline(never)]
     pub fn prepare_cache_slow(&mut self, heap: &mut Heap, fid: FuncId) -> Option<(ObjId, u32)> {
+        if heap.get_closure(fid).prototype_value.is_some() {
+            // The instances inherit from an array, `Map`, `Set`, or function, or from
+            // `%Object.prototype%` for another value. The cache holds an `ObjId`.
+            return None;
+        }
         let proto_obj = heap.closure_prototype(fid);
         let keys = &self.keys[..self.field_count as usize];
         if !heap.proto_chain_allows_fast_define(proto_obj, keys) {
@@ -446,7 +456,154 @@ pub struct PreparedModule {
     pub(crate) pure_ctors_initialized: bool,
     pub(crate) packed_code: Vec<Vec<PackedInstr>>,
     pub(crate) global_cache: Vec<GlobalCacheEntry>,
+    /// For each function, the [`Heap::globals_version`] at which the global binding of its
+    /// name last held the function, which a `CallKnown` call of the function relies on.
+    pub(crate) known_guard: Vec<Cell<u64>>,
     pub(crate) template_cache: Vec<JsValue>,
+    /// The indices of [`Self::pure_ctors`] that no function uses, because released eval code
+    /// held the function.
+    free_pure_ctors: Vec<u16>,
+}
+
+/// Unused index ranges of one prepared table, in ascending order and never adjacent.
+#[derive(Default)]
+struct FreeRanges(Vec<Range<usize>>);
+
+impl FreeRanges {
+    /// Returns the start of `len` unused entries: the first free range that fits, or the end
+    /// of the table of `table_len` entries. The caller must append when the start is the end.
+    fn alloc(&mut self, len: usize, table_len: usize) -> usize {
+        if len == 0 {
+            return table_len;
+        }
+        let Some(idx) = self.0.iter().position(|range| range.len() >= len) else {
+            return table_len;
+        };
+        let start = self.0[idx].start;
+        self.0[idx].start += len;
+        if self.0[idx].is_empty() {
+            self.0.remove(idx);
+        }
+        start
+    }
+
+    /// Adds the unused entries `range`, and joins them with the neighboring free ranges.
+    fn add(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let first = self.0.partition_point(|free| free.end < range.start);
+        let mut joined = range;
+        let mut last = first;
+        while last < self.0.len() && self.0[last].start <= joined.end {
+            joined.start = joined.start.min(self.0[last].start);
+            joined.end = joined.end.max(self.0[last].end);
+            last += 1;
+        }
+        self.0.splice(first..last, [joined]);
+    }
+
+    /// Removes the free range that ends the table of `table_len` entries and returns the new
+    /// length of the table.
+    fn trim(&mut self, table_len: usize) -> usize {
+        match self.0.last() {
+            Some(last) if last.end == table_len => {
+                let start = last.start;
+                self.0.pop();
+                start
+            }
+            _ => table_len,
+        }
+    }
+}
+
+/// The unused ranges of the tables of [`PreparedModule`] that released eval code left.
+#[derive(Default)]
+struct EvalFree {
+    funcs: FreeRanges,
+    strs: FreeRanges,
+    consts: FreeRanges,
+    sites: FreeRanges,
+    source: FreeRanges,
+}
+
+/// The ranges that one module of run-time `eval` or `Function` code uses in the tables of
+/// [`PreparedModule`].
+struct EvalCode {
+    funcs: Range<usize>,
+    strs: Range<usize>,
+    consts: Range<usize>,
+    sites: Range<usize>,
+    source: Range<usize>,
+}
+
+/// The start of a module in each table of [`PreparedModule`].
+#[derive(Clone, Copy)]
+struct Placement {
+    funcs: usize,
+    strs: usize,
+    consts: usize,
+    sites: usize,
+    source: usize,
+}
+
+/// Writes `items` into `table` from index `start`. The entries below the end of the table are
+/// replaced, and the rest is appended.
+fn place<T>(table: &mut Vec<T>, start: usize, items: impl IntoIterator<Item = T>) {
+    for (idx, item) in (start..).zip(items) {
+        if idx < table.len() {
+            table[idx] = item;
+        } else {
+            table.push(item);
+        }
+    }
+}
+
+/// Returns whether the functions of `module` keep source text when the text of `module` is
+/// placed at the byte offset `start`. The ranges of a function are `u32` byte offsets, so the
+/// functions lose their source ranges when the text would grow past `u32::MAX` bytes.
+fn keeps_source(module: &CompiledModule, start: usize) -> bool {
+    module.functions.iter().any(|f| !f.source.is_empty())
+        && u32::try_from(start)
+            .ok()
+            .zip(u32::try_from(module.source.len()).ok())
+            .is_some_and(|(start, len)| start.checked_add(len).is_some())
+}
+
+/// The approximate bytes of tables that one function of run-time compiled code adds besides
+/// its instructions.
+const EVAL_FUNCTION_BYTES: usize = 512;
+
+/// How many bytes of run-time compiled code count as one byte of heap allocation for the
+/// collection trigger. The code stays until a collection, so an eval loop must not wait for
+/// as many bytes as a loop that allocates objects.
+const EVAL_CODE_GC_WEIGHT: usize = 8;
+
+/// Returns the empty function that replaces the function of released run-time compiled code.
+fn released_function_proto() -> FunctionProto {
+    FunctionProto {
+        name_str: 0,
+        arity: 0,
+        length: 0,
+        has_rest: false,
+        is_arrow: false,
+        is_generator: false,
+        is_async: false,
+        is_method: false,
+        is_class_constructor: false,
+        uses_arguments: false,
+        mapped_arguments: false,
+        strict: false,
+        num_regs: 0,
+        num_local_cells: 0,
+        captured_params: Vec::new(),
+        upvalues: Vec::new(),
+        ic_count: 0,
+        handlers: Vec::new(),
+        return_handlers: Vec::new(),
+        source: Default::default(),
+        code: Vec::new(),
+    }
 }
 
 fn intern_utf16_literal(heap: &mut Heap, encoded: &str) -> JsValue {
@@ -584,8 +741,38 @@ impl PreparedModule {
             pure_ctors_initialized: false,
             packed_code,
             global_cache,
+            known_guard: vec![Cell::new(0); funcs_len],
             template_cache,
+            free_pure_ctors: Vec::new(),
         }
+    }
+
+    /// Returns whether the global binding of the name of the top-level function `proto_id`
+    /// still holds that function, so that a `CallKnown` call of it runs the function that a
+    /// call by name runs.
+    #[inline(always)]
+    pub fn known_function_bound(&self, heap: &Heap, proto_id: u32) -> bool {
+        self.known_guard[proto_id as usize].get() == heap.globals_version
+            || self.verify_known_function(heap, proto_id)
+    }
+
+    /// Returns the base pointer of the per-function guard versions that
+    /// [`Self::known_function_bound`] compares with [`Heap::globals_version`]. Native code
+    /// reads it to skip the binding check while no global binding changed. The pointer
+    /// changes when [`Vm::append_module`] adds functions.
+    pub fn known_guard_ptr(&self) -> *const u64 {
+        self.known_guard.as_ptr().cast()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_known_function(&self, heap: &Heap, proto_id: u32) -> bool {
+        let name = self.module.functions[proto_id as usize].name_str;
+        let bound = heap.global_holds_function(self.str_ids[name as usize], proto_id);
+        if bound {
+            self.known_guard[proto_id as usize].set(heap.globals_version);
+        }
+        bound
     }
 
     /// Populates [`Self::pure_ctors`] and [`Self::pure_ctor_indices`]
@@ -595,23 +782,84 @@ impl PreparedModule {
             return;
         }
         self.pure_ctors_initialized = true;
-        self.analyze_pure_ctors_from(0, proto_key);
+        self.analyze_pure_ctors_in(0..self.module.functions.len(), proto_key);
     }
 
-    fn analyze_pure_ctors_from(&mut self, start_idx: usize, proto_key: StrId) {
-        for idx in start_idx..self.module.functions.len() {
-            if self.pure_ctors.len() >= NO_PURE_CTOR as usize {
+    fn analyze_pure_ctors_in(&mut self, funcs: Range<usize>, proto_key: StrId) {
+        for idx in funcs {
+            let proto = &self.module.functions[idx];
+            if self.free_pure_ctors.is_empty() && self.pure_ctors.len() >= NO_PURE_CTOR as usize {
                 break;
             }
-            let proto = &self.module.functions[idx];
             if let Some(fast) =
                 PureCtorFastPath::analyze(proto, &self.str_ids, &self.consts, proto_key)
             {
-                let ctor_idx = self.pure_ctors.len() as u16;
-                self.pure_ctors.push(fast);
+                let ctor_idx = match self.free_pure_ctors.pop() {
+                    Some(free) => {
+                        self.pure_ctors[free as usize] = fast;
+                        free
+                    }
+                    None => {
+                        self.pure_ctors.push(fast);
+                        (self.pure_ctors.len() - 1) as u16
+                    }
+                };
                 self.pure_ctor_indices[idx] = ctor_idx;
             }
         }
+    }
+
+    /// Clears the functions, strings, constants, template sites and source text of the eval
+    /// code `code`, which nothing references. The entries stay in the tables as empty
+    /// entries until the caller removes or reuses them.
+    fn clear_eval_code(&mut self, code: &EvalCode) {
+        for idx in code.funcs.clone() {
+            self.module.functions[idx] = released_function_proto();
+            self.packed_code[idx] = Vec::new();
+            self.ics[idx] = Vec::new();
+            self.vm_ics[idx] = Vec::new();
+            let ctor_idx = core::mem::replace(&mut self.pure_ctor_indices[idx], NO_PURE_CTOR);
+            if ctor_idx != NO_PURE_CTOR {
+                self.free_pure_ctors.push(ctor_idx);
+            }
+        }
+        for idx in code.strs.clone() {
+            self.module.strings[idx] = String::new();
+        }
+        self.consts[code.consts.clone()].fill(JsValue::UNDEFINED);
+        for site in &mut self.module.template_sites[code.sites.clone()] {
+            *site = (Vec::new(), Vec::new());
+        }
+        self.template_cache[code.sites.clone()].fill(JsValue::EMPTY);
+        // Spaces keep the text valid UTF-8 for the next code that reuses the range.
+        let blank = " ".repeat(code.source.len());
+        self.module
+            .source
+            .replace_range(code.source.clone(), &blank);
+    }
+
+    /// Removes the free ranges at the end of the tables.
+    fn trim_free_tables(&mut self, free: &mut EvalFree) {
+        let len = free.funcs.trim(self.module.functions.len());
+        self.module.functions.truncate(len);
+        self.packed_code.truncate(len);
+        self.ics.truncate(len);
+        self.vm_ics.truncate(len);
+        self.func_meta.truncate(len);
+        self.pure_ctor_indices.truncate(len);
+        self.known_guard.truncate(len);
+        let len = free.strs.trim(self.str_ids.len());
+        self.str_ids.truncate(len);
+        self.module.strings.truncate(len);
+        self.global_cache.truncate(len);
+        let len = free.consts.trim(self.consts.len());
+        self.consts.truncate(len);
+        self.module.constants.truncate(len);
+        let len = free.sites.trim(self.module.template_sites.len());
+        self.module.template_sites.truncate(len);
+        self.template_cache.truncate(len);
+        let len = free.source.trim(self.module.source.len());
+        self.module.source.truncate(len);
     }
 }
 
@@ -990,8 +1238,35 @@ enum ModuleEvalState {
     Evaluating {
         eval_fn: JsValue,
     },
+    /// A module whose body runs or waits for a dependency, because it has a top-level
+    /// `await` or an asynchronous dependency (ECMA-262 status evaluating-async). It has an
+    /// entry in `Vm::async_modules`.
+    EvaluatingAsync {
+        eval_fn: JsValue,
+    },
     Evaluated,
     Failed(JsError),
+}
+
+/// A dynamic `import()` that waits for modules that are evaluating asynchronously before
+/// it fulfills its promise.
+struct ImportWait {
+    promise: ObjId,
+    /// The namespace object that fulfills the promise.
+    namespace: ObjId,
+    /// The keys of the modules that are not evaluated yet.
+    awaiting: Vec<String>,
+}
+
+/// The asynchronous evaluation of a module (ECMA-262 [[AsyncEvaluation]],
+/// [[PendingAsyncDependencies]], and [[AsyncParentModules]]).
+struct AsyncModule {
+    /// Orders the modules in the order in which their asynchronous evaluation started.
+    order: u64,
+    /// The number of dependencies that are not evaluated yet.
+    pending: usize,
+    /// The modules that wait for this module.
+    parents: Vec<String>,
 }
 
 /// High-performance register bytecode virtual machine.
@@ -1017,6 +1292,12 @@ pub struct Vm {
     /// evaluation of the cycle (ECMA-262 [[CycleRoot]]). The cycle is complete when that
     /// module is evaluated.
     cycle_roots: HashMap<String, String>,
+    /// The modules that have a top-level `await` or an asynchronous dependency and are not
+    /// evaluated yet.
+    async_modules: HashMap<String, AsyncModule>,
+    /// The number of modules that started asynchronous evaluation.
+    async_order: u64,
+    import_waits: Vec<ImportWait>,
     module_meta: HashMap<String, ObjId>,
     virtual_modules: MemoryLoader,
     module_loader: Box<dyn ModuleLoader>,
@@ -1026,10 +1307,20 @@ pub struct Vm {
     module_records: ModuleRecords,
     /// The number of interpreter loops that are active on the host stack.
     native_depth: u32,
+    /// The number of native frames that are active on the host stack outside an interpreter
+    /// loop: compiled native code, and builtins that the host called directly. Their frames
+    /// hold computed property keys in Rust locals, as an interpreter loop does, but they are
+    /// not counted in `native_depth`.
+    native_hosts: u32,
     /// The host stack position where the outermost active interpreter loop started.
     native_stack_base: usize,
     /// The number of host stack bytes that nested interpreter loops may use.
     native_stack_limit: usize,
+    /// The code that `eval`, indirect eval and `Function` appended to [`Self::prepared`] and
+    /// that is not released yet, in ascending order of its first function.
+    eval_code: Vec<EvalCode>,
+    /// The unused table ranges of released eval code, which the next eval code reuses.
+    eval_free: EvalFree,
 }
 
 impl Vm {
@@ -1062,6 +1353,9 @@ impl Vm {
             module_graph: HashMap::new(),
             evaluation_stack: Vec::new(),
             cycle_roots: HashMap::new(),
+            async_modules: HashMap::new(),
+            async_order: 0,
+            import_waits: Vec::new(),
             module_meta: HashMap::new(),
             virtual_modules: MemoryLoader::default(),
             module_loader: Box::new(loader),
@@ -1070,8 +1364,11 @@ impl Vm {
             module_states: HashMap::new(),
             module_records: ModuleRecords::default(),
             native_depth: 0,
+            native_hosts: 0,
             native_stack_base: 0,
             native_stack_limit: DEFAULT_NATIVE_STACK_LIMIT,
+            eval_code: Vec::new(),
+            eval_free: EvalFree::default(),
         }
     }
 
@@ -1086,6 +1383,19 @@ impl Vm {
     /// that are active.
     pub fn set_native_stack_limit(&mut self, bytes: usize) {
         self.native_stack_limit = bytes;
+    }
+
+    /// Records that native code runs on the host stack outside an interpreter loop. Its
+    /// callbacks into the interpreter then count as nested for the collector, as they do
+    /// under an interpreter loop. Call [`Self::leave_native_host`] when the native code
+    /// returns.
+    pub fn enter_native_host(&mut self) {
+        self.native_hosts += 1;
+    }
+
+    /// Records that the native code that [`Self::enter_native_host`] announced has returned.
+    pub fn leave_native_host(&mut self) {
+        self.native_hosts -= 1;
     }
 
     #[inline]
@@ -1278,11 +1588,21 @@ impl Vm {
             return Err(err);
         }
         self.init_module_namespaces(heap, &newly_cached);
-        self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key)?;
-        if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(self)?;
+        // The jobs that the modules queued before the failure still run, as in an ES module
+        // entry point of Node.js, whose evaluation failure is a promise rejection.
+        let evaluated = self.instantiate_and_evaluate_modules(heap, &linked, &newly_cached, &key);
+        let drained = if heap.has_pending_microtask_work() {
+            heap.drain_microtasks(self)
+        } else {
+            Ok(())
+        };
+        evaluated?;
+        drained?;
+        // The module stays unevaluated when an `await` in its graph never settles.
+        match self.module_states.get(&key) {
+            Some(ModuleEvalState::Failed(err)) => Err(err.clone()),
+            _ => Ok(ns),
         }
-        Ok(ns)
     }
 
     fn alloc_module_namespace(&self, heap: &mut Heap) -> ObjId {
@@ -1449,7 +1769,7 @@ impl Vm {
                     .insert(key.to_owned(), ModuleEvalState::Evaluated);
                 return Ok(ns);
             }
-            ModuleSource::Compiled(module) => module,
+            ModuleSource::Compiled(module) => *module,
             ModuleSource::Host(init) => {
                 let mut names = Vec::new();
                 for (name, value) in init(heap)? {
@@ -1572,7 +1892,9 @@ impl Vm {
         };
         let collect = match self.module_states.get(key) {
             Some(ModuleEvalState::Instantiated { .. }) => *has_tla,
-            Some(ModuleEvalState::Evaluating { .. }) => true,
+            Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::EvaluatingAsync { .. }) => {
+                true
+            }
             Some(ModuleEvalState::Evaluated) => !self.is_cycle_evaluated(key),
             Some(ModuleEvalState::Failed(_)) => *has_tla,
             Some(ModuleEvalState::Linked { .. }) | None => return,
@@ -1600,9 +1922,31 @@ impl Vm {
         self.cycle_root_chain(key).iter().all(|root| {
             !matches!(
                 self.module_states.get(*root),
-                Some(ModuleEvalState::Evaluating { .. })
+                Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::EvaluatingAsync { .. })
             )
         })
+    }
+
+    /// Returns whether the module `key`, or a cycle root of it, is still evaluating, so that
+    /// the module is on the evaluation stack of ECMA-262 InnerModuleEvaluation.
+    fn is_cycle_open(&self, key: &str) -> bool {
+        std::iter::once(key)
+            .chain(self.cycle_root_chain(key))
+            .any(|module| {
+                matches!(
+                    self.module_states.get(module),
+                    Some(ModuleEvalState::Evaluating { .. })
+                )
+            })
+    }
+
+    /// Returns the error of the cycle root of the module `key`, when the cycle root failed.
+    fn cycle_root_error(&self, key: &str) -> Option<JsError> {
+        let root = self.cycle_root_chain(key).last().copied().unwrap_or(key);
+        match self.module_states.get(root) {
+            Some(ModuleEvalState::Failed(err)) => Some(err.clone()),
+            _ => None,
+        }
     }
 
     /// Returns the cycle roots of the module `key`, then the cycle roots of that root, and
@@ -1630,7 +1974,9 @@ impl Vm {
         }
         seen.push(key.to_owned());
         match self.module_states.get(key) {
-            Some(ModuleEvalState::Evaluating { .. }) => false,
+            Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::EvaluatingAsync { .. }) => {
+                false
+            }
             // A module in a cycle is evaluating until the whole cycle is evaluated.
             Some(ModuleEvalState::Evaluated) => self.is_cycle_evaluated(key),
             Some(ModuleEvalState::Instantiated { deps, has_tla, .. }) => {
@@ -1680,17 +2026,20 @@ impl Vm {
 
     fn evaluate_module_by_key(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
         heap.check_execution()?;
-        let (eval_fn, deps) = match self.module_states.get(key) {
-            Some(
-                ModuleEvalState::Evaluated
-                | ModuleEvalState::Evaluating { .. }
-                | ModuleEvalState::Linked { .. },
-            )
-            | None => return Ok(()),
-            Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
-            Some(ModuleEvalState::Instantiated { eval_fn, deps, .. }) => {
-                (*eval_fn, self.evaluation_list(deps))
+        let (eval_fn, deps, has_tla) = match self.module_states.get(key) {
+            Some(ModuleEvalState::Evaluated | ModuleEvalState::EvaluatingAsync { .. }) => {
+                // A module of a cycle fails when the cycle root failed.
+                return self.cycle_root_error(key).map_or(Ok(()), Err);
             }
+            Some(ModuleEvalState::Evaluating { .. } | ModuleEvalState::Linked { .. }) | None => {
+                return Ok(());
+            }
+            Some(ModuleEvalState::Failed(err)) => return Err(err.clone()),
+            Some(ModuleEvalState::Instantiated {
+                eval_fn,
+                deps,
+                has_tla,
+            }) => (*eval_fn, self.evaluation_list(deps), *has_tla),
         };
 
         // Keep `eval_fn` rooted while dependencies evaluate and block cyclic re-entry.
@@ -1701,7 +2050,8 @@ impl Vm {
         // The lowest evaluation stack index of a module in the same cycle as `key`.
         let mut cycle_index = index;
 
-        let res = (|| -> JsResult<()> {
+        // Returns whether the body of the module runs asynchronously.
+        let res = (|| -> JsResult<bool> {
             for dep_key in &deps {
                 if let Some(pos) = self.evaluation_stack.iter().position(|k| k == dep_key) {
                     cycle_index = cycle_index.min(pos);
@@ -1714,61 +2064,403 @@ impl Vm {
                     }
                 }
             }
-            if let Some(fid) = eval_fn.as_func_id() {
-                let eval_proto = heap.get_closure(fid).proto_id;
-                self.module_stack.push(key.to_owned());
-                let eval_res =
-                    self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
-                self.module_stack.pop();
-                eval_res?;
+            // A module waits for the dependencies that are still evaluating asynchronously,
+            // and for the cycle roots of the dependencies that are evaluated or in a cycle
+            // (ECMA-262 InnerModuleEvaluation step 11.d). A dependency in a cycle that still
+            // evaluates stands for itself, because its cycle root is not known yet.
+            let mut pending: Vec<String> = Vec::new();
+            for dep in &deps {
+                let open = self.is_cycle_open(dep);
+                let chain = if open {
+                    Vec::new()
+                } else {
+                    self.cycle_root_chain(dep)
+                };
+                for module in std::iter::once(dep.as_str()).chain(chain) {
+                    if self.async_modules.contains_key(module)
+                        && !pending.iter().any(|k| k == module)
+                    {
+                        pending.push(module.to_owned());
+                    }
+                }
             }
-            Ok(())
+            if has_tla || !pending.is_empty() {
+                self.async_order += 1;
+                for dep in &pending {
+                    if let Some(dep) = self.async_modules.get_mut(dep) {
+                        dep.parents.push(key.to_owned());
+                    }
+                }
+                self.async_modules.insert(
+                    key.to_owned(),
+                    AsyncModule {
+                        order: self.async_order,
+                        pending: pending.len(),
+                        parents: Vec::new(),
+                    },
+                );
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::EvaluatingAsync { eval_fn });
+                if pending.is_empty() {
+                    self.execute_async_module(heap, key)?;
+                }
+                return Ok(true);
+            }
+            self.execute_module_body(heap, key, eval_fn)?;
+            Ok(false)
         })();
         self.evaluation_stack.truncate(index);
-        if let Err(err) = res {
-            self.module_states
-                .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
-            return Err(err);
-        }
+        let is_async = match res {
+            Ok(is_async) => is_async,
+            Err(err) => {
+                self.fail_open_cycle_members(&err);
+                self.async_modules.remove(key);
+                self.module_states
+                    .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
+                return Err(err);
+            }
+        };
         if cycle_index < index {
             self.cycle_roots
                 .insert(key.to_owned(), self.evaluation_stack[cycle_index].clone());
         }
+        if !is_async {
+            self.module_states
+                .insert(key.to_owned(), ModuleEvalState::Evaluated);
+        }
+        Ok(())
+    }
+
+    /// Fails the modules that are in a cycle that still evaluates, when a module on the
+    /// evaluation stack fails. ECMA-262 Evaluate gives every module that is still on the stack
+    /// the error, including the evaluated members of the cycle.
+    fn fail_open_cycle_members(&mut self, err: &JsError) {
+        let members: Vec<String> = self
+            .module_states
+            .iter()
+            .filter(|(key, state)| {
+                matches!(
+                    state,
+                    ModuleEvalState::Evaluated | ModuleEvalState::EvaluatingAsync { .. }
+                ) && self.is_cycle_open(key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for member in members {
+            self.async_modules.remove(&member);
+            self.module_states
+                .insert(member, ModuleEvalState::Failed(err.clone()));
+        }
+    }
+
+    /// Runs the body of the module `key` that has no top-level `await`, to the end.
+    fn execute_module_body(
+        &mut self,
+        heap: &mut Heap,
+        key: &str,
+        eval_fn: JsValue,
+    ) -> JsResult<()> {
+        let Some(fid) = eval_fn.as_func_id() else {
+            return Ok(());
+        };
+        let eval_proto = heap.get_closure(fid).proto_id;
+        self.module_stack.push(key.to_owned());
+        let eval_res = self.call_proto(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[], None);
+        self.module_stack.pop();
+        eval_res.map(|_| ())
+    }
+
+    /// ECMA-262 ExecuteAsyncModule: starts the body of the module `key` as an async
+    /// function. The body runs to its first `await`, and the module is evaluated when the
+    /// promise of the body settles.
+    fn execute_async_module(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
+        let Some(&ModuleEvalState::EvaluatingAsync { eval_fn }) = self.module_states.get(key)
+        else {
+            return Ok(());
+        };
+        let (Some(fid), Some(&ns)) = (eval_fn.as_func_id(), self.module_cache.get(key)) else {
+            return self.async_module_fulfilled(heap, key);
+        };
+        let eval_proto = heap.get_closure(fid).proto_id;
+        self.module_stack.push(key.to_owned());
+        let promise =
+            self.start_async_function(heap, eval_proto, Some(fid), JsValue::UNDEFINED, &[]);
+        self.module_stack.pop();
+        if let Some(promise) = promise?.as_obj_id() {
+            heap.attach_promise_reaction(promise, PromiseReaction::ModuleAsync { namespace: ns });
+        }
+        Ok(())
+    }
+
+    /// ECMA-262 AsyncModuleExecutionFulfilled: marks the module `key` evaluated, and runs the
+    /// modules that waited only for it.
+    fn async_module_fulfilled(&mut self, heap: &mut Heap, key: &str) -> JsResult<()> {
+        let Some(module) = self.complete_async_module(heap, key) else {
+            return Ok(());
+        };
+        let mut ready = Vec::new();
+        self.gather_available_ancestors(module.parents, &mut ready);
+        ready.sort_by_key(|m| self.async_modules[m].order);
+        for module in ready {
+            // An earlier module of the list can fail this one.
+            let Some(&ModuleEvalState::EvaluatingAsync { eval_fn }) =
+                self.module_states.get(&module)
+            else {
+                continue;
+            };
+            if self.module_graph.get(&module).is_some_and(|(_, tla)| *tla) {
+                if let Err(err) = self.execute_async_module(heap, &module) {
+                    self.async_module_rejected(heap, &module, err);
+                }
+            } else {
+                match self.execute_module_body(heap, &module, eval_fn) {
+                    Ok(()) => {
+                        self.complete_async_module(heap, &module);
+                    }
+                    Err(err) => self.async_module_rejected(heap, &module, err),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the module `key` evaluated. Returns its asynchronous evaluation, or `None` when
+    /// the module was not evaluating asynchronously.
+    fn complete_async_module(&mut self, heap: &mut Heap, key: &str) -> Option<AsyncModule> {
+        let module = self.async_modules.remove(key)?;
         self.module_states
             .insert(key.to_owned(), ModuleEvalState::Evaluated);
-        Ok(())
+        self.import_waits.retain_mut(|wait| {
+            wait.awaiting.retain(|k| k != key);
+            if !wait.awaiting.is_empty() {
+                return true;
+            }
+            heap.fulfill_promise_direct(wait.promise, JsValue::from_obj_id(wait.namespace));
+            false
+        });
+        Some(module)
+    }
+
+    /// ECMA-262 GatherAvailableAncestors: appends to `ready` the modules of `parents`, which
+    /// wait for an evaluated module, and their ancestors that have no other dependency to
+    /// wait for. The modules without a top-level `await` evaluate in the same job, so their
+    /// ancestors become available too.
+    fn gather_available_ancestors(&mut self, parents: Vec<String>, ready: &mut Vec<String>) {
+        for parent in parents {
+            if ready.contains(&parent) {
+                continue;
+            }
+            // A module in a cycle whose root failed never runs.
+            if self.cycle_root_error(&parent).is_some() {
+                continue;
+            }
+            let Some(entry) = self.async_modules.get_mut(&parent) else {
+                continue;
+            };
+            entry.pending -= 1;
+            if entry.pending > 0 {
+                continue;
+            }
+            ready.push(parent.clone());
+            if !self.module_graph.get(&parent).is_some_and(|(_, tla)| *tla) {
+                let grandparents = self.async_modules[&parent].parents.clone();
+                self.gather_available_ancestors(grandparents, ready);
+            }
+        }
+    }
+
+    /// ECMA-262 AsyncModuleExecutionRejected: fails the module `key` and the modules that
+    /// wait for it with `err`.
+    fn async_module_rejected(&mut self, heap: &mut Heap, key: &str, err: JsError) {
+        let Some(module) = self.async_modules.remove(key) else {
+            return;
+        };
+        let err = match err {
+            err @ JsError::Thrown(_) => err,
+            err => JsError::Thrown(error_to_js_value(heap, err)),
+        };
+        self.module_states
+            .insert(key.to_owned(), ModuleEvalState::Failed(err.clone()));
+        if let JsError::Thrown(reason) = err {
+            self.import_waits.retain(|wait| {
+                let waits = wait.awaiting.iter().any(|k| k == key);
+                if waits {
+                    heap.reject_promise(wait.promise, reason);
+                }
+                !waits
+            });
+        }
+        for parent in module.parents {
+            self.async_module_rejected(heap, &parent, err.clone());
+        }
+    }
+
+    /// Returns the error of the evaluation of the module with namespace object `ns`, when the
+    /// evaluation failed. A module with a top-level `await` can fail after
+    /// [`Self::import_module`] returned, so the caller checks again after it drove the
+    /// microtasks.
+    pub fn module_evaluation_error(&self, ns: ObjId) -> Option<JsError> {
+        let key = self.module_key_by_ns.get(&ns)?;
+        match self.module_states.get(key) {
+            Some(ModuleEvalState::Failed(err)) => Some(err.clone()),
+            _ => None,
+        }
     }
 
     /// Loads a source module through this VM's loader and returns its namespace.
     /// Repeated imports share the module cache. The caller drives microtasks.
     pub fn import_module(&mut self, heap: &mut Heap, spec: &str) -> JsResult<ObjId> {
         heap.check_execution()?;
-        self.load_module(heap, spec, false)
+        let referrer = self.current_module_key().map(str::to_owned);
+        self.load_module(heap, spec, referrer.as_deref(), false)
     }
 
-    fn load_module(&mut self, heap: &mut Heap, spec: &str, is_json: bool) -> JsResult<ObjId> {
-        let (key, ns) = self.load_and_link_module(heap, spec, is_json)?;
+    /// Loads, links, and starts to evaluate the module that `spec` names. Returns its
+    /// namespace object. The module can still evaluate asynchronously.
+    fn load_module(
+        &mut self,
+        heap: &mut Heap,
+        spec: &str,
+        referrer: Option<&str>,
+        is_json: bool,
+    ) -> JsResult<ObjId> {
+        let (key, ns) = self.load_and_link_module(heap, spec, referrer, is_json)?;
         self.evaluate_module_by_key(heap, &key)?;
         Ok(ns)
     }
 
-    /// Loads the module that `spec` names for `import.defer()` (ECMA-262 ContinueDynamicImport
-    /// with the phase `defer`). Evaluates only the asynchronous dependencies of the module, and
-    /// returns its deferred namespace object.
-    fn load_module_deferred(
+    /// Validates the `options` argument of `import()` as in ECMA-262 EvaluateImportCall and
+    /// returns whether it requests a JSON module. Only the attribute `type: "json"` is
+    /// supported; every other shape of `options`, `with` or its attributes is a `TypeError`.
+    fn import_options_is_json(&mut self, heap: &mut Heap, opts: JsValue) -> JsResult<bool> {
+        if opts.is_undefined() {
+            return Ok(false);
+        }
+        if !opts.is_object_like() {
+            return Err(JsError::type_error(
+                "The second argument of import() must be an object",
+            ));
+        }
+        let with_key = heap.intern("with");
+        let with_val = heap.get_property_invoker(self, opts, with_key)?;
+        if with_val.is_undefined() {
+            return Ok(false);
+        }
+        if !with_val.is_object_like() {
+            return Err(JsError::type_error(
+                "The 'with' option of import() must be an object",
+            ));
+        }
+        let root_mark = heap.temp_roots_mark();
+        heap.push_temp_root(with_val);
+        let res = (|| -> JsResult<bool> {
+            let keys = sje_runtime::builtins::enumerable_own_string_keys(heap, self, with_val)?;
+            for &key in &keys {
+                heap.push_temp_root(key);
+            }
+            // Collect every entry, running getters, before validating any of them.
+            let mut entries = Vec::with_capacity(keys.len());
+            for key in keys {
+                let Some(key_id) = key.as_str_id() else {
+                    continue;
+                };
+                let value = heap.get_property_invoker(self, with_val, key_id)?;
+                heap.push_temp_root(value);
+                entries.push((key_id, value));
+            }
+            for &(_, value) in &entries {
+                if value.as_str_id().is_none() {
+                    return Err(JsError::type_error(
+                        "Import attribute values must be strings",
+                    ));
+                }
+            }
+            let mut is_json = false;
+            for (key_id, value) in entries {
+                let value_id = value.as_str_id().expect("checked to be a string");
+                if heap.get_str(key_id) != "type" || heap.get_str(value_id) != "json" {
+                    return Err(JsError::type_error("Unsupported import attribute"));
+                }
+                is_json = true;
+            }
+            Ok(is_json)
+        })();
+        heap.truncate_temp_roots(root_mark);
+        res
+    }
+
+    /// Settles the promise `pid` of a dynamic import with the outcome of the evaluation of
+    /// its module. When the evaluation started, the promise waits for the modules in `keys`
+    /// that are evaluating asynchronously, and then fulfills with the namespace object.
+    /// As in ECMA-262 ContinueDynamicImport, `pid` settles in a reaction job to the promise
+    /// of the evaluation, one job after the evaluation settles.
+    fn settle_import(
         &mut self,
         heap: &mut Heap,
-        spec: &str,
-        is_json: bool,
-    ) -> JsResult<ObjId> {
-        let (key, _) = self.load_and_link_module(heap, spec, is_json)?;
-        let mut gathered = Vec::new();
-        self.gather_async_deps(&key, &mut Vec::new(), &mut gathered);
-        for module in gathered {
-            self.evaluate_module_by_key(heap, &module)?;
+        pid: ObjId,
+        outcome: JsResult<(ObjId, Vec<String>)>,
+    ) {
+        let evaluation = heap.alloc_promise();
+        heap.attach_promise_reaction(
+            evaluation,
+            PromiseReaction::Then {
+                on_fulfilled: None,
+                on_rejected: None,
+                target_promise: pid,
+            },
+        );
+        let (namespace, keys) = match outcome {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let reason = error_to_js_value(heap, err);
+                heap.reject_promise(evaluation, reason);
+                return;
+            }
+        };
+        let mut awaiting: Vec<String> = Vec::new();
+        for key in keys {
+            // An evaluated module of a cycle is not complete until the cycle root is
+            // (ECMA-262 IsModuleSCCEvaluated), so the import also waits for the cycle roots.
+            for module in std::iter::once(key.as_str()).chain(self.cycle_root_chain(&key)) {
+                match self.module_states.get(module) {
+                    Some(ModuleEvalState::Failed(err)) => {
+                        let reason = error_to_js_value(heap, err.clone());
+                        heap.reject_promise(evaluation, reason);
+                        return;
+                    }
+                    Some(ModuleEvalState::EvaluatingAsync { .. })
+                        if !awaiting.iter().any(|k| k == module) =>
+                    {
+                        awaiting.push(module.to_owned());
+                    }
+                    _ => {}
+                }
+            }
         }
-        self.deferred_namespace(heap, &key)
-            .ok_or_else(|| JsError::error(format!("Unlinked module '{spec}'")))
+        if awaiting.is_empty() {
+            heap.fulfill_promise_direct(evaluation, JsValue::from_obj_id(namespace));
+        } else {
+            self.import_waits.push(ImportWait {
+                promise: evaluation,
+                namespace,
+                awaiting,
+            });
+        }
+    }
+
+    /// Evaluates the asynchronous dependencies of the linked module `key` for `import.defer()`
+    /// (ECMA-262 ContinueDynamicImport with the phase `defer`), and returns the deferred
+    /// namespace object of the module with the modules that it evaluated.
+    fn evaluate_deferred(&mut self, heap: &mut Heap, key: &str) -> JsResult<(ObjId, Vec<String>)> {
+        let mut gathered = Vec::new();
+        self.gather_async_deps(key, &mut Vec::new(), &mut gathered);
+        for module in &gathered {
+            self.evaluate_module_by_key(heap, module)?;
+        }
+        let ns = self
+            .deferred_namespace(heap, key)
+            .ok_or_else(|| JsError::error(format!("Unlinked module '{key}'")))?;
+        Ok((ns, gathered))
     }
 
     /// Loads, links, and instantiates the module that `spec` names and its dependencies, and
@@ -1777,9 +2469,10 @@ impl Vm {
         &mut self,
         heap: &mut Heap,
         spec: &str,
+        referrer: Option<&str>,
         is_json: bool,
     ) -> JsResult<(String, ObjId)> {
-        let key = self.resolve_module_key(spec, self.current_module_key())?;
+        let key = self.resolve_module_key(spec, referrer)?;
         if let Some(&ns) = self.module_cache.get(&key) {
             return Ok((key, ns));
         }
@@ -1850,11 +2543,51 @@ impl Vm {
     /// Appends another compiled module (from `eval()`, `Function()`, or ES modules)
     /// into `self.prepared`, rebasing all string/constant/function indices, and
     /// returns the appended module's entry `proto_id`.
-    pub fn append_module(&mut self, mut module: CompiledModule, heap: &mut Heap) -> u32 {
-        let str_off = self.prepared.str_ids.len() as u32;
-        let const_off = self.prepared.consts.len() as u32;
-        let fn_off = self.prepared.module.functions.len() as u32;
-        let site_off = self.prepared.module.template_sites.len() as u32;
+    pub fn append_module(&mut self, module: CompiledModule, heap: &mut Heap) -> u32 {
+        let prepared = &self.prepared;
+        let at = Placement {
+            funcs: prepared.module.functions.len(),
+            strs: prepared.str_ids.len(),
+            consts: prepared.consts.len(),
+            sites: prepared.module.template_sites.len(),
+            source: prepared.module.source.len(),
+        };
+        self.append_module_at(module, heap, at)
+    }
+
+    /// Writes `module` into the tables of `self.prepared` from the entries `at`, which are
+    /// either unused entries or the end of the tables, and returns its entry `proto_id`.
+    fn append_module_at(
+        &mut self,
+        mut module: CompiledModule,
+        heap: &mut Heap,
+        at: Placement,
+    ) -> u32 {
+        let str_off = at.strs as u32;
+        let const_off = at.consts as u32;
+        let fn_off = at.funcs as u32;
+        let site_off = at.sites as u32;
+
+        // Keep the source text only when a function needs it.
+        if keeps_source(&module, at.source) {
+            let off = at.source as u32;
+            for func in &mut module.functions {
+                if !func.source.is_empty() {
+                    func.source.start += off;
+                    func.source.end += off;
+                }
+            }
+            let source = &mut self.prepared.module.source;
+            if at.source < source.len() {
+                source.replace_range(at.source..at.source + module.source.len(), &module.source);
+            } else {
+                source.push_str(&module.source);
+            }
+        } else {
+            for func in &mut module.functions {
+                func.source = Default::default();
+            }
+        }
 
         let new_str_ids: Vec<StrId> = module.strings.iter().map(|s| heap.intern(s)).collect();
         let new_consts: Vec<JsValue> = module
@@ -1876,21 +2609,17 @@ impl Vm {
             })
             .collect();
 
+        let mut ics = Vec::with_capacity(module.functions.len());
+        let mut vm_ics = Vec::with_capacity(module.functions.len());
+        let mut func_meta = Vec::with_capacity(module.functions.len());
         for func in &mut module.functions {
             func.name_str += str_off;
             for instr in &mut func.code {
                 rebase_instr(instr, str_off, const_off, fn_off, site_off);
             }
-            self.prepared
-                .ics
-                .push(vec![ShapeIc::new(); func.ic_count as usize]);
-            self.prepared
-                .vm_ics
-                .push(vec![VmIc::Uninit; func.ic_count as usize]);
-            self.prepared
-                .func_meta
-                .push(PreparedFuncMeta::from_proto(func));
-            self.prepared.pure_ctor_indices.push(NO_PURE_CTOR);
+            ics.push(vec![ShapeIc::new(); func.ic_count as usize]);
+            vm_ics.push(vec![VmIc::Uninit; func.ic_count as usize]);
+            func_meta.push(PreparedFuncMeta::from_proto(func));
         }
         for (cooked, raw) in &mut module.template_sites {
             for idx in cooked {
@@ -1901,46 +2630,170 @@ impl Vm {
             }
         }
 
-        self.prepared.str_ids.extend(new_str_ids);
-        self.prepared
+        let prepared = &mut self.prepared;
+        let funcs_count = module.functions.len();
+        let strs_count = new_str_ids.len();
+        let sites_count = module.template_sites.len();
+        place(&mut prepared.ics, at.funcs, ics);
+        place(&mut prepared.vm_ics, at.funcs, vm_ics);
+        place(&mut prepared.func_meta, at.funcs, func_meta);
+        place(
+            &mut prepared.pure_ctor_indices,
+            at.funcs,
+            std::iter::repeat_n(NO_PURE_CTOR, funcs_count),
+        );
+        place(
+            &mut prepared.known_guard,
+            at.funcs,
+            (0..funcs_count).map(|_| Cell::new(0)),
+        );
+        place(&mut prepared.str_ids, at.strs, new_str_ids);
+        prepared
             .global_cache
-            .resize(self.prepared.str_ids.len(), GlobalCacheEntry::EMPTY);
-        self.prepared.consts.extend(new_consts);
+            .resize(prepared.str_ids.len(), GlobalCacheEntry::EMPTY);
+        prepared.global_cache[at.strs..at.strs + strs_count].fill(GlobalCacheEntry::EMPTY);
+        place(&mut prepared.consts, at.consts, new_consts);
         let length_key = heap.well_known.length;
         let push_key = heap.well_known.push;
-        let consts_len = self.prepared.consts.len();
-        let funcs_len = self.prepared.func_meta.len();
-        for (local_idx, func) in module.functions.iter().enumerate() {
-            let cur_proto_id = fn_off + local_idx as u32;
-            let meta = self.prepared.func_meta[cur_proto_id as usize];
-            self.prepared.packed_code.push(lower_function(
-                func,
-                cur_proto_id,
-                meta.is_simple,
-                meta.init_regs,
-                funcs_len,
-                &self.prepared.str_ids,
-                consts_len,
-                length_key,
-                push_key,
-            ));
+        let consts_len = prepared.consts.len();
+        let funcs_len = prepared.func_meta.len();
+        let packed: Vec<Vec<PackedInstr>> = module
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(local_idx, func)| {
+                let cur_proto_id = fn_off + local_idx as u32;
+                let meta = prepared.func_meta[cur_proto_id as usize];
+                lower_function(
+                    func,
+                    cur_proto_id,
+                    meta.is_simple,
+                    meta.init_regs,
+                    funcs_len,
+                    &prepared.str_ids,
+                    consts_len,
+                    length_key,
+                    push_key,
+                )
+            })
+            .collect();
+        place(&mut prepared.packed_code, at.funcs, packed);
+        place(&mut prepared.module.strings, at.strs, module.strings);
+        place(&mut prepared.module.constants, at.consts, module.constants);
+        place(&mut prepared.module.functions, at.funcs, module.functions);
+        if prepared.pure_ctors_initialized {
+            prepared
+                .analyze_pure_ctors_in(at.funcs..at.funcs + funcs_count, heap.well_known.proto_key);
         }
-        self.prepared.module.strings.extend(module.strings);
-        self.prepared.module.constants.extend(module.constants);
-        self.prepared.module.functions.extend(module.functions);
-        if self.prepared.pure_ctors_initialized {
-            self.prepared
-                .analyze_pure_ctors_from(fn_off as usize, heap.well_known.proto_key);
-        }
-        self.prepared.template_cache.resize(
-            self.prepared.module.template_sites.len() + module.template_sites.len(),
-            JsValue::EMPTY,
+        place(
+            &mut prepared.template_cache,
+            at.sites,
+            std::iter::repeat_n(JsValue::EMPTY, sites_count),
         );
-        self.prepared
-            .module
-            .template_sites
-            .extend(module.template_sites);
+        place(
+            &mut prepared.module.template_sites,
+            at.sites,
+            module.template_sites,
+        );
         fn_off
+    }
+
+    /// Appends the module of `eval`, indirect eval or `Function` code, into unused table
+    /// ranges of released eval code when they fit, and returns its entry `proto_id`.
+    /// [`Self::maybe_gc`] releases the code again when nothing references it.
+    fn append_eval_module(&mut self, module: CompiledModule, heap: &mut Heap) -> u32 {
+        // The tables of the module are not heap objects, so a loop that only evaluates code
+        // would never reach the collection threshold. Charge their size to the collector.
+        let code_len: usize = module.functions.iter().map(|f| f.code.len()).sum();
+        heap.charge_gc_growth(
+            EVAL_CODE_GC_WEIGHT
+                * (code_len * (size_of::<Instr>() + size_of::<PackedInstr>())
+                    + module.functions.len() * EVAL_FUNCTION_BYTES
+                    + module.strings.iter().map(String::len).sum::<usize>()
+                    + module.source.len()),
+        );
+        let prepared = &self.prepared;
+        let free = &mut self.eval_free;
+        let source_len = if keeps_source(&module, prepared.module.source.len()) {
+            module.source.len()
+        } else {
+            0
+        };
+        let at = Placement {
+            funcs: free
+                .funcs
+                .alloc(module.functions.len(), prepared.module.functions.len()),
+            strs: free
+                .strs
+                .alloc(module.strings.len(), prepared.str_ids.len()),
+            consts: free
+                .consts
+                .alloc(module.constants.len(), prepared.consts.len()),
+            sites: free.sites.alloc(
+                module.template_sites.len(),
+                prepared.module.template_sites.len(),
+            ),
+            source: free.source.alloc(source_len, prepared.module.source.len()),
+        };
+        let code = EvalCode {
+            funcs: at.funcs..at.funcs + module.functions.len(),
+            strs: at.strs..at.strs + module.strings.len(),
+            consts: at.consts..at.consts + module.constants.len(),
+            sites: at.sites..at.sites + module.template_sites.len(),
+            source: at.source..at.source + source_len,
+        };
+        let idx = self
+            .eval_code
+            .partition_point(|other| other.funcs.start < code.funcs.start);
+        self.eval_code.insert(idx, code);
+        self.append_module_at(module, heap, at)
+    }
+
+    /// Releases the eval code that no closure, generator or running frame references, and
+    /// removes the unused ranges at the end of the tables. Call it right after a collection,
+    /// which has freed the unreachable closures.
+    ///
+    /// The instructions of other code hold indices into the tables, so unused ranges in the
+    /// middle stay as empty entries until the next eval code reuses them.
+    fn release_unused_eval_code(&mut self, heap: &Heap) {
+        if self.eval_code.is_empty() {
+            return;
+        }
+        let mut used = vec![false; self.eval_code.len()];
+        let eval_code = &self.eval_code;
+        let mut mark = |proto_id: u32| {
+            let proto_id = proto_id as usize;
+            let idx = eval_code.partition_point(|code| code.funcs.end <= proto_id);
+            if eval_code
+                .get(idx)
+                .is_some_and(|code| code.funcs.start <= proto_id)
+            {
+                used[idx] = true;
+            }
+        };
+        for frame in &self.frames {
+            mark(frame.proto_id);
+        }
+        heap.for_each_live_proto_id(mark);
+
+        let mut used = used.into_iter();
+        let free = &mut self.eval_free;
+        let prepared = &mut self.prepared;
+        self.eval_code.retain(|code| {
+            if used.next().unwrap_or(true) {
+                return true;
+            }
+            prepared.clear_eval_code(code);
+            free.funcs.add(code.funcs.clone());
+            free.strs.add(code.strs.clone());
+            free.consts.add(code.consts.clone());
+            free.sites.add(code.sites.clone());
+            free.source.add(code.source.clone());
+            false
+        });
+        let mut free = core::mem::take(&mut self.eval_free);
+        self.prepared.trim_free_tables(&mut free);
+        self.eval_free = free;
     }
 
     /// Sets the referrer for dynamic imports in the prepared script and its callbacks.
@@ -1953,9 +2806,32 @@ impl Vm {
         let global_this = JsValue::from_obj_id(heap.global_obj);
         let res = self.call_proto(heap, 0, None, global_this, &[], None)?;
         if heap.has_pending_microtask_work() {
-            heap.drain_microtasks(self)?;
+            let mark = heap.push_gc_root(res);
+            let drained = heap.drain_microtasks(self);
+            heap.truncate_gc_roots(mark);
+            drained?;
         }
         Ok(res)
+    }
+
+    /// Calls the top-level script function `proto_id` by its name: runs the function when
+    /// its global binding still holds it, and otherwise calls the current value of the
+    /// binding, like a `CallKnown` instruction.
+    pub fn call_known_by_name(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: u32,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        if self.prepared.known_function_bound(heap, proto_id) {
+            return self.call_proto(heap, proto_id, None, JsValue::UNDEFINED, args, None);
+        }
+        let name = self.prepared.module.functions[proto_id as usize].name_str;
+        let Some(callee) = self.load_global(heap, name)? else {
+            let name = heap.get_str(self.prepared.str_ids[name as usize]);
+            return Err(JsError::reference_error(format!("{name} is not defined")));
+        };
+        self.invoke(heap, callee, JsValue::UNDEFINED, args)
     }
 
     /// Executes a specific compiled function prototype directly.
@@ -3064,6 +3940,7 @@ impl Vm {
                 field_init,
                 module_exports,
                 has_upvalues,
+                has_prototype_value,
             ) = {
                 let cl = heap.get_closure(fid);
                 (
@@ -3076,6 +3953,7 @@ impl Vm {
                     cl.field_init,
                     cl.module_exports,
                     !cl.upvalues.is_empty(),
+                    cl.prototype_value.is_some(),
                 )
             };
             if !is_constructor {
@@ -3089,6 +3967,7 @@ impl Vm {
                 && bound_this.is_none()
                 && module_exports.is_none()
                 && !has_upvalues
+                && !has_prototype_value
             {
                 if !self.prepared.pure_ctors_initialized {
                     cold_path();
@@ -3125,11 +4004,16 @@ impl Vm {
                         self.regs[base + dst as usize] = v;
                     })
             } else {
-                let proto_obj = match proto_obj_opt {
-                    Some(p) => p,
-                    None => heap.closure_prototype(fid),
+                let inst = if has_prototype_value {
+                    let proto = heap.closure_instance_prototype(fid);
+                    heap.alloc_object_with_proto_value(proto)
+                } else {
+                    let proto_obj = match proto_obj_opt {
+                        Some(p) => p,
+                        None => heap.closure_prototype(fid),
+                    };
+                    heap.alloc_object_with_proto(Some(proto_obj))
                 };
-                let inst = heap.alloc_object_with_proto(Some(proto_obj));
                 let init_res = if let Some(fi) = field_init {
                     let root_mark = heap.temp_roots_mark();
                     heap.push_temp_root(JsValue::from_obj_id(inst));
@@ -3358,15 +4242,12 @@ impl Vm {
                         OP_ADD => {
                             let a = regs[instr.b() as usize];
                             let b = regs[instr.c() as usize];
+                            // Keep integer accumulators on the first branch. For two doubles,
+                            // skip the per-operand integer conversions in the mixed-number path.
                             if a.is_i32() && b.is_i32() {
-                                regs[instr.a() as usize] =
-                                    match a.as_i32_unchecked().checked_add(b.as_i32_unchecked()) {
-                                        Some(s) => JsValue::from_i32(s),
-                                        None => JsValue::from_f64(
-                                            (a.as_i32_unchecked() as f64)
-                                                + (b.as_i32_unchecked() as f64),
-                                        ),
-                                    };
+                                regs[instr.a() as usize] = a.add_numbers(b);
+                            } else if let (Some(x), Some(y)) = (a.as_f64_only(), b.as_f64_only()) {
+                                regs[instr.a() as usize] = JsValue::from_f64(x + y);
                             } else if a.is_number() && b.is_number() {
                                 regs[instr.a() as usize] = a.add_numbers(b);
                             } else if let Some(res) = vm_add_str_fast(heap, a, b) {
@@ -3397,15 +4278,8 @@ impl Vm {
                         OP_SUB => {
                             let a = regs[instr.b() as usize];
                             let b = regs[instr.c() as usize];
-                            if a.is_i32() && b.is_i32() {
-                                regs[instr.a() as usize] =
-                                    match a.as_i32_unchecked().checked_sub(b.as_i32_unchecked()) {
-                                        Some(d) => JsValue::from_i32(d),
-                                        None => JsValue::from_f64(
-                                            (a.as_i32_unchecked() as f64)
-                                                - (b.as_i32_unchecked() as f64),
-                                        ),
-                                    };
+                            if let (Some(x), Some(y)) = (a.as_f64_only(), b.as_f64_only()) {
+                                regs[instr.a() as usize] = JsValue::from_f64(x - y);
                             } else if a.is_number() && b.is_number() {
                                 regs[instr.a() as usize] = a.sub_numbers(b);
                             } else {
@@ -3430,7 +4304,9 @@ impl Vm {
                         OP_MUL => {
                             let a = regs[instr.b() as usize];
                             let b = regs[instr.c() as usize];
-                            if a.is_number() && b.is_number() {
+                            if let (Some(x), Some(y)) = (a.as_f64_only(), b.as_f64_only()) {
+                                regs[instr.a() as usize] = JsValue::from_f64(x * y);
+                            } else if a.is_number() && b.is_number() {
                                 regs[instr.a() as usize] = a.mul_numbers(b);
                             } else {
                                 break InnerExit::Slow((pc - 1) as u32);
@@ -3924,7 +4800,7 @@ impl Vm {
                                     from_usize_len(heap.get_array(aid).elements.len());
                             } else if let Some(sid) = target.as_str_id() {
                                 regs[instr.a() as usize] =
-                                    from_usize_len(heap.get_string(sid).utf16_len());
+                                    from_usize_len(heap.string_utf16_len(sid));
                             } else if let Some(oid) = target.as_obj_id() {
                                 debug_assert!(
                                     (instr.d() as usize) < prepared.vm_ics[proto_id].len()
@@ -4003,13 +4879,15 @@ impl Vm {
                                         }
                                         heap.get_array_mut(aid).elements[i] = v;
                                     } else {
-                                        if i == arr.elements.len() {
+                                        let grown = i + 1 - arr.elements.len();
+                                        if grown == 1 {
                                             arr.elements.push(v);
                                         } else {
                                             arr.elements.resize(i + 1, JsValue::EMPTY);
                                             arr.elements[i] = v;
                                         }
                                         heap.sync_array_view(aid);
+                                        heap.charge_gc_growth(grown * size_of::<JsValue>());
                                     }
                                 } else {
                                     break InnerExit::Slow((pc - 1) as u32);
@@ -4039,6 +4917,7 @@ impl Vm {
                             if !HAS_LIMITS
                                 && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
                                 && new_top + REG_WINDOW <= regs_vec.len()
+                                && prepared.known_function_bound(heap, proto_id as u32)
                             {
                                 debug_assert_eq!(regs_top, new_base);
                                 debug_assert_eq!(next_frame, frames.len());
@@ -4098,6 +4977,7 @@ impl Vm {
                             if !HAS_LIMITS
                                 && meta.is_simple
                                 && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
+                                && prepared.known_function_bound(heap, target_proto)
                             {
                                 let caller_args_start = base + instr.b() as usize;
                                 let copy_n = (instr.c() as usize).min(meta.arity as usize);
@@ -4161,6 +5041,7 @@ impl Vm {
                                 if !HAS_LIMITS
                                     && meta.is_simple
                                     && cl.module_exports.is_none()
+                                    && !cl.is_class_constructor
                                     && next_frame < frames.capacity().min(MAX_CALL_DEPTH)
                                 {
                                     let effective_this =
@@ -4541,16 +5422,12 @@ impl Vm {
                     proto_id: target_proto,
                 } => {
                     self.frames[frame_idx].pc = pc as u32;
-                    if let Err(err) = self.push_frame_from_regs(
+                    if let Err(err) = self.call_known(
                         heap,
                         target_proto,
-                        None,
-                        JsValue::UNDEFINED,
+                        base + dst as usize,
                         base + args_start as usize,
                         argc as usize,
-                        Some(base + dst as usize),
-                        None,
-                        None,
                     ) {
                         cold_path();
                         if !self.handle_exception(heap, &err, min_depth) {
@@ -4831,6 +5708,13 @@ impl Vm {
                 heap.set_global_binding(self, key, val, strict)?;
                 Ok(None)
             }
+            Instr::InitGlobal { name, src } => {
+                let key = self.prepared.str_ids[name as usize];
+                let val = self.regs[base + src as usize];
+                let strict = self.prepared.module.functions[proto_id].strict;
+                heap.init_global_binding(self, key, val, strict)?;
+                Ok(None)
+            }
             Instr::GetLocalCell { dst, slot } => {
                 let uid = self
                     .frame_rare(frame_idx)
@@ -5002,16 +5886,12 @@ impl Vm {
                 args_start,
                 argc,
             } => self
-                .push_frame_from_regs(
+                .call_known(
                     heap,
                     target_proto,
-                    None,
-                    JsValue::UNDEFINED,
+                    base + dst as usize,
                     base + args_start as usize,
                     argc as usize,
-                    Some(base + dst as usize),
-                    None,
-                    None,
                 )
                 .map(|()| None),
             Instr::Call {
@@ -5163,6 +6043,47 @@ impl Vm {
         }
     }
 
+    /// Calls the top-level function declaration `proto_id` of a script by its name. When the
+    /// global binding of the name no longer holds the function, because a `var` declaration,
+    /// a write through the global object, or `eval` replaced it, calls the current value of
+    /// the binding instead.
+    fn call_known(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: u32,
+        dst_idx: usize,
+        args_start: usize,
+        argc: usize,
+    ) -> JsResult<()> {
+        if self.prepared.known_function_bound(heap, proto_id) {
+            return self.push_frame_from_regs(
+                heap,
+                proto_id,
+                None,
+                JsValue::UNDEFINED,
+                args_start,
+                argc,
+                Some(dst_idx),
+                None,
+                None,
+            );
+        }
+        let name = self.prepared.module.functions[proto_id as usize].name_str;
+        let Some(callee) = self.load_global(heap, name)? else {
+            let name = heap.get_str(self.prepared.str_ids[name as usize]);
+            return Err(JsError::reference_error(format!("{name} is not defined")));
+        };
+        self.dispatch_call_from_regs(
+            heap,
+            callee,
+            JsValue::UNDEFINED,
+            args_start,
+            argc,
+            dst_idx,
+            None,
+        )
+    }
+
     /// Reads the global binding named by string `name` of the current module, and caches
     /// its value when reading it runs no code. Returns `None` when no global binding has
     /// the name.
@@ -5197,7 +6118,6 @@ impl Vm {
             .collect();
         heap.declare_global_bindings(GlobalDeclarationNames {
             eval: decls.eval,
-            in_function: decls.in_function,
             lexical: &lexical,
             functions: &functions,
             vars: &vars,
@@ -5518,6 +6438,7 @@ impl Vm {
                     bound_this,
                     is_arrow: child.is_arrow,
                     is_constructor,
+                    is_class_constructor: child.is_class_constructor,
                     has_prototype,
                     generator,
                     extra_props: None,
@@ -5553,8 +6474,8 @@ impl Vm {
         }
     }
 
-    /// Runs `Await(val)`: suspends the active async function or generator, or drains the
-    /// microtasks at the top level, and writes the settled value to `dst`.
+    /// Runs `Await(val)`: suspends the active async function or generator. A module body with
+    /// a top-level `await` runs as an async function, so no other frame reaches this path.
     fn exec_await(
         &mut self,
         heap: &mut Heap,
@@ -5581,34 +6502,10 @@ impl Vm {
             }
             Ok(Some(FrameOutcome::Awaited(awaited)))
         } else {
-            // Top-level await: wrap as Promise, drain microtasks, unwrap settled value.
-            match heap.promise_resolve_value(self, awaited) {
-                Ok(pid) => {
-                    heap.handle_rejection(pid);
-                    if let Err(e) = heap.drain_microtasks(self) {
-                        Err(e)
-                    } else {
-                        match heap.get_object(pid).exotic() {
-                            Some(ExoticObject::Promise(p)) => match p.status {
-                                PromiseStatus::Fulfilled(v) => {
-                                    self.regs[base + dst as usize] = v;
-                                    Ok(None)
-                                }
-                                PromiseStatus::Rejected(r) => Err(JsError::Thrown(r)),
-                                PromiseStatus::Pending => {
-                                    self.regs[base + dst as usize] = JsValue::UNDEFINED;
-                                    Ok(None)
-                                }
-                            },
-                            _ => {
-                                self.regs[base + dst as usize] = awaited;
-                                Ok(None)
-                            }
-                        }
-                    }
-                }
-                Err(e) => Err(e),
-            }
+            // A module body with a top-level `await` runs as an async function.
+            Err(JsError::syntax_error(
+                "await is only valid in async functions",
+            ))
         }
     }
 
@@ -5631,6 +6528,11 @@ impl Vm {
                 ctx,
             } => {
                 let callee_val = self.regs[base + callee as usize];
+                let ctx = self.direct_eval_context(heap, ctx);
+                // The first argument is the environment closure of the call site.
+                let skip = u16::from(!ctx.bindings.is_empty());
+                let args_start = args_start + skip;
+                let argc = argc - skip;
                 if !heap.is_intrinsic_eval(callee_val) {
                     return self
                         .dispatch_call_from_regs(
@@ -5649,12 +6551,13 @@ impl Vm {
                 } else {
                     self.regs[base + args_start as usize]
                 };
+                let env = (skip != 0).then(|| self.regs[base + args_start as usize - 1]);
                 // An uninitialized `this` of a derived constructor is not passed on.
                 let this_val = match self.frames[frame_idx].this_val {
                     v if v.is_empty() => JsValue::UNDEFINED,
                     v => v,
                 };
-                let result = self.perform_direct_eval(heap, arg, ctx, this_val)?;
+                let result = self.perform_direct_eval(heap, arg, &ctx, env, this_val)?;
                 self.regs[base + dst as usize] = result;
                 Ok(None)
             }
@@ -5920,6 +6823,13 @@ impl Vm {
                     // class inherits from the superclass, or from
                     // `%Function.prototype%` for `extends null`.
                     let sc = self.regs[base + super_ctor as usize];
+                    if !sc.is_null() && !heap.is_constructor_val(sc) {
+                        cold_path();
+                        return Err(JsError::type_error(format!(
+                            "Class extends value {} is not a constructor or null",
+                            heap.value_to_string(sc)
+                        )));
+                    }
                     let cl = heap.get_closure_mut(fid);
                     cl.is_derived = true;
                     if sc.is_object_like() {
@@ -6196,6 +7106,54 @@ impl Vm {
                 let text = heap.get_str(self.prepared.str_ids[msg as usize]).to_owned();
                 Err(JsError::type_error(text))
             }
+            Instr::NewDecoratorContext {
+                dst,
+                name,
+                inits,
+                kind,
+            } => {
+                let decorator_kind = match kind & !DECORATOR_FLAG_STATIC {
+                    DECORATOR_KIND_METHOD => DecoratorKind::Method,
+                    DECORATOR_KIND_GETTER => DecoratorKind::Getter,
+                    DECORATOR_KIND_SETTER => DecoratorKind::Setter,
+                    DECORATOR_KIND_FIELD => DecoratorKind::Field,
+                    DECORATOR_KIND_ACCESSOR => DecoratorKind::Accessor,
+                    _ => DecoratorKind::Class,
+                };
+                let name_val = self.regs[base + name as usize];
+                let inits_val = self.regs[base + inits as usize];
+                heap.new_decorator_context(
+                    self,
+                    decorator_kind,
+                    kind & DECORATOR_FLAG_STATIC != 0,
+                    name_val,
+                    inits_val,
+                )
+                .map(|ctx| {
+                    self.regs[base + dst as usize] = ctx;
+                    None
+                })
+            }
+            Instr::CloseDecoratorContext { ctx } => {
+                let ctx_val = self.regs[base + ctx as usize];
+                heap.close_decorator_context(ctx_val);
+                Ok(None)
+            }
+            Instr::RunInitializers {
+                list,
+                this_reg,
+                val,
+                chain,
+            } => {
+                let list_val = self.regs[base + list as usize];
+                let this_val = self.regs[base + this_reg as usize];
+                let value = self.regs[base + val as usize];
+                heap.run_decorator_initializers(self, list_val, this_val, value, chain != 0)
+                    .map(|res| {
+                        self.regs[base + val as usize] = res;
+                        None
+                    })
+            }
             Instr::DeclareGlobals { decls } => {
                 self.declare_globals(heap, decls)?;
                 Ok(None)
@@ -6355,49 +7313,34 @@ impl Vm {
             | Instr::DynamicImportDefer { dst, spec, opts } => {
                 let is_defer = matches!(instr, Instr::DynamicImportDefer { .. });
                 let spec_val = self.regs[base + spec as usize];
-                let is_json = if opts != u16::MAX {
-                    let opts_val = self.regs[base + opts as usize];
-                    if let Some(opts_oid) = opts_val.as_obj_id() {
-                        let with_key = heap.intern("with");
-                        let with_val = heap.get_object_prop(opts_oid, with_key);
-                        if let Some(w_oid) = with_val.as_obj_id() {
-                            let type_key = heap.intern("type");
-                            let t_val = heap.get_object_prop(w_oid, type_key);
-                            t_val
-                                .as_str_id()
-                                .is_some_and(|sid| heap.get_str(sid) == "json")
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
                 let spec_res = heap
                     .to_string_checked(self, spec_val)
                     .map(|spec_sid| heap.get_str(spec_sid).to_owned());
+                // ECMA-262 EvaluateImportCall validates the options after the specifier, and
+                // rejects the returned promise on any abrupt completion.
+                let spec_res = spec_res.and_then(|specifier| {
+                    let opts_val = if opts != u16::MAX {
+                        self.regs[base + opts as usize]
+                    } else {
+                        JsValue::UNDEFINED
+                    };
+                    let is_json = self.import_options_is_json(heap, opts_val)?;
+                    Ok((specifier, is_json))
+                });
                 let pid = heap.alloc_promise();
                 self.regs[base + dst as usize] = JsValue::from_obj_id(pid);
-                let load = |vm: &mut Self, heap: &mut Heap, spec: &str| {
-                    if is_defer {
-                        vm.load_module_deferred(heap, spec, is_json)
-                    } else {
-                        vm.load_module(heap, spec, is_json)
-                    }
-                };
+                // The host loads the module later, relative to the module that called `import()`.
                 match spec_res {
-                    Ok(spec_str) => match load(self, heap, &spec_str) {
-                        Ok(ns) => heap.fulfill_promise_direct(pid, JsValue::from_obj_id(ns)),
-                        Err(e) => {
-                            let ev = error_to_js_value(heap, e);
-                            heap.reject_promise(pid, ev);
-                        }
-                    },
-                    Err(e) => {
-                        let ev = error_to_js_value(heap, e);
-                        heap.reject_promise(pid, ev);
+                    Ok((specifier, is_json)) => heap.enqueue_dynamic_import(DynamicImport {
+                        promise: pid,
+                        specifier,
+                        referrer: self.current_module_key().map(str::to_owned),
+                        is_json,
+                        is_defer,
+                    }),
+                    Err(err) => {
+                        let reason = error_to_js_value(heap, err);
+                        heap.reject_promise(pid, reason);
                     }
                 }
                 Ok(None)
@@ -6465,6 +7408,10 @@ impl Vm {
         if let Some(fid) = callee_val.as_func_id() {
             let (proto_id, effective_this, module_exports) = {
                 let cl = heap.get_closure(fid);
+                if cl.is_class_constructor {
+                    cold_path();
+                    return Err(class_constructor_call_error(heap, fid));
+                }
                 (
                     cl.proto_id,
                     cl.bound_this.unwrap_or(this_val),
@@ -6620,7 +7567,8 @@ impl Vm {
         for state in self.module_states.values() {
             match state {
                 ModuleEvalState::Instantiated { eval_fn, .. }
-                | ModuleEvalState::Evaluating { eval_fn } => roots.push(*eval_fn),
+                | ModuleEvalState::Evaluating { eval_fn }
+                | ModuleEvalState::EvaluatingAsync { eval_fn } => roots.push(*eval_fn),
                 ModuleEvalState::Failed(JsError::Thrown(val)) => roots.push(*val),
                 ModuleEvalState::Linked { .. }
                 | ModuleEvalState::Evaluated
@@ -6629,6 +7577,10 @@ impl Vm {
         }
         for &oid in self.module_cache.values() {
             roots.push(JsValue::from_obj_id(oid));
+        }
+        for wait in &self.import_waits {
+            roots.push(JsValue::from_obj_id(wait.promise));
+            roots.push(JsValue::from_obj_id(wait.namespace));
         }
         for &oid in self.deferred_namespaces.values() {
             roots.push(JsValue::from_obj_id(oid));
@@ -6663,7 +7615,11 @@ impl Vm {
         for &oid in &self.temp_roots {
             roots.push(JsValue::from_obj_id(oid));
         }
+        // Native code that runs a nested interpreter loop can hold a computed property key
+        // in a Rust local, which the collector does not see.
+        heap.set_weak_intern_sweep(self.native_depth + self.native_hosts <= 1);
         heap.collect_garbage_with_upvalues(&roots, &root_upvalues);
+        self.release_unused_eval_code(heap);
         // Scrub unused register slots above `regs_top` after sweeping so
         // functions with `needs_reg_init == false` never inherit freed heap
         // handles into a subsequent GC cycle.
@@ -6957,6 +7913,7 @@ fn rebase_instr(instr: &mut Instr, str_off: u32, const_off: u32, fn_off: u32, si
         Instr::GetGlobal { name, .. }
         | Instr::GetGlobalOrUndef { name, .. }
         | Instr::SetGlobal { name, .. }
+        | Instr::InitGlobal { name, .. }
         | Instr::DeleteGlobal { name, .. }
         | Instr::GetWithBinding { name, .. }
         | Instr::SetWithBinding { name, .. }
@@ -7004,35 +7961,51 @@ impl Vm {
         ctx: u32,
         this_val: JsValue,
     ) -> JsResult<JsValue> {
+        let ctx = self.direct_eval_context(heap, ctx);
+        // The first argument is the environment closure of the call site.
+        let (env, args) = match args.split_first() {
+            Some((&env, rest)) if !ctx.bindings.is_empty() => (Some(env), rest),
+            _ => (None, args),
+        };
         if !heap.is_intrinsic_eval(callee) {
             return self.invoke(heap, callee, JsValue::UNDEFINED, args);
         }
         let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-        self.perform_direct_eval(heap, arg, ctx, this_val)
+        self.perform_direct_eval(heap, arg, &ctx, env, this_val)
     }
 
-    /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site whose
-    /// static context is the module string `ctx`. The eval code gets the `this` value
-    /// `this_val` of the call site.
+    /// Decodes the static context of the `Instr::DirectEval` call site in the module string
+    /// `ctx`. When it has bindings, the first argument of the call is the environment closure.
+    pub fn direct_eval_context(&self, heap: &Heap, ctx: u32) -> DirectEvalContext {
+        DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]))
+    }
+
+    /// ECMA-262 PerformEval with `direct = true` for the argument `arg` of a call site with
+    /// the static context `ctx`. The eval code gets the `this` value `this_val` of the call
+    /// site, and the bindings of the call site from the environment closure `env`.
     fn perform_direct_eval(
         &mut self,
         heap: &mut Heap,
         arg: JsValue,
-        ctx: u32,
+        ctx: &DirectEvalContext,
+        env: Option<JsValue>,
         this_val: JsValue,
     ) -> JsResult<JsValue> {
         let Some(sid) = arg.as_str_id() else {
             return Ok(arg);
         };
-        let ctx = DirectEvalContext::decode(heap.get_str(self.prepared.str_ids[ctx as usize]));
-        self.eval_string(heap, sid, &ctx, this_val)
+        let env = env.and_then(JsValue::as_func_id);
+        self.eval_string(heap, sid, ctx, env, this_val)
     }
 
+    /// Compiles and runs the eval code `sid`. Its main function is a closure with the
+    /// upvalues of the environment closure `env`.
     fn eval_string(
         &mut self,
         heap: &mut Heap,
         sid: StrId,
         ctx: &DirectEvalContext,
+        env: Option<FuncId>,
         this_val: JsValue,
     ) -> JsResult<JsValue> {
         heap.check_execution()?;
@@ -7041,8 +8014,15 @@ impl Vm {
             None => compile_direct_eval_source(heap.get_str(sid), "<eval>", ctx),
         }
         .map_err(|e| JsError::syntax_error(e.message))?;
-        let entry_proto = self.append_module(module, heap);
-        self.call_proto(heap, entry_proto, None, this_val, &[], None)
+        let entry_proto = self.append_eval_module(module, heap);
+        let closure = env.map(|env| {
+            let mut closure = heap.get_closure(env).clone();
+            closure.proto_id = entry_proto;
+            closure.is_arrow = false;
+            closure.bound_this = None;
+            heap.alloc_closure(closure)
+        });
+        self.call_proto(heap, entry_proto, closure, this_val, &[], None)
     }
 }
 
@@ -7052,11 +8032,26 @@ impl JsInvoker for Vm {
         Some(self.prepared.module.functions[proto_id].strict)
     }
 
+    fn closure_source_text(&self, heap: &Heap, fid: FuncId) -> Option<String> {
+        let module = &self.prepared.module;
+        let range = module
+            .functions
+            .get(heap.get_closure(fid).proto_id as usize)?
+            .source;
+        if range.is_empty() {
+            return None;
+        }
+        module
+            .source
+            .get(range.start as usize..range.end as usize)
+            .map(str::to_owned)
+    }
+
     fn eval_source(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
         heap.check_execution()?;
         let module =
             compile_source(source, "<eval>").map_err(|e| JsError::syntax_error(e.message))?;
-        let entry_proto = self.append_module(module, heap);
+        let entry_proto = self.append_eval_module(module, heap);
         let global_this = JsValue::from_obj_id(heap.global_obj);
         self.call_proto(heap, entry_proto, None, global_this, &[], None)
     }
@@ -7067,14 +8062,14 @@ impl JsInvoker for Vm {
 
     fn indirect_eval_string(&mut self, heap: &mut Heap, sid: StrId) -> JsResult<JsValue> {
         let global_this = JsValue::from_obj_id(heap.global_obj);
-        self.eval_string(heap, sid, &DirectEvalContext::default(), global_this)
+        self.eval_string(heap, sid, &DirectEvalContext::default(), None, global_this)
     }
 
     fn indirect_eval(&mut self, heap: &mut Heap, source: &str) -> JsResult<JsValue> {
         heap.check_execution()?;
         let module = compile_direct_eval_source(source, "<eval>", &DirectEvalContext::default())
             .map_err(|e| JsError::syntax_error(e.message))?;
-        let entry_proto = self.append_module(module, heap);
+        let entry_proto = self.append_eval_module(module, heap);
         let global_this = JsValue::from_obj_id(heap.global_obj);
         self.call_proto(heap, entry_proto, None, global_this, &[], None)
     }
@@ -7184,6 +8179,46 @@ impl JsInvoker for Vm {
         }
     }
 
+    fn run_dynamic_import(&mut self, heap: &mut Heap, import: DynamicImport) -> JsResult<()> {
+        let referrer = import.referrer.as_deref();
+        let linked = self.load_and_link_module(heap, &import.specifier, referrer, import.is_json);
+        let (key, ns) = match linked {
+            Ok(linked) => linked,
+            Err(err) => {
+                // A load or link error rejects the promise at once.
+                let reason = error_to_js_value(heap, err);
+                heap.reject_promise(import.promise, reason);
+                return Ok(());
+            }
+        };
+        let outcome = if import.is_defer {
+            self.evaluate_deferred(heap, &key)
+        } else {
+            self.evaluate_module_by_key(heap, &key)
+                .map(|()| (ns, vec![key]))
+        };
+        self.settle_import(heap, import.promise, outcome);
+        Ok(())
+    }
+
+    fn finish_async_module(
+        &mut self,
+        heap: &mut Heap,
+        namespace: ObjId,
+        outcome: Result<JsValue, JsValue>,
+    ) -> JsResult<()> {
+        let Some(key) = self.module_key_by_ns.get(&namespace).cloned() else {
+            return Ok(());
+        };
+        match outcome {
+            Ok(_) => self.async_module_fulfilled(heap, &key),
+            Err(reason) => {
+                self.async_module_rejected(heap, &key, JsError::Thrown(reason));
+                Ok(())
+            }
+        }
+    }
+
     fn resume_async_generator(
         &mut self,
         heap: &mut Heap,
@@ -7277,13 +8312,22 @@ impl JsInvoker for Vm {
         heap.check_execution()?;
         if let Some(fid) = callee.as_func_id() {
             let cl = heap.get_closure(fid);
+            if cl.is_class_constructor {
+                cold_path();
+                return Err(class_constructor_call_error(heap, fid));
+            }
             let proto_id = cl.proto_id;
             let effective_this = cl.bound_this.unwrap_or(this_val);
             return self.call_proto(heap, proto_id, Some(fid), effective_this, args, None);
         }
+        // A native function that runs here can hold computed property keys in Rust locals
+        // while it calls back into the interpreter, so the collector counts it as nesting.
         if let Some(nid) = callee.as_native_fn_id() {
             let func = heap.native_fn(nid).func;
-            return func(heap, self, this_val, args);
+            self.enter_native_host();
+            let res = func(heap, self, this_val, args);
+            self.leave_native_host();
+            return res;
         }
         if let Some(oid) = callee.as_obj_id() {
             match heap.get_object(oid).exotic() {
@@ -7293,7 +8337,9 @@ impl JsInvoker for Vm {
                 Some(ExoticObject::BoundNative { func, state, .. }) => {
                     let (func, state) = (*func, *state);
                     let root_mark = heap.push_gc_root(JsValue::from_obj_id(state));
+                    self.enter_native_host();
                     let res = func(heap, self, JsValue::from_obj_id(state), args);
+                    self.leave_native_host();
                     heap.truncate_gc_roots(root_mark);
                     return res;
                 }
@@ -7307,14 +8353,20 @@ impl JsInvoker for Vm {
                     return self.invoke(heap, target, bound_this, &final_args);
                 }
                 Some(ExoticObject::Proxy(_)) => {
-                    return heap.proxy_apply(self, oid, this_val, args);
+                    self.enter_native_host();
+                    let res = heap.proxy_apply(self, oid, this_val, args);
+                    self.leave_native_host();
+                    return res;
                 }
                 _ => {}
             }
             if let Some(slots) = heap.native_call_slots(oid) {
                 let nid = slots.call;
                 let func = heap.native_fn(nid).func;
-                return func(heap, self, this_val, args);
+                self.enter_native_host();
+                let res = func(heap, self, this_val, args);
+                self.leave_native_host();
+                return res;
             }
         }
         Err(JsError::type_error(format!(
@@ -7352,15 +8404,12 @@ impl JsInvoker for Vm {
                     new_target,
                 );
             }
-            let proto_obj = if new_target == target {
-                heap.closure_prototype(fid)
+            let proto = if new_target == target {
+                heap.closure_instance_prototype(fid)
             } else {
-                let proto_key = heap.well_known.prototype;
-                heap.get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.object_proto)
+                prototype_from_constructor(self, heap, new_target, heap.protos.object_proto)?
             };
-            let inst = heap.alloc_object_with_proto(Some(proto_obj));
+            let inst = heap.alloc_object_with_proto_value(proto);
             let field_init = heap.get_closure(fid).field_init;
             if let Some(fi) = field_init {
                 let root_mark = heap.temp_roots_mark();
@@ -7452,26 +8501,28 @@ impl JsInvoker for Vm {
                         "Iterator is abstract and cannot be constructed directly",
                     ));
                 }
-                let proto_key = heap.well_known.prototype;
-                let proto_obj = heap
-                    .get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.iterator_proto);
+                let proto =
+                    prototype_from_constructor(self, heap, new_target, heap.protos.iterator_proto)?;
                 return Ok(JsValue::from_obj_id(
-                    heap.alloc_object_with_proto(Some(proto_obj)),
+                    heap.alloc_object_with_proto_value(proto),
                 ));
             }
             if new_target != target && Some(oid) == heap.object_ctor {
-                let proto_key = heap.well_known.prototype;
-                let proto_obj = heap
-                    .get_property_invoker(self, new_target, proto_key)?
-                    .as_obj_id()
-                    .unwrap_or(heap.protos.object_proto);
+                let proto =
+                    prototype_from_constructor(self, heap, new_target, heap.protos.object_proto)?;
                 return Ok(JsValue::from_obj_id(
-                    heap.alloc_object_with_proto(Some(proto_obj)),
+                    heap.alloc_object_with_proto_value(proto),
                 ));
             }
             custom_construct_nid = slots.and_then(|slots| slots.construct);
+        }
+        if new_target != target
+            && let Some(nid) = custom_construct_nid
+            && let Some(kind) = heap.collection_kind(nid)
+        {
+            // The collection constructors read the adder method through the prototype
+            // that `new_target` supplies, so they set it before they consume the iterable.
+            return heap.construct_collection(self, kind, args, Some(new_target));
         }
         let inst = if let Some(nid) = custom_construct_nid {
             let func = heap.native_fn(nid).func;
@@ -7508,6 +8559,32 @@ impl JsInvoker for Vm {
         }
         Ok(inst)
     }
+}
+
+/// Returns the `[[Prototype]]` for an object that `new_target` constructs: its `prototype`
+/// property when that is an Object, else `default` (ECMA-262 GetPrototypeFromConstructor).
+fn prototype_from_constructor(
+    vm: &mut Vm,
+    heap: &mut Heap,
+    new_target: JsValue,
+    default: ObjId,
+) -> JsResult<JsValue> {
+    let proto_key = heap.well_known.prototype;
+    let proto = heap.get_property_invoker(vm, new_target, proto_key)?;
+    Ok(if proto.is_object_like() {
+        proto
+    } else {
+        JsValue::from_obj_id(default)
+    })
+}
+
+/// Returns the `TypeError` for a call of the class constructor `fid` without `new`.
+#[cold]
+pub fn class_constructor_call_error(heap: &Heap, fid: FuncId) -> JsError {
+    let name = heap.get_str(heap.get_closure(fid).name);
+    JsError::type_error(format!(
+        "Class constructor {name} cannot be invoked without 'new'"
+    ))
 }
 
 /// Returns the `TypeError` for `new` on the non-constructor native function `nid`.

@@ -30,6 +30,12 @@ Keep a function handle for repeated calls. The context retains compiled
 scripts until it drops. Use `Host<T>` to share Rust state with an object.
 Enable the `serde` feature to convert JSON-compatible data with `Json<T>`.
 
+Run a context on a thread with at least 8 MiB of stack. On a smaller stack,
+such as the 2 MiB of `std::thread::spawn`, call
+`Context::set_native_stack_limit` with a limit below the stack size.
+Otherwise, runaway recursion can abort the process instead of throwing a
+`RangeError`.
+
 Use `Engine::context_with_limits` to set cooperative execution budgets or
 to request cancellation from another thread. The budgets apply to the whole
 context. Discard the context after termination.

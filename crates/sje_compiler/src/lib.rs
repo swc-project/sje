@@ -12,11 +12,13 @@ pub use compiler::{
     compile_module_source, compile_source,
 };
 pub use ir::{
-    CompiledModule, ConstValue, DirectEvalContext, ExceptionHandler, FN_NAME_PREFIX_GET,
-    FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations, Instr,
-    METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL, MODULE_NAME_DEFERRED,
-    ModuleDep, ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord,
-    ReturnHandler, UpvalueDesc,
+    CompiledModule, ConstValue, DECORATOR_FLAG_STATIC, DECORATOR_KIND_ACCESSOR,
+    DECORATOR_KIND_CLASS, DECORATOR_KIND_FIELD, DECORATOR_KIND_GETTER, DECORATOR_KIND_METHOD,
+    DECORATOR_KIND_SETTER, DirectEvalContext, EvalBinding, EvalBindingKind, ExceptionHandler,
+    FN_NAME_PREFIX_GET, FN_NAME_PREFIX_NONE, FN_NAME_PREFIX_SET, FunctionProto, GlobalDeclarations,
+    Instr, METHOD_KIND_GET, METHOD_KIND_METHOD, METHOD_KIND_SET, MODULE_NAME_ALL,
+    MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport,
+    ModuleRecord, ReturnHandler, UpvalueDesc,
 };
 pub use serialize::{decode_module, encode_module};
 
@@ -223,6 +225,17 @@ mod tests {
     }
 
     #[test]
+    fn decorators() {
+        assert!(compile_source("function d() {} class A { @d #m() {} }", "ok.js").is_ok());
+
+        assert!(
+            compile_source("function d() {} class A { @d constructor() {} }", "bad.js").is_err()
+        );
+
+        assert!(compile_source("class A { accessor x = 1; }", "ok.js").is_ok());
+    }
+
+    #[test]
     fn deduplicates_constant_pool_with_bit_exact_floats() {
         let str_mod = compile_source("const a = 'dup'; const b = 'dup';", "str.js").unwrap();
         assert_eq!(str_mod.constants.len(), 1);
@@ -263,6 +276,7 @@ mod tests {
                 is_generator: false,
                 is_async: false,
                 is_method: false,
+                is_class_constructor: false,
                 uses_arguments: false,
                 mapped_arguments: false,
                 strict: false,
@@ -273,11 +287,13 @@ mod tests {
                 ic_count: 0,
                 handlers,
                 return_handlers: Vec::new(),
+                source: Default::default(),
                 code,
             }
         }
 
         let mut no_jump_mod = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),
@@ -331,6 +347,7 @@ mod tests {
             catch_reg: 3,
         };
         let mut large_mod = CompiledModule {
+            source: Default::default(),
             module_record: Default::default(),
             strings: Vec::new(),
             constants: Vec::new(),

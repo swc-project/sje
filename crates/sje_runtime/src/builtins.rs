@@ -3,7 +3,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
-use num_traits::{FromPrimitive, Signed};
+use num_traits::{FromPrimitive, Signed, ToPrimitive};
 use sje_value::{JsValue, StrId};
 
 use crate::{
@@ -374,6 +374,9 @@ fn install_array(heap: &mut Heap) {
         let id = install_method_on_obj(heap, proto, name, arity, func);
         let key = heap.intern(name);
         heap.array_methods.insert(key, id);
+        if name == "push" {
+            heap.array_push_fn = Some(id);
+        }
     }
 
     let call_fn = heap.register_native_fn("Array", 1, builtin_array_ctor);
@@ -486,6 +489,7 @@ fn install_map(heap: &mut Heap) {
         heap.map_methods.insert(key, id);
     }
     let ctor = heap.register_native_fn("Map", 0, builtin_map_ctor);
+    heap.collection_construct_fns[0] = Some(ctor);
     heap.set_global("Map", JsValue::from_native_fn_id(ctor));
 }
 
@@ -506,6 +510,7 @@ fn install_set(heap: &mut Heap) {
         heap.set_set_method(key, id);
     }
     let ctor = heap.register_native_fn("Set", 0, builtin_set_ctor);
+    heap.collection_construct_fns[1] = Some(ctor);
     heap.set_global("Set", JsValue::from_native_fn_id(ctor));
 }
 
@@ -691,12 +696,26 @@ fn global_is_finite(
 
 fn global_parse_int(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let raw = heap.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let mut s = raw.trim_start();
+    // ToString(string) runs before ToInt32(radix), and both can call user code.
+    let raw =
+        heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let mut radix = match args.get(1).copied() {
+        Some(v) => {
+            // The radix conversion can run user code and GC; keep `raw` alive across it.
+            let root_mark = heap.push_gc_root(JsValue::from_str_id(raw));
+            let radix = heap.to_number_checked(invoker, v);
+            heap.truncate_gc_roots(root_mark);
+            sje_value::to_int32(radix?)
+        }
+        None => 0,
+    };
+    let mut s = heap
+        .get_str(raw)
+        .trim_start_matches(crate::string_proto::is_js_whitespace);
     let neg = if let Some(rest) = s.strip_prefix('-') {
         s = rest;
         true
@@ -705,11 +724,6 @@ fn global_parse_int(
         false
     } else {
         false
-    };
-
-    let mut radix = match args.get(1).copied() {
-        Some(v) if !v.is_undefined() => heap.to_int32_val(v),
-        _ => 0,
     };
 
     if radix == 0 {
@@ -728,20 +742,26 @@ fn global_parse_int(
     }
 
     let radix_u32 = radix as u32;
-    let mut acc = 0.0f64;
-    let mut parsed_any = false;
-    for ch in s.chars() {
-        match ch.to_digit(radix_u32) {
-            Some(d) => {
-                acc = acc * (radix_u32 as f64) + (d as f64);
-                parsed_any = true;
-            }
-            None => break,
-        }
-    }
-    if !parsed_any {
+    let end = s
+        .find(|c: char| c.to_digit(radix_u32).is_none())
+        .unwrap_or(s.len());
+    let digits = &s[..end];
+    if digits.is_empty() {
         return Ok(JsValue::NAN);
     }
+    let acc = if radix == 10 {
+        // `str::parse` rounds correctly; per-digit `f64` arithmetic accumulates errors.
+        digits.parse::<f64>().unwrap_or(f64::NAN)
+    } else if radix_u32.is_power_of_two() {
+        // The specification requires the exact value for radix 2, 4, 8, 16 and 32.
+        BigInt::parse_bytes(digits.as_bytes(), radix_u32)
+            .and_then(|n| n.to_f64())
+            .unwrap_or(f64::NAN)
+    } else {
+        digits.chars().fold(0.0f64, |acc, ch| {
+            acc * f64::from(radix_u32) + f64::from(ch.to_digit(radix_u32).unwrap_or(0))
+        })
+    };
     Ok(JsValue::from_number(if neg { -acc } else { acc }))
 }
 
@@ -753,7 +773,9 @@ fn global_parse_float(
 ) -> JsResult<JsValue> {
     let raw =
         heap.to_string_checked(invoker, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let s = heap.get_str(raw).trim_start();
+    let s = heap
+        .get_str(raw)
+        .trim_start_matches(crate::string_proto::is_js_whitespace);
     if s.starts_with("Infinity") || s.starts_with("+Infinity") {
         return Ok(JsValue::from_f64(f64::INFINITY));
     }
@@ -1203,28 +1225,38 @@ fn builtin_symbol(
 
 // --- console ---
 
-fn format_console_args(heap: &Heap, args: &[JsValue]) -> String {
+fn format_console_args(heap: &mut Heap, invoker: &mut dyn JsInvoker, args: &[JsValue]) -> String {
     let mut line = String::new();
     for (idx, &arg) in args.iter().enumerate() {
         if idx > 0 {
             line.push(' ');
         }
-        line.push_str(&heap.format_console_value(arg, 0));
+        line.push_str(&heap.format_console_value_invoking(invoker, arg));
     }
     line
 }
 
 fn console_line(heap: &mut Heap, mut line: String, stderr: bool) {
     if heap.console_groups > 0 {
-        line.insert_str(0, &"  ".repeat(heap.console_groups));
+        let indent = "  ".repeat(heap.console_groups);
+        if line.contains('\n') {
+            line = line.replace('\n', &format!("\n{indent}"));
+        }
+        line.insert_str(0, &indent);
     }
     if let Some(buf) = &mut heap.captured_output {
         buf.push(line);
     } else if stderr {
-        eprintln!("{line}");
+        write_console_line(&mut std::io::stderr().lock(), &line);
     } else {
-        println!("{line}");
+        write_console_line(&mut std::io::stdout().lock(), &line);
     }
+}
+
+/// Writes `line` and a newline to `out`. A failed write, such as one to a pipe whose
+/// reader has exited, is ignored so that console output never aborts the script.
+fn write_console_line(out: &mut dyn std::io::Write, line: &str) {
+    let _ = writeln!(out, "{line}");
 }
 
 fn console_label(
@@ -1241,48 +1273,48 @@ fn console_label(
 
 fn console_log(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    console_line(heap, format_console_args(heap, args), false);
+    let line = format_console_args(heap, invoker, args);
+    console_line(heap, line, false);
     Ok(JsValue::UNDEFINED)
 }
 
 fn console_warn(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    console_line(heap, format_console_args(heap, args), true);
+    let line = format_console_args(heap, invoker, args);
+    console_line(heap, line, true);
     Ok(JsValue::UNDEFINED)
 }
 
 fn console_dir(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    console_line(
-        heap,
-        heap.format_console_value(args.first().copied().unwrap_or(JsValue::UNDEFINED), 0),
-        false,
-    );
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let line = heap.format_console_value_invoking(invoker, value);
+    console_line(heap, line, false);
     Ok(JsValue::UNDEFINED)
 }
 
 fn console_trace(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let line = if args.is_empty() {
         "Trace".to_owned()
     } else {
-        format!("Trace: {}", format_console_args(heap, args))
+        format!("Trace: {}", format_console_args(heap, invoker, args))
     };
     console_line(heap, line, true);
     Ok(JsValue::UNDEFINED)
@@ -1290,12 +1322,13 @@ fn console_trace(
 
 fn console_group(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     if !args.is_empty() {
-        console_line(heap, format_console_args(heap, args), false);
+        let line = format_console_args(heap, invoker, args);
+        console_line(heap, line, false);
     }
     heap.console_groups += 1;
     Ok(JsValue::UNDEFINED)
@@ -1352,7 +1385,7 @@ fn console_count_reset(
 
 fn console_assert(
     heap: &mut Heap,
-    _: &mut dyn JsInvoker,
+    invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
@@ -1360,7 +1393,7 @@ fn console_assert(
         let line = if args.len() > 1 {
             format!(
                 "Assertion failed: {}",
-                format_console_args(heap, &args[1..])
+                format_console_args(heap, invoker, &args[1..])
             )
         } else {
             "Assertion failed".to_owned()
@@ -1398,7 +1431,7 @@ fn print_timer(
         let mut line = format!("{label}: {ms:.3}ms");
         if !end && args.len() > 1 {
             line.push(' ');
-            line.push_str(&format_console_args(heap, &args[1..]));
+            line.push_str(&format_console_args(heap, invoker, &args[1..]));
         }
         console_line(heap, line, false);
     }
@@ -1936,17 +1969,20 @@ fn string_from_code_point(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let mut out = String::with_capacity(args.len());
+    let mut units = Vec::with_capacity(args.len());
     for &arg in args {
         let cp = heap.to_number_checked(invoker, arg)?;
         if !cp.is_finite() || cp.fract() != 0.0 || !(0.0..=0x10_FFFF as f64).contains(&cp) {
             return Err(JsError::range_error("Invalid code point"));
         }
-        if let Some(ch) = char::from_u32(cp as u32) {
-            out.push(ch);
+        // A surrogate code point is its own code unit, so adjacent halves pair up.
+        let cp = cp as u32;
+        match char::from_u32(cp) {
+            Some(ch) => units.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
+            None => units.push(cp as u16),
         }
     }
-    Ok(JsValue::from_str_id(heap.alloc_string(out)))
+    Ok(JsValue::from_str_id(heap.alloc_utf16(&units)))
 }
 
 fn string_split(
@@ -2106,6 +2142,7 @@ fn string_replace_string(
                 } else {
                     s.replacen(search, template, 1)
                 };
+                crate::string_proto::check_string_bytes(heap, out.len())?;
                 return Ok(JsValue::from_str_id(heap.alloc_string(out)));
             }
         }
@@ -2154,9 +2191,9 @@ fn string_replace_string(
             end_of_last = p + search.len();
         }
         out.extend_from_slice(&units[end_of_last..]);
-        Ok(JsValue::from_str_id(
-            heap.alloc_string(String::from_utf16_lossy(&out)),
-        ))
+        let out = String::from_utf16_lossy(&out);
+        crate::string_proto::check_string_bytes(heap, out.len())?;
+        Ok(JsValue::from_str_id(heap.alloc_string(out)))
     })();
     heap.truncate_gc_roots(mark);
     res
@@ -2641,11 +2678,18 @@ fn array_join(
                 (js_str.as_str(), js_str.is_ascii())
             }
         };
+        // A string with an unpaired surrogate needs its exact UTF-16 units, which only
+        // the general path keeps.
+        let sep_unpaired =
+            matches!(sep, JoinSep::Str(sid) if !sep_is_ascii && heap.unpaired_units(sid).is_some());
         let strings = &heap.strings;
         let elems = &heap.get_array(aid).elements;
         if elems.len() >= len {
             let slice = &elems[..len];
             let (mut total_len, mut len_overflow) = sep_str.len().overflowing_mul(len - 1);
+            // `total_len` estimates 16 bytes for a number or a BigInt that is not an
+            // `Int32`, which only gives a capacity: its text has one byte at least.
+            let mut estimated = 0usize;
             let mut ascii_flags = if sep_is_ascii {
                 crate::heap::STR_FLAG_ASCII
             } else {
@@ -2653,10 +2697,17 @@ fn array_join(
             };
             let mut all_strings = true;
             let mut has_other = false;
-            let mut fast_ok = true;
+            let mut fast_ok = !sep_unpaired;
             for &el in slice {
+                if !fast_ok {
+                    break;
+                }
                 if let Some(sid) = el.as_str_id() {
                     let js_str = strings[sid.index()].as_ref().expect("valid StrId");
+                    if !js_str.is_ascii() && heap.unpaired_units(sid).is_some() {
+                        fast_ok = false;
+                        break;
+                    }
                     let (next, ovf) = total_len.overflowing_add(js_str.len());
                     total_len = next;
                     len_overflow |= ovf;
@@ -2675,6 +2726,7 @@ fn array_join(
                         len_overflow |= ovf;
                     } else if el.as_f64_only().is_some() || el.is_bigint() {
                         has_other = true;
+                        estimated += 1;
                         let (next, ovf) = total_len.overflowing_add(16);
                         total_len = next;
                         len_overflow |= ovf;
@@ -2684,7 +2736,12 @@ fn array_join(
                     }
                 }
             }
-            if fast_ok && !len_overflow {
+            if fast_ok
+                && (len_overflow || total_len - 15 * estimated > crate::heap::MAX_STRING_BYTES)
+            {
+                return Err(JsError::range_error("Invalid string length"));
+            }
+            if fast_ok {
                 if !has_other && total_len == 0 {
                     return Ok(JsValue::from_str_id(heap.well_known.empty));
                 }
@@ -2786,7 +2843,7 @@ fn array_join(
                     ));
                 }
 
-                let mut out = String::with_capacity(total_len);
+                let mut out = String::with_capacity(total_len.min(crate::heap::MAX_STRING_BYTES));
                 let mut i32_buf = [0u8; 12];
                 let push_elem = |out: &mut String, i32_buf: &mut [u8; 12], el: JsValue| {
                     if let Some(sid) = el.as_str_id() {
@@ -2814,6 +2871,10 @@ fn array_join(
                         push_elem(&mut out, &mut i32_buf, el);
                     }
                 }
+                // The estimate for a non-integer number can be too small.
+                if out.len() > crate::heap::MAX_STRING_BYTES {
+                    return Err(JsError::range_error("Invalid string length"));
+                }
 
                 return Ok(JsValue::from_str_id(
                     heap.alloc_string_with_ascii(out, all_ascii),
@@ -2822,18 +2883,26 @@ fn array_join(
         }
     }
 
-    let sep_owned = match sep {
-        JoinSep::Comma => ",".to_owned(),
-        JoinSep::Str(sid) => heap.get_str(sid).to_owned(),
+    let sep_sid = match sep {
+        JoinSep::Comma => None,
+        JoinSep::Str(sid) => Some(sid),
     };
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(this_val);
+    if let Some(sid) = sep_sid {
+        // A converted separator is reachable only through this local, so an
+        // element getter or `toString()` that collects garbage must not free it.
+        heap.push_temp_root(JsValue::from_str_id(sid));
+    }
     heap.active_array_joins.push(this_val);
-    let res = (|| -> JsResult<String> {
-        let mut out = String::new();
+    let res = (|| -> JsResult<array_proto::JoinBuf> {
+        let mut out = array_proto::JoinBuf::default();
         for idx in 0..len {
             if idx > 0 {
-                out.push_str(&sep_owned);
+                out.push_sep(heap, sep_sid);
+            }
+            if out.len() > crate::heap::MAX_STRING_BYTES {
+                return Err(JsError::range_error("Invalid string length"));
             }
             let el =
                 heap.get_element_invoker(invoker, this_val, JsValue::from_number(idx as f64))?;
@@ -2843,14 +2912,18 @@ fn array_join(
                 let sid_res = heap.to_string_checked(invoker, el);
                 heap.truncate_temp_roots(el_mark);
                 let sid = sid_res?;
-                out.push_str(heap.get_str(sid));
+                out.push(heap, sid);
             }
+        }
+        if out.len() > crate::heap::MAX_STRING_BYTES {
+            return Err(JsError::range_error("Invalid string length"));
         }
         Ok(out)
     })();
     heap.active_array_joins.pop();
     heap.truncate_temp_roots(root_mark);
-    Ok(JsValue::from_str_id(heap.alloc_string(res?)))
+    let out = res?.finish(heap);
+    Ok(JsValue::from_str_id(out))
 }
 
 fn array_reverse(
@@ -2895,6 +2968,53 @@ fn proxy_is_key_enumerable(
     Ok(heap.to_boolean(is_enum))
 }
 
+/// Returns the own enumerable string keys of the object `target` (the keys that
+/// `Object.keys` lists), as string values. The keys of a proxy are pushed as temporary roots
+/// onto the caller's root stack.
+pub fn enumerable_own_string_keys(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    target: JsValue,
+) -> JsResult<Vec<JsValue>> {
+    if let Some(oid) = target.as_obj_id() {
+        if heap.is_proxy_obj(oid) {
+            let own_keys = heap.proxy_own_keys(invoker, oid)?;
+            for &k in &own_keys {
+                if let PropKey::Str(s) = k {
+                    heap.push_temp_root(JsValue::from_str_id(s));
+                }
+            }
+            let k_enum = heap.intern("enumerable");
+            let mut out = Vec::new();
+            for k in own_keys {
+                if let PropKey::Str(s) = k
+                    && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
+                {
+                    out.push(JsValue::from_str_id(s));
+                }
+            }
+            Ok(out)
+        } else {
+            if heap.is_module_namespace(oid) {
+                heap.check_module_exports_initialized(oid)?;
+            }
+            Ok(heap
+                .object_own_keys_mut(oid)
+                .into_iter()
+                .map(JsValue::from_str_id)
+                .collect())
+        }
+    } else if let Some(aid) = target.as_arr_id() {
+        heap.array_enumerable_own_keys(aid)
+    } else {
+        Ok(heap
+            .extra_props_enumerable_keys(target)?
+            .into_iter()
+            .map(JsValue::from_str_id)
+            .collect())
+    }
+}
+
 fn object_keys(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
@@ -2905,45 +3025,7 @@ fn object_keys(
     heap.module_namespace_evaluate_val(invoker, target, None)?;
     let root_mark = heap.temp_roots_mark();
     heap.push_temp_root(target);
-    let res = (|| -> JsResult<Vec<JsValue>> {
-        if let Some(oid) = target.as_obj_id() {
-            if heap.is_proxy_obj(oid) {
-                let own_keys = heap.proxy_own_keys(invoker, oid)?;
-                for &k in &own_keys {
-                    if let PropKey::Str(s) = k {
-                        heap.push_temp_root(JsValue::from_str_id(s));
-                    }
-                }
-                let k_enum = heap.intern("enumerable");
-                let mut out = Vec::new();
-                for k in own_keys {
-                    if let PropKey::Str(s) = k
-                        && proxy_is_key_enumerable(heap, invoker, oid, s, k_enum)?
-                    {
-                        out.push(JsValue::from_str_id(s));
-                    }
-                }
-                Ok(out)
-            } else {
-                if heap.is_module_namespace(oid) {
-                    heap.check_module_exports_initialized(oid)?;
-                }
-                Ok(heap
-                    .object_own_keys_mut(oid)
-                    .into_iter()
-                    .map(JsValue::from_str_id)
-                    .collect())
-            }
-        } else if let Some(aid) = target.as_arr_id() {
-            Ok(heap.array_enumerable_index_keys(aid))
-        } else {
-            Ok(heap
-                .extra_props_enumerable_keys(target)?
-                .into_iter()
-                .map(JsValue::from_str_id)
-                .collect())
-        }
-    })();
+    let res = enumerable_own_string_keys(heap, invoker, target);
     let out = res.map(|keys| JsValue::from_arr_id(heap.alloc_array(keys)));
     heap.truncate_temp_roots(root_mark);
     out
@@ -2999,25 +3081,19 @@ fn object_values(
             }
         } else if let Some(aid) = target.as_arr_id() {
             if heap.get_array(aid).extra_props.is_some() {
-                let len = heap.get_array(aid).elements.len();
-                for i in 0..len {
-                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                        continue;
-                    };
-                    let s = heap.intern(&i.to_string());
-                    let v = if let Some(e) = heap.get_array(aid).extra_props
-                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                let keys = heap.array_own_str_keys(aid)?;
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    // A getter can remove or hide a later property.
+                    if !heap
+                        .get_own_prop_attrs_val(target, PropKey::Str(k))
+                        .is_some_and(|a| a.enumerable)
                     {
-                        if !attrs.enumerable {
-                            continue;
-                        }
-                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
-                    } else if elem.is_empty() {
-                        // A hole is not an own property.
                         continue;
-                    } else {
-                        elem
-                    };
+                    }
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                     heap.push_temp_root(v);
                     vals.push(v);
                 }
@@ -3103,27 +3179,21 @@ fn object_entries(
             }
         } else if let Some(aid) = target.as_arr_id() {
             if heap.get_array(aid).extra_props.is_some() {
-                let len = heap.get_array(aid).elements.len();
-                for i in 0..len {
-                    let Some(elem) = heap.get_array(aid).elements.get(i).copied() else {
-                        continue;
-                    };
-                    let s = heap.intern(&i.to_string());
-                    let v = if let Some(e) = heap.get_array(aid).extra_props
-                        && let Some(attrs) = heap.get_own_prop_attrs(e, PropKey::Str(s))
+                let keys = heap.array_own_str_keys(aid)?;
+                for &k in &keys {
+                    heap.push_temp_root(JsValue::from_str_id(k));
+                }
+                for k in keys {
+                    // A getter can remove or hide a later property.
+                    if !heap
+                        .get_own_prop_attrs_val(target, PropKey::Str(k))
+                        .is_some_and(|a| a.enumerable)
                     {
-                        if !attrs.enumerable {
-                            continue;
-                        }
-                        heap.get_prop_key_invoker(invoker, target, PropKey::Str(s))?
-                    } else if elem.is_empty() {
-                        // A hole is not an own property.
                         continue;
-                    } else {
-                        elem
-                    };
+                    }
+                    let v = heap.get_prop_key_invoker(invoker, target, PropKey::Str(k))?;
                     let pair =
-                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(s), v]));
+                        JsValue::from_arr_id(heap.alloc_array(vec![JsValue::from_str_id(k), v]));
                     heap.push_temp_root(pair);
                     pairs.push(pair);
                 }
@@ -4019,17 +4089,12 @@ fn collection_adder(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     collection: JsValue,
-    proto: sje_value::ObjId,
+    proto: JsValue,
     name: &str,
     builtin: Option<sje_value::NativeFnId>,
 ) -> JsResult<Option<JsValue>> {
     let key = PropKey::Str(heap.intern(name));
-    let adder = heap.get_prop_key_with_receiver_invoker(
-        invoker,
-        JsValue::from_obj_id(proto),
-        key,
-        collection,
-    )?;
+    let adder = heap.get_prop_key_with_receiver_invoker(invoker, proto, key, collection)?;
     if !heap.is_callable_val(adder) {
         return Err(JsError::type_error(format!(
             "'{name}' of the new collection is not a function"
@@ -4042,22 +4107,108 @@ fn collection_adder(
     Ok(Some(adder))
 }
 
+/// Returns the `[[Prototype]]` of a collection that the constructor creates for
+/// `new_target`: its `prototype` property when that is an object, and `intrinsic`
+/// otherwise (`OrdinaryCreateFromConstructor`). The constructor reads the adder method
+/// through this prototype, so a subclass override of `set` or `add` runs for the entries
+/// of the iterable.
+pub(crate) fn collection_prototype(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    new_target: Option<JsValue>,
+    intrinsic: sje_value::ObjId,
+) -> JsResult<JsValue> {
+    if let Some(new_target) = new_target {
+        let proto_key = heap.well_known.prototype;
+        let proto = heap.get_property_invoker(invoker, new_target, proto_key)?;
+        if proto.is_object_like() {
+            return Ok(proto);
+        }
+    }
+    Ok(JsValue::from_obj_id(intrinsic))
+}
+
+/// The collection constructors that `Reflect.construct` and `super()` run with a
+/// `new.target`, which determines the prototype of the new collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionKind {
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+}
+
+impl Heap {
+    /// Returns which collection constructor the native function `construct` is.
+    pub fn collection_kind(&self, construct: sje_value::NativeFnId) -> Option<CollectionKind> {
+        self.collection_construct_fns
+            .iter()
+            .position(|f| *f == Some(construct))
+            .map(|i| {
+                [
+                    CollectionKind::Map,
+                    CollectionKind::Set,
+                    CollectionKind::WeakMap,
+                    CollectionKind::WeakSet,
+                ][i]
+            })
+    }
+
+    /// Constructs a `Map`, `Set`, `WeakMap` or `WeakSet` for `new_target`.
+    pub fn construct_collection(
+        &mut self,
+        invoker: &mut dyn JsInvoker,
+        kind: CollectionKind,
+        args: &[JsValue],
+        new_target: Option<JsValue>,
+    ) -> JsResult<JsValue> {
+        match kind {
+            CollectionKind::Map => construct_map(self, invoker, args, new_target),
+            CollectionKind::Set => construct_set(self, invoker, args, new_target),
+            CollectionKind::WeakMap => {
+                crate::weak::construct_weak_map(self, invoker, args, new_target)
+            }
+            CollectionKind::WeakSet => {
+                crate::weak::construct_weak_set(self, invoker, args, new_target)
+            }
+        }
+    }
+}
+
 fn builtin_map_ctor(
     heap: &mut Heap,
     invoker: &mut dyn JsInvoker,
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    construct_map(heap, invoker, args, None)
+}
+
+fn construct_map(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    new_target: Option<JsValue>,
+) -> JsResult<JsValue> {
+    let intrinsic = heap.protos.map_proto;
+    let proto = collection_prototype(heap, invoker, new_target, intrinsic)?;
     let mid = heap.alloc_map();
     let map = JsValue::from_map_id(mid);
+    let root_mark = heap.push_gc_root(map);
+    if proto != JsValue::from_obj_id(intrinsic) {
+        heap.push_gc_root(proto);
+        if let Err(err) = heap.set_prototype_of_val(invoker, map, proto) {
+            heap.truncate_gc_roots(root_mark);
+            return Err(err);
+        }
+    }
     let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        heap.truncate_gc_roots(root_mark);
         return Ok(map);
     };
-    let root_mark = heap.push_gc_root(map);
     let res = (|| {
         let k_set = heap.intern("set");
         let builtin = heap.map_methods.get(&k_set).copied();
-        let proto = heap.protos.map_proto;
         let adder = collection_adder(heap, invoker, map, proto, "set", builtin)?;
         heap.add_entries_from_iterable(invoker, src, &mut |heap, invoker, k, v| {
             if let Some(adder) = adder {
@@ -4072,7 +4223,7 @@ fn builtin_map_ctor(
                 map.entries.push(Some((k, v)));
                 map.index.insert(ck, slot);
                 map.len += 1;
-                heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+                heap.charge_map_entry();
             }
             Ok(())
         })
@@ -4124,7 +4275,7 @@ fn map_set(
         map.entries.push(Some((key, val)));
         map.index.insert(ck, slot);
         map.len += 1;
-        heap.charge_heap(size_of::<Option<(JsValue, JsValue)>>());
+        heap.charge_map_entry();
     }
     Ok(this_val)
 }
@@ -4270,16 +4421,34 @@ fn builtin_set_ctor(
     _: JsValue,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    construct_set(heap, invoker, args, None)
+}
+
+fn construct_set(
+    heap: &mut Heap,
+    invoker: &mut dyn JsInvoker,
+    args: &[JsValue],
+    new_target: Option<JsValue>,
+) -> JsResult<JsValue> {
+    let intrinsic = heap.protos.set_proto;
+    let proto = collection_prototype(heap, invoker, new_target, intrinsic)?;
     let sid = heap.alloc_set();
     let set = JsValue::from_set_id(sid);
+    let root_mark = heap.push_gc_root(set);
+    if proto != JsValue::from_obj_id(intrinsic) {
+        heap.push_gc_root(proto);
+        if let Err(err) = heap.set_prototype_of_val(invoker, set, proto) {
+            heap.truncate_gc_roots(root_mark);
+            return Err(err);
+        }
+    }
     let Some(&src) = args.first().filter(|v| !v.is_nullish()) else {
+        heap.truncate_gc_roots(root_mark);
         return Ok(set);
     };
-    let root_mark = heap.push_gc_root(set);
     let res = (|| {
         let k_add = heap.intern("add");
         let builtin = heap.set_methods.get(&k_add).copied();
-        let proto = heap.protos.set_proto;
         let Some(adder) = collection_adder(heap, invoker, set, proto, "add", builtin)? else {
             // The built-in `add` runs no user code and the new set is not reachable from
             // the iterator, so collecting the values first is not observable.
@@ -4318,7 +4487,7 @@ fn insert_set_value(heap: &mut Heap, sid: sje_value::SetId, item: JsValue) {
         set.entries.push(Some(item));
         set.index.insert(ck, slot);
         set.len += 1;
-        heap.charge_heap(size_of::<Option<JsValue>>());
+        heap.charge_set_entry();
     }
 }
 
@@ -4343,7 +4512,7 @@ fn set_add(
         set.entries.push(Some(val));
         set.index.insert(ck, slot);
         set.len += 1;
-        heap.charge_heap(size_of::<Option<JsValue>>());
+        heap.charge_set_entry();
     }
     Ok(this_val)
 }

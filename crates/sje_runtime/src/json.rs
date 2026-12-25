@@ -51,7 +51,7 @@ impl<'a> JsonSource<'a> {
         let text = &self.text[span.clone()];
         if self.surrogates.is_empty() || !text.contains(char::REPLACEMENT_CHARACTER) {
             return if intern {
-                heap.intern(text)
+                heap.intern_weak(text)
             } else {
                 heap.alloc_str(text)
             };
@@ -509,7 +509,11 @@ fn write_json_value(
         }
         out.push(']');
         seen.remove(&val.raw_bits());
-    } else if let Some(oid) = val.as_obj_id() {
+    } else if let Some(oid) = val
+        .as_obj_id()
+        // A `Map`, `Set`, or error keeps its own properties in an extra object.
+        .or_else(|| heap.aux_extra_props(val))
+    {
         if !seen.insert(val.raw_bits()) {
             return Err(JsError::type_error("Converting circular structure to JSON"));
         }

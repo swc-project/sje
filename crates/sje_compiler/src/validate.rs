@@ -62,6 +62,13 @@ pub(crate) fn validate_module(module: &CompiledModule) -> Result<(), &'static st
         if !str_ok(func.name_str) {
             return Err("function name out of range");
         }
+        let source = func.source;
+        if !source.is_empty()
+            && !(module.source.is_char_boundary(source.start as usize)
+                && module.source.is_char_boundary(source.end as usize))
+        {
+            return Err("function source range out of range");
+        }
         cx.check_function()?;
     }
     Ok(())
@@ -211,9 +218,9 @@ impl<'a> FuncCx<'a> {
             | Instr::GetGlobalOrUndef { dst, name }
             | Instr::DeleteGlobal { dst, name }
             | Instr::GetSuperProp { dst, key: name } => self.reg(dst) && self.str(name),
-            Instr::SetGlobal { name, src } | Instr::CheckTdz { src, name } => {
-                self.reg(src) && self.str(name)
-            }
+            Instr::SetGlobal { name, src }
+            | Instr::InitGlobal { name, src }
+            | Instr::CheckTdz { src, name } => self.reg(src) && self.str(name),
             Instr::DeclareGlobals { decls: msg }
             | Instr::ThrowTypeError { msg }
             | Instr::ThrowReferenceError { msg } => self.str(msg),
@@ -286,6 +293,17 @@ impl<'a> FuncCx<'a> {
             | Instr::Return { val: reg }
             | Instr::Throw { val: reg }
             | Instr::IterClose { iter: reg } => self.reg(reg),
+            Instr::AddDisposable { dst, src, .. } => self.reg(dst) && self.reg(src),
+            Instr::NewDecoratorContext {
+                dst, name, inits, ..
+            } => self.reg(dst) && self.reg(name) && self.reg(inits),
+            Instr::CloseDecoratorContext { ctx } => self.reg(ctx),
+            Instr::RunInitializers {
+                list,
+                this_reg,
+                val,
+                ..
+            } => self.reg(list) && self.reg(this_reg) && self.reg(val),
             Instr::Jump { target } => self.pc(target),
             Instr::JumpIfFalse { cond: reg, target }
             | Instr::JumpIfTrue { cond: reg, target }

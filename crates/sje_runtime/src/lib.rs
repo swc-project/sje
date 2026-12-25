@@ -6,6 +6,7 @@ mod array_proto;
 pub mod binary;
 pub mod builtins;
 pub mod builtins_ext;
+pub mod decorators;
 pub mod disposable;
 pub mod error;
 pub mod exotic;
@@ -23,8 +24,10 @@ mod regexp_protocol;
 #[rustfmt::skip]
 mod regexp_unicode_tables;
 pub mod shape;
+mod shared_string;
 mod string_proto;
 pub mod temporal;
+mod utf16_index;
 pub mod weak;
 pub mod wrapper;
 
@@ -32,9 +35,9 @@ pub use binary::{ArrayBufferState, DataViewState, TypedArrayKind, TypedArrayStat
 
 pub use error::{JsError, JsResult};
 pub use exotic::{
-    AsyncGenRequest, BoundFunctionState, ExoticObject, GeneratorResumeKind, GeneratorState,
-    GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask, PromiseReaction,
-    PromiseState, PromiseStatus,
+    AsyncGenRequest, BoundFunctionState, DynamicImport, ExoticObject, GeneratorResumeKind,
+    GeneratorState, GeneratorStatus, IterKind, IteratorHelperState, IteratorRecord, Microtask,
+    PromiseReaction, PromiseState, PromiseStatus,
 };
 pub use for_in::FOR_IN_DENSE_ARRAY;
 pub use global_env::{GlobalDeclarationNames, GlobalLexical};
@@ -320,6 +323,7 @@ mod tests {
             bound_this: None,
             is_arrow: false,
             is_constructor: true,
+            is_class_constructor: false,
             has_prototype: true,
             generator: GeneratorKind::None,
             extra_props: None,
@@ -515,6 +519,28 @@ mod tests {
 
     fn strs_of<'a>(heap: &'a Heap, ids: &[StrId]) -> Vec<&'a str> {
         ids.iter().map(|&id| heap.get_str(id)).collect()
+    }
+
+    #[test]
+    fn array_push_intrinsic_tracking() {
+        let mut heap = Heap::new();
+        let push = heap.well_known.push;
+        let proto = heap.protos.array_proto;
+        assert!(heap.array_push_is_intrinsic());
+
+        let extra = heap.intern("extra");
+        heap.set_object_prop(proto, extra, JsValue::from_i32(1));
+        assert!(heap.array_push_is_intrinsic());
+
+        let original = heap.get_object_prop(proto, push);
+        heap.set_object_prop(proto, push, JsValue::from_i32(2));
+        assert!(!heap.array_push_is_intrinsic());
+
+        heap.set_object_prop(proto, push, original);
+        assert!(heap.array_push_is_intrinsic());
+
+        heap.delete_object_prop(proto, push);
+        assert!(!heap.array_push_is_intrinsic());
     }
 
     #[test]
@@ -786,7 +812,10 @@ mod tests {
 
         let utf8_sample = JsValue::from_str_id(heap.alloc_string("aé😀".to_owned()));
         let utf8_chars = call_string_split(&mut heap, utf8_sample, &[empty_str]).unwrap();
-        assert_eq!(strs_of(&heap, &utf8_chars), vec!["a", "é", "😀"]);
+        assert_eq!(utf8_chars.len(), 4);
+        assert_eq!(strs_of(&heap, &utf8_chars[..2]), vec!["a", "é"]);
+        assert_eq!(heap.string_units(utf8_chars[2]), [0xd83d]);
+        assert_eq!(heap.string_units(utf8_chars[3]), [0xde00]);
 
         assert!(call_string_split(&mut heap, JsValue::NULL, &[comma]).is_err());
 
@@ -901,6 +930,91 @@ mod tests {
             heap.get_str(after_gc_parts[319].as_str_id().unwrap()),
             "t319"
         );
+    }
+
+    fn set_weak_prop(heap: &mut Heap, obj: ObjId, name: &str) -> StrId {
+        let key = heap.intern_weak(name);
+        heap.set_object_prop(obj, key, JsValue::from_i32(1));
+        key
+    }
+
+    #[test]
+    fn weak_interned_keys_gc() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        let base_shapes = heap.shapes.live_len();
+
+        let dead = heap.alloc_object();
+        let dead_key = set_weak_prop(&mut heap, dead, "weak-dead");
+        heap.collect_garbage(&[]);
+        assert!(heap.strings[dead_key.index()].is_none());
+        assert_eq!(heap.shapes.live_len(), base_shapes);
+
+        let live = heap.alloc_object();
+        let live_key = set_weak_prop(&mut heap, live, "weak-live");
+        heap.collect_garbage(&[JsValue::from_obj_id(live)]);
+        assert_eq!(heap.get_str(live_key), "weak-live");
+        assert_eq!(heap.intern_weak("weak-live"), live_key);
+        assert_eq!(heap.get_object_prop(live, live_key), JsValue::from_i32(1));
+        assert_eq!(heap.shapes.live_len(), base_shapes + 1);
+    }
+
+    #[test]
+    fn weak_interned_key_pinning() {
+        let mut heap = Heap::new();
+        let obj = heap.alloc_object();
+        let weak = set_weak_prop(&mut heap, obj, "weak-then-pinned");
+        let pinned = heap.intern("weak-then-pinned");
+        assert_eq!(pinned, weak);
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.get_str(pinned), "weak-then-pinned");
+        assert_eq!(heap.intern("weak-then-pinned"), pinned);
+
+        let again = heap.alloc_object();
+        heap.set_object_prop(again, pinned, JsValue::from_i32(2));
+        assert_eq!(heap.get_object_prop(again, pinned), JsValue::from_i32(2));
+    }
+
+    #[test]
+    fn weak_interned_shape_chain_gc() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        let base_shapes = heap.shapes.live_len();
+        let fixed = heap.intern("fixed-first");
+
+        let parent = heap.alloc_object();
+        heap.set_object_prop(parent, fixed, JsValue::from_i32(0));
+        let child = heap.alloc_object();
+        heap.set_object_prop(child, fixed, JsValue::from_i32(0));
+        let weak = set_weak_prop(&mut heap, child, "weak-second");
+        let both = [JsValue::from_obj_id(parent), JsValue::from_obj_id(child)];
+        heap.collect_garbage(&both);
+        assert_eq!(heap.get_object_prop(child, weak), JsValue::from_i32(1));
+        assert_eq!(heap.shapes.live_len(), base_shapes + 2);
+
+        heap.collect_garbage(&[JsValue::from_obj_id(parent)]);
+        assert_eq!(heap.shapes.live_len(), base_shapes + 1);
+        let rebuilt = set_weak_prop(&mut heap, parent, "weak-second");
+        assert_eq!(heap.get_object_prop(parent, rebuilt), JsValue::from_i32(1));
+        assert_eq!(heap.get_object_prop(parent, fixed), JsValue::from_i32(0));
+    }
+
+    #[test]
+    fn weak_interned_keys_stay_while_unswept() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        let base_shapes = heap.shapes.live_len();
+        let obj = heap.alloc_object();
+        let key = set_weak_prop(&mut heap, obj, "weak-nested");
+        heap.set_weak_intern_sweep(false);
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.get_str(key), "weak-nested");
+        assert_eq!(heap.shapes.live_len(), base_shapes + 1);
+
+        heap.set_weak_intern_sweep(true);
+        heap.collect_garbage(&[]);
+        assert!(heap.strings[key.index()].is_none());
+        assert_eq!(heap.shapes.live_len(), base_shapes);
     }
 
     #[test]
@@ -1317,6 +1431,43 @@ mod tests {
     }
 
     #[test]
+    fn gc_threshold_scales_with_live_heap() {
+        let mut heap = Heap::new();
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 100_000);
+
+        let live: Vec<JsValue> = (0..300_000)
+            .map(|_| JsValue::from_obj_id(heap.alloc_object()))
+            .collect();
+        let holder = JsValue::from_arr_id(heap.alloc_array(live));
+        heap.collect_garbage(&[holder]);
+        assert!(heap.gc_threshold >= 300_000);
+
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 100_000);
+
+        heap.set_gc_threshold(8);
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.gc_threshold, 8);
+    }
+
+    #[test]
+    fn container_growth_counts_toward_gc_trigger() {
+        let mut heap = Heap::new();
+        let before = heap.alloc_since_gc;
+        for _ in 0..100 {
+            heap.charge_map_entry();
+        }
+        assert!(heap.alloc_since_gc > before);
+
+        let before = heap.alloc_since_gc;
+        for _ in 0..1000 {
+            heap.charge_array_growth(1).unwrap();
+        }
+        assert!(heap.alloc_since_gc > before);
+    }
+
+    #[test]
     fn object_slot_pool_delete_and_gc_recycling() {
         let mut heap = Heap::new();
         let keys: Vec<StrId> = ["a", "b", "c", "d", "e"]
@@ -1436,8 +1587,93 @@ mod tests {
         m.captures[0].unwrap().1
     }
 
+    fn regexp_match_span(pattern: &str, input: &str) -> Option<(usize, usize)> {
+        let m = CompiledRegExp::compile(pattern, "")
+            .unwrap()
+            .exec_at(input, 0)?;
+        m.captures[0]
+    }
+
     fn regexp_rejects(pattern: &str, flags: &str) -> bool {
         CompiledRegExp::compile(pattern, flags).is_err()
+    }
+
+    #[test]
+    fn regexp_ignore_case_canonicalize() {
+        assert!(regexp_matches("b", "i", "B"));
+        assert!(regexp_matches("\u{e9}", "i", "\u{c9}"));
+        assert!(regexp_matches("[\u{430}-\u{44f}]", "i", "\u{416}"));
+
+        assert!(!regexp_matches("k", "i", "\u{212A}"));
+        assert!(!regexp_matches("[a-z]", "i", "\u{212A}"));
+        assert!(regexp_matches("k", "iu", "\u{212A}"));
+
+        assert!(!regexp_matches("s", "i", "\u{17F}"));
+        assert!(regexp_matches("s", "iu", "\u{17F}"));
+
+        assert!(regexp_matches("\u{3c3}", "i", "\u{3c2}"));
+        assert!(regexp_matches("\u{3a3}", "i", "\u{3c2}"));
+        assert!(regexp_matches("[\u{3b1}-\u{3c9}]", "i", "\u{3a3}"));
+        assert!(regexp_matches("(\u{3c3})\\1", "i", "\u{3c3}\u{3c2}"));
+        assert!(regexp_matches("\u{b5}", "i", "\u{3bc}"));
+
+        assert!(!regexp_matches("\u{df}", "i", "\u{1E9E}"));
+        assert!(regexp_matches("\u{df}", "iu", "\u{1E9E}"));
+
+        assert!(regexp_matches("\\w", "iu", "\u{212A}"));
+        assert!(!regexp_matches("\\W", "iu", "\u{212A}"));
+        assert!(!regexp_matches("\\w", "i", "\u{212A}"));
+        assert!(regexp_matches("\\W", "i", "\u{212A}"));
+        assert!(regexp_matches("\\b", "iu", "\u{17F}"));
+        assert!(!regexp_matches("\\b", "i", "\u{17F}"));
+    }
+
+    #[test]
+    fn regexp_long_input_step_budget() {
+        let long = "a".repeat(3_000_000);
+        assert_eq!(regexp_match_end("\\w+", "", &long), 3_000_000);
+        assert!(regexp_matches("^a*$", "", &long));
+        assert!(regexp_matches("^[\\s\\S]*$", "", &long));
+        assert_eq!(
+            regexp_match_end("[^x]*x", "", &(long.clone() + "x")),
+            3_000_001
+        );
+
+        let pairs = "ab".repeat(300_000);
+        assert_eq!(regexp_match_end("(?:a|b)*", "", &pairs), 600_000);
+        assert!(regexp_matches("^(?:a|b)*$", "", &pairs));
+
+        assert!(!regexp_matches("^(a+)+$", "", &("a".repeat(30) + "b")));
+        assert!(!regexp_matches("(a+)+b", "", &"a".repeat(30)));
+    }
+
+    #[test]
+    fn regexp_nested_quantifier_backtracking() {
+        assert_eq!(regexp_match_span("(a+)+b|a", &"a".repeat(18)), Some((0, 1)));
+        assert_eq!(regexp_match_span("(a+)+b|a", &"a".repeat(20)), Some((0, 1)));
+
+        let input = "lorem ipsum dolor sit amet";
+        assert_eq!(
+            regexp_match_span("^(\\w+\\s?)*!$|\\w+$", input),
+            Some((22, 26))
+        );
+
+        let input = "?lorem ipsum dolor sit amet?!";
+        assert_eq!(regexp_match_span("(\\w+\\s?)*!", input), Some((28, 29)));
+
+        let input = "the quick brown fox jumps over dog!! warn";
+        assert_eq!(
+            regexp_match_span("(\\w+\\s?)*(error|warn)", input),
+            Some((37, 41))
+        );
+
+        let input = "users/abcdefghijklmn#f?x=1";
+        assert_eq!(
+            regexp_match_span("(\\w+\\/?)*\\?x=1", input),
+            Some((21, 26))
+        );
+
+        assert_eq!(regexp_match_span("(a+)+b", &"a".repeat(40)), None);
     }
 
     #[test]
@@ -1760,7 +1996,7 @@ mod tests {
         }
         let mut gc_heap = Heap::new();
         builtins::install_builtins(&mut gc_heap);
-        gc_heap.gc_threshold = 1;
+        gc_heap.set_gc_threshold(1);
         let gc_input = gc_heap.alloc_string(format!("é{}", "ab".repeat(10)));
         let gc_re = gc_heap.alloc_regexp("b", "g").unwrap();
         let li_obj = gc_heap.alloc_object();
@@ -1937,12 +2173,12 @@ mod tests {
         heap.collect_garbage(&[]);
         assert!(heap.string_arena_active_chunks() <= 1);
 
-        // Promoting an arena string to interned keeps it pinned across GC.
+        // A promoted arena string survives GC while a root uses it.
         let dyn_arena = heap.alloc_str("arena-promoted-key");
         let promoted = heap.intern_str_id(dyn_arena);
         assert_eq!(promoted, dyn_arena);
         assert!(heap.get_string(promoted).is_interned());
-        heap.collect_garbage(&[]);
+        heap.collect_garbage(&[JsValue::from_str_id(promoted)]);
         assert_eq!(heap.get_str(promoted), "arena-promoted-key");
 
         // Promoting every string across multiple chunks must reclaim empty chunks on GC.
@@ -2026,16 +2262,16 @@ mod tests {
     fn string_concat_i32_unpaired() {
         let mut heap = Heap::new();
         let high = heap.alloc_utf16(&[0xd83d]);
-        let right = heap.alloc_concat_str_i32(high, -1);
+        let right = heap.alloc_concat_str_i32(high, -1).unwrap();
         assert_eq!(heap.string_units(right), [0xd83d, 45, 49]);
 
-        let right_fast = heap.alloc_concat_str_i32_no_limits(high, -1);
+        let right_fast = heap.alloc_concat_str_i32_no_limits(high, -1).unwrap();
         assert!(heap.strings_eq(right, right_fast));
 
-        let left = heap.alloc_concat_i32_str(-1, high);
+        let left = heap.alloc_concat_i32_str(-1, high).unwrap();
         assert_eq!(heap.string_units(left), [45, 49, 0xd83d]);
 
-        let left_fast = heap.alloc_concat_i32_str_no_limits(-1, high);
+        let left_fast = heap.alloc_concat_i32_str_no_limits(-1, high).unwrap();
         assert!(heap.strings_eq(left, left_fast));
     }
 
@@ -2045,25 +2281,25 @@ mod tests {
             let expected_ascii = expected_str.is_ascii();
 
             let before = heap.alloc_since_gc;
-            let right = heap.alloc_concat_str_i32(s_id, n);
+            let right = heap.alloc_concat_str_i32(s_id, n).unwrap();
             let right_delta = heap.alloc_since_gc - before;
             assert_eq!(heap.get_str(right), format!("{expected_str}{n}"));
             assert_eq!(heap.get_string(right).is_ascii(), expected_ascii);
 
             let before_nl = heap.alloc_since_gc;
-            let right_nl = heap.alloc_concat_str_i32_no_limits(s_id, n);
+            let right_nl = heap.alloc_concat_str_i32_no_limits(s_id, n).unwrap();
             assert_eq!(heap.alloc_since_gc - before_nl, right_delta);
             assert_eq!(heap.get_str(right_nl), format!("{expected_str}{n}"));
             assert_eq!(heap.get_string(right_nl).is_ascii(), expected_ascii);
 
             let before = heap.alloc_since_gc;
-            let left = heap.alloc_concat_i32_str(n, s_id);
+            let left = heap.alloc_concat_i32_str(n, s_id).unwrap();
             let left_delta = heap.alloc_since_gc - before;
             assert_eq!(heap.get_str(left), format!("{n}{expected_str}"));
             assert_eq!(heap.get_string(left).is_ascii(), expected_ascii);
 
             let before_nl = heap.alloc_since_gc;
-            let left_nl = heap.alloc_concat_i32_str_no_limits(n, s_id);
+            let left_nl = heap.alloc_concat_i32_str_no_limits(n, s_id).unwrap();
             assert_eq!(heap.alloc_since_gc - before_nl, left_delta);
             assert_eq!(heap.get_str(left_nl), format!("{n}{expected_str}"));
             assert_eq!(heap.get_string(left_nl).is_ascii(), expected_ascii);
@@ -2130,8 +2366,8 @@ mod tests {
             } else {
                 i * 17
             };
-            let s1 = heap.alloc_concat_str_i32(long_arena_prefix, n);
-            let s2 = heap.alloc_concat_i32_str(n, prefix);
+            let s1 = heap.alloc_concat_str_i32(long_arena_prefix, n).unwrap();
+            let s2 = heap.alloc_concat_i32_str(n, prefix).unwrap();
             assert_eq!(heap.get_str(s1), format!("{long_arena_prefix_text}{n}"));
             assert_eq!(heap.get_str(s2), format!("{n}item-"));
             if i % 50 == 0 {
@@ -2151,5 +2387,68 @@ mod tests {
         }
         heap.collect_garbage(&[]);
         assert!(heap.string_arena_active_chunks() <= 1);
+    }
+
+    #[test]
+    fn string_append_shares_buffers() {
+        let mut heap = Heap::new();
+        let piece = JsValue::from_str_id(heap.alloc_str("b"));
+        let mut s = JsValue::from_str_id(heap.alloc_str(&"a".repeat(300)));
+        for _ in 0..1000 {
+            s = heap.add_str_fast(s, piece).unwrap();
+        }
+        let expected = format!("{}{}", "a".repeat(300), "b".repeat(1000));
+        assert_eq!(heap.get_str(s.as_str_id().unwrap()), expected);
+        assert!(heap.shared_string_buffers() <= 8);
+
+        heap.collect_garbage(&[s]);
+        assert_eq!(heap.shared_string_buffers(), 1);
+        assert_eq!(heap.get_str(s.as_str_id().unwrap()), expected);
+
+        heap.collect_garbage(&[]);
+        assert_eq!(heap.shared_string_buffers(), 0);
+    }
+
+    #[test]
+    fn utf16_index_lookups() {
+        let mut heap = Heap::new();
+        let text = format!("é{}😀{}", "a".repeat(500), "한".repeat(500));
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let sid = heap.alloc_string(text);
+        assert_eq!(heap.string_utf16_len(sid), units.len());
+        assert_eq!(heap.string_code_unit_at(sid, 128), Some(units[128]));
+        assert_eq!(heap.string_code_unit_at(sid, 501), Some(units[501]));
+        assert_eq!(heap.string_code_unit_at(sid, 502), Some(units[502]));
+        assert_eq!(heap.string_code_unit_at(sid, units.len()), None);
+        assert_eq!(heap.string_utf16_to_byte(sid, 501), (502, false));
+        assert_eq!(heap.string_utf16_to_byte(sid, 502), (502, true));
+        assert_eq!(heap.string_utf16_to_byte(sid, 503), (506, false));
+        assert_eq!(
+            heap.string_utf16_to_byte(sid, units.len() + 9),
+            (heap.get_string(sid).len(), false)
+        );
+        assert_eq!(heap.string_byte_to_utf16(sid, 506), 503);
+        assert_eq!(
+            heap.string_byte_to_utf16(sid, heap.get_string(sid).len()),
+            units.len()
+        );
+    }
+
+    #[test]
+    fn utf16_index_cache_replacement() {
+        let mut heap = Heap::new();
+        let ids: Vec<_> = (0..12)
+            .map(|i| heap.alloc_string(format!("é{}", "a".repeat(400 + i))))
+            .collect();
+        for (i, &sid) in ids.iter().enumerate() {
+            assert_eq!(heap.string_utf16_len(sid), 401 + i);
+        }
+        assert_eq!(heap.string_utf16_len(ids[0]), 401);
+
+        let first = heap.alloc_string(format!("é{}", "a".repeat(400)));
+        assert_eq!(heap.string_utf16_len(first), 401);
+        heap.collect_garbage(&[]);
+        let second = heap.alloc_string(format!("éé{}", "a".repeat(398)));
+        assert_eq!(heap.string_utf16_len(second), 400);
     }
 }

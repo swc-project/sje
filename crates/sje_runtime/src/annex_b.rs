@@ -230,8 +230,7 @@ fn string_substr(
     h.truncate_gc_roots(mark);
     let (start, length) = res?;
 
-    let js = h.get_string(sid);
-    let size = js.utf16_len() as f64;
+    let size = h.string_utf16_len(sid) as f64;
     let start = integer_or_infinity(start);
     let start = if start < 0.0 {
         (size + start).max(0.0)
