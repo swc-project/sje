@@ -581,6 +581,53 @@ mod tests {
     }
 
     #[test]
+    fn console_nested_strings() {
+        let out = run_js(r#"console.log(["a'b", "a\nb"], "a'b", ["abc"])"#);
+        assert_eq!(out, r#"[ "a'b", 'a\nb' ] a'b [ 'abc' ]"#);
+
+        let out = run_js(r#"console.log(["x\\y", "p\"q'r", "'\"`", "'\"${"])"#);
+        assert_eq!(out, r#"[ 'x\\y', `p"q'r`, '\'"`', '\'"${' ]"#);
+
+        let out = run_js(r#"console.log(["\x01", "\b\t\f\r\v\x7f\x9f", "\xa0é😀"])"#);
+        assert_eq!(
+            out,
+            "[ '\\x01', '\\b\\t\\f\\r\\x0B\\x7F\\x9F', '\u{a0}é😀' ]"
+        );
+
+        let out = run_js(r#"console.log(["\ud83d", "x\udc00'"])"#);
+        assert_eq!(out, r#"[ '\ud83d', "x\udc00'" ]"#);
+
+        let out = run_js(r#"console.log(new Map([["a'b", 1]]), new Set(["d'"]), { a: "v'" })"#);
+        assert_eq!(out, r#"Map(1) { "a'b" => 1 } Set(1) { "d'" } { a: "v'" }"#);
+
+        let out = run_js(r#"console.log(Promise.resolve("it's"), new String("w'"))"#);
+        assert_eq!(out, r#"Promise { "it's" } [String: "w'"]"#);
+    }
+
+    #[test]
+    fn console_property_keys() {
+        let out = run_js("console.log({ 'content-type': 'json', b: 1, ok_id: 3, _x: 4, A1: 5 })");
+        assert_eq!(
+            out,
+            "{ 'content-type': 'json', b: 1, ok_id: 3, _x: 4, A1: 5 }"
+        );
+
+        let out = run_js("console.log({ 'a b': 1, '1x': 2, '': 5, 10: 'n' })");
+        assert_eq!(out, "{ '10': 'n', 'a b': 1, '1x': 2, '': 5 }");
+
+        let out = run_js(r#"console.log({ "it's": 1, 'a\\b': 6, 'x\ny': 7 })"#);
+        assert_eq!(out, r#"{ "it's": 1, 'a\\b': 6, 'x\ny': 7 }"#);
+
+        let out = run_js("console.log({ $d: 8, 'é': 9 }, [{ 'x-y': true }])");
+        assert_eq!(out, "{ '$d': 8, 'é': 9 } [ { 'x-y': true } ]");
+
+        let out = run_js(
+            "console.log(Object.defineProperty({}, 'x-y', { get() { return 1 }, enumerable: true }))",
+        );
+        assert_eq!(out, "{ 'x-y': [Getter] }");
+    }
+
+    #[test]
     fn console_binary_data() {
         let out = run_js("console.log(new Uint8Array([1, 2, 3]), new Uint8Array(0))");
         assert_eq!(out, "Uint8Array(3) [ 1, 2, 3 ] Uint8Array(0) []");

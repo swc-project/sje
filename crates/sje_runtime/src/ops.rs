@@ -34,6 +34,47 @@ fn join_error_header(name: String, msg: String) -> String {
     format!("{name}: {msg}")
 }
 
+/// Quotes and escapes the UTF-16 `units` of a string the way Node.js prints a nested string.
+///
+/// The quotes are the first of `'`, `"`, and `` ` `` that needs no escape in the string, or
+/// `'` with escapes when the string needs an escape for each of them.
+fn console_quoted(units: &[u16]) -> String {
+    let has = |c: char| units.contains(&(c as u16));
+    let quote = if !has('\'') {
+        '\''
+    } else if !has('"') {
+        '"'
+    } else if !has('`') && !units.windows(2).any(|pair| pair == [0x24, 0x7b]) {
+        '`'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(units.len() + 2);
+    out.push(quote);
+    for unit in char::decode_utf16(units.iter().copied()) {
+        match unit {
+            Ok('\n') => out.push_str("\\n"),
+            Ok('\r') => out.push_str("\\r"),
+            Ok('\t') => out.push_str("\\t"),
+            Ok('\u{8}') => out.push_str("\\b"),
+            Ok('\u{c}') => out.push_str("\\f"),
+            Ok('\\') => out.push_str("\\\\"),
+            Ok('\'') if quote == '\'' => out.push_str("\\'"),
+            Ok(c) if c.is_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            Ok(c) => out.push(c),
+            Err(lone) => out.push_str(&format!("\\u{:x}", lone.unpaired_surrogate())),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Returns whether the console shows the property key `key` without quotes, as Node.js does.
+fn is_console_plain_key(key: &str) -> bool {
+    key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// The number of typed array elements or buffer bytes that the console shows, as in Node.js.
 const CONSOLE_BINARY_ITEMS: usize = 100;
 
@@ -606,10 +647,11 @@ impl Heap {
         Ok(join_error_header(name, msg))
     }
 
-    /// Formats `val` as a child of an array, object, or collection: strings are quoted.
+    /// Formats `val` as a child of an array, object, or collection: strings are quoted
+    /// and escaped.
     fn format_console_nested(&self, val: JsValue, depth: usize) -> String {
         match val.as_str_id() {
-            Some(sid) => format!("'{}'", self.get_str(sid)),
+            Some(sid) => console_quoted(&self.string_units(sid)),
             None => self.format_console_value(val, depth),
         }
     }
@@ -813,7 +855,12 @@ impl Heap {
                     },
                     None => self.format_console_nested(self.get_object_prop(oid, key), depth + 1),
                 };
-                format!("{}: {text}", self.get_str(key))
+                let name = self.get_str(key);
+                if is_console_plain_key(name) {
+                    format!("{name}: {text}")
+                } else {
+                    format!("{}: {text}", console_quoted(&self.string_units(key)))
+                }
             })
             .collect()
     }
