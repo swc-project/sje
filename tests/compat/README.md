@@ -5,7 +5,7 @@ prints one JSON value. The runner checks the Node result against the fixture,
 then compares stdout, stderr and the exit code. It sets `TZ=UTC` and limits
 each process to 15 seconds and 64 KiB per output stream.
 
-From the repository root, use Node.js 24.24.0 and npm as in CI.
+From the repository root, use Node.js 26.15.1 and npm as in CI.
 
 ```sh
 cargo build --locked -p sje
