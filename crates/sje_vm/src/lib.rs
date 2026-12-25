@@ -10612,6 +10612,19 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn eval_code_release_after_tables_shrink() {
+        let (out, _) = run_js_gc_functions(
+            "var keep = [], s = 0; for (let i = 0; i < 3000; i++) { keep.push(new Function('x', i % 3 ? 'return x' : 'return x * ' + (i + 0.5))); if (keep.length > 50) keep.shift(); s += keep[keep.length - 1](1) > 0; } console.log(s);",
+        );
+        assert_eq!(out, "3000");
+
+        let (out, _) = run_js_gc_functions(
+            "var keep = [], s = 0; for (let i = 0; i < 3000; i++) { keep.push(eval(i % 3 ? '(x) => x' : '((t) => (x) => t`a${x}b`.length)((q) => q)')); if (keep.length > 50) keep.shift(); s += keep[keep.length - 1](1) > 0; } console.log(s);",
+        );
+        assert_eq!(out, "3000");
+    }
+
+    #[test]
     fn eval_code_reuse_between_reachable_functions() {
         let (out, functions) = run_js_gc_functions(
             "var keep = []; var s = 0; for (let i = 0; i < 3000; i++) { s += eval('(function(){ return 1 })()'); if (i % 100 === 0) keep.push(eval('(function(x){ return x + ' + i + ' })')); } var q = 0; for (let i = 0; i < keep.length; i++) q += keep[i](1) - 1 - i * 100; console.log(s + ',' + q + ',' + String(keep[3]));",

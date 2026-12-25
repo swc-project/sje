@@ -537,6 +537,12 @@ struct EvalCode {
     source: Range<usize>,
 }
 
+/// Returns the range of the `len` entries from `start` for [`EvalCode`]. An empty range starts
+/// at 0, because the table can become shorter than `start` before the code is released.
+fn eval_range(start: usize, len: usize) -> Range<usize> {
+    if len == 0 { 0..0 } else { start..start + len }
+}
+
 /// The start of a module in each table of [`PreparedModule`].
 #[derive(Clone, Copy)]
 struct Placement {
@@ -2736,11 +2742,11 @@ impl Vm {
             source: free.source.alloc(source_len, prepared.module.source.len()),
         };
         let code = EvalCode {
-            funcs: at.funcs..at.funcs + module.functions.len(),
-            strs: at.strs..at.strs + module.strings.len(),
-            consts: at.consts..at.consts + module.constants.len(),
-            sites: at.sites..at.sites + module.template_sites.len(),
-            source: at.source..at.source + source_len,
+            funcs: eval_range(at.funcs, module.functions.len()),
+            strs: eval_range(at.strs, module.strings.len()),
+            consts: eval_range(at.consts, module.constants.len()),
+            sites: eval_range(at.sites, module.template_sites.len()),
+            source: eval_range(at.source, source_len),
         };
         let idx = self
             .eval_code
