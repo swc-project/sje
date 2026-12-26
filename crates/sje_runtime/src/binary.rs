@@ -2359,9 +2359,9 @@ fn length_of_array_like(
     let n = heap.to_number_checked(invoker, len_v)?;
     Ok(if n.is_nan() || n <= 0.0 {
         0usize
-    } else if !n.is_finite() {
-        9_007_199_254_740_991
     } else {
+        // Clamp positive infinity before the cast, which saturates at usize::MAX
+        // on hosts whose pointers cannot hold Number.MAX_SAFE_INTEGER.
         n.trunc().min(9_007_199_254_740_991.0) as usize
     })
 }
@@ -2966,16 +2966,7 @@ fn ta_set(h: &mut Heap, inv: &mut dyn JsInvoker, t: JsValue, a: &[JsValue]) -> J
             "Cannot convert undefined or null to object",
         ));
     }
-    let k_len = h.well_known.length;
-    let len_v = h.get_property_invoker(inv, src, k_len)?;
-    let n = h.to_number_checked(inv, len_v)?;
-    let slen = if n.is_nan() || n <= 0.0 {
-        0usize
-    } else if !n.is_finite() {
-        9_007_199_254_740_991
-    } else {
-        n.trunc().min(9_007_199_254_740_991.0) as usize
-    };
+    let slen = length_of_array_like(h, inv, src)?;
     if offset.checked_add(slen).is_none_or(|end| end > cur_len) {
         return Err(JsError::range_error("offset is out of bounds"));
     }

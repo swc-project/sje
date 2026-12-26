@@ -323,18 +323,19 @@ const WEAK_INTERN_TAG: u32 = 1 << 31;
 /// Heap-allocated JavaScript string with cached ASCII flag.
 ///
 /// Stores a direct non-null UTF-8 byte pointer and byte length so `as_str()`
-/// has zero branches and `Option<JsString>` occupies 16 bytes via the `NonNull`
-/// niche. Short dynamic strings point into [`StringArena`] chunks; longer and
-/// interned strings own an exact-sized `Box<[u8]>`. The results of long
-/// concatenations point into a shared buffer, so appending to the end of such a
-/// string does not copy it.
+/// has zero branches. The `NonNull` niche keeps `Option<JsString>` the size of
+/// one pointer and two `u32` fields. Short dynamic strings point into
+/// [`StringArena`] chunks. Longer and interned strings own an exact-sized
+/// `Box<[u8]>`. Long concatenations point into a shared buffer, so appending
+/// to the end of such a string does not copy it.
 pub struct JsString {
     ptr: NonNull<u8>,
     len: u32,
     meta: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<Option<JsString>>() == 16);
+const _: () =
+    assert!(size_of::<Option<JsString>>() == size_of::<NonNull<u8>>() + 2 * size_of::<u32>());
 
 impl fmt::Debug for JsString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
