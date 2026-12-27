@@ -18,7 +18,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
 
 use serde_json::Value as Json;
 use sje_compiler::{CompileError, CompiledModule, compile_module_source, compile_source};
@@ -30,6 +30,43 @@ use sje_runtime::{
 };
 use sje_value::JsValue;
 use sje_vm::{MemoryLoader, Vm};
+
+pub use sje_runtime::{CancellationToken, ExecutionLimits, TerminationReason};
+
+/// The result of driving a workflow.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A failure to drive a workflow. A workflow that throws reports
+/// [`Poll::Failed`] instead.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// A host limit or a cancellation stopped the run. JavaScript cannot catch
+    /// or forge it.
+    Terminated(TerminationReason),
+    /// The engine or the workflow module reported an error.
+    Runtime(JsError),
+}
+
+impl Error {
+    fn new(heap: &Heap, error: JsError) -> Self {
+        match heap.termination_reason() {
+            Some(reason) => Self::Terminated(reason),
+            None => Self::Runtime(error),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Terminated(reason) => write!(f, "workflow terminated: {reason:?}"),
+            Self::Runtime(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// A host request. IDs are unique within one run.
 #[derive(Clone, Debug, PartialEq)]
@@ -174,7 +211,7 @@ pub struct Workflow {
 }
 
 impl Workflow {
-    pub fn compile(source: &str, filename: &str) -> Result<Self, CompileError> {
+    pub fn compile(source: &str, filename: &str) -> std::result::Result<Self, CompileError> {
         Ok(Self {
             filename: filename.into(),
             module: compile_module_source(source, filename)?,
@@ -182,16 +219,46 @@ impl Workflow {
         })
     }
 
-    /// Starts a fresh VM without a file system module loader.
+    /// Starts a fresh VM without a file system module loader or execution limits.
     ///
     /// A module that throws reports `JsError::Runtime` with the error kind and
     /// message, because a thrown value cannot outlive the failed start.
-    pub fn start(&self, input: Json) -> JsResult<Run> {
-        let mut heap = Heap::new();
+    pub fn start(&self, input: Json) -> Result<Run> {
+        self.start_with_limits(input, ExecutionLimits::default())
+    }
+
+    /// Starts a run with cooperative execution limits. The budgets cover the
+    /// whole run: this call, which runs the workflow until its first `await`,
+    /// and all later polls. The time that a run waits for the host costs nothing.
+    ///
+    /// After [`Error::Terminated`], discard the run. Other runs are independent.
+    /// To apply a timeout, cancel the token from another thread. The host must
+    /// also stop the work of pending operations itself.
+    ///
+    /// ```
+    /// use serde_json::json;
+    /// use sje_workflow::{Error, ExecutionLimits, TerminationReason, Workflow};
+    ///
+    /// let workflow = Workflow::compile(
+    ///     "export default async function spin() { while (true) {} }",
+    ///     "spin.mjs",
+    /// )?;
+    /// let limits = ExecutionLimits { instructions: Some(10_000), ..Default::default() };
+    /// assert!(matches!(
+    ///     workflow.start_with_limits(json!(null), limits),
+    ///     Err(Error::Terminated(TerminationReason::Instructions))
+    /// ));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn start_with_limits(&self, input: Json, limits: ExecutionLimits) -> Result<Run> {
+        let mut heap = Heap::with_limits(limits);
         let mut vm =
             Vm::with_module_loader(self.module.clone(), &mut heap, MemoryLoader::default());
         self.start_in(&mut heap, &mut vm, input)
-            .map_err(|error| detach(&mut heap, &mut vm, error))
+            .map_err(|error| {
+                let error = detach(&mut heap, &mut vm, error);
+                Error::new(&heap, error)
+            })
             .map(|(result, requests)| Run {
                 result: heap.persist(result),
                 heap,
@@ -251,10 +318,16 @@ impl Run {
     /// Once the workflow settles, discard any operations it did not await.
     /// An absent result (`undefined`) becomes JSON null. A thrown `Error`
     /// becomes `Failed` with its `name`, `message` and enumerable properties.
-    pub fn poll(&mut self) -> JsResult<Poll> {
+    /// A settled run keeps its result, even if the host cancels it later.
+    pub fn poll(&mut self) -> Result<Poll> {
         if let Some(result) = &self.terminal {
             return Ok(result.clone());
         }
+        self.advance()
+            .map_err(|error| Error::new(&self.heap, error))
+    }
+
+    fn advance(&mut self) -> JsResult<Poll> {
         self.heap.drain_microtasks(&mut self.vm)?;
         let id = self
             .result
@@ -285,15 +358,23 @@ impl Run {
                 Poll::Failed(failure_json(&mut self.heap, &mut self.vm, reason)?)
             }
         };
+        // The conversion can exhaust a budget without an error.
+        self.heap.check_execution()?;
         self.requests.borrow_mut().pending.clear();
         self.terminal = Some(result.clone());
         Ok(result)
     }
 
     /// Settle an operation once. The next poll runs the waiting JavaScript.
-    pub fn complete(&mut self, id: u64, result: Result<Json, Json>) -> JsResult<()> {
+    pub fn complete(&mut self, id: u64, result: std::result::Result<Json, Json>) -> Result<()> {
+        self.settle(id, result)
+            .map_err(|error| Error::new(&self.heap, error))
+    }
+
+    fn settle(&mut self, id: u64, result: std::result::Result<Json, Json>) -> JsResult<()> {
         let (Ok(value) | Err(value)) = &result;
         let value = json_parse(&mut self.heap, &value.to_string())?;
+        self.heap.check_execution()?;
         let (_, root) = self
             .requests
             .borrow_mut()
@@ -413,7 +494,7 @@ mod tests {
             .unwrap()
             .start(json!({}))
         {
-            Err(JsError::Runtime { kind, message }) => (kind, message),
+            Err(Error::Runtime(JsError::Runtime { kind, message })) => (kind, message),
             _ => panic!("expected a runtime error"),
         }
     }
@@ -464,6 +545,111 @@ mod tests {
 
         let error = module_error("undefinedFn()");
         assert_eq!(error.0, "ReferenceError");
+    }
+
+    fn limited(body: &str, limits: ExecutionLimits) -> Result<Run> {
+        let source = format!("export default async function w(input) {{ {body} }}");
+        let workflow = Workflow::compile(&source, "w.mjs").unwrap();
+        workflow.start_with_limits(json!({}), limits)
+    }
+
+    fn reason<T>(result: Result<T>) -> TerminationReason {
+        match result {
+            Err(Error::Terminated(reason)) => reason,
+            Err(error) => panic!("expected a termination, got {error}"),
+            Ok(_) => panic!("expected a termination"),
+        }
+    }
+
+    #[test]
+    fn execution_limits() {
+        let instructions = || ExecutionLimits {
+            instructions: Some(10_000),
+            ..Default::default()
+        };
+
+        let result = limited("try { while (true) {} } catch { return 1 }", instructions());
+        assert_eq!(reason(result), TerminationReason::Instructions);
+
+        let mut run = limited(
+            "await sleep(1); try { while (true) {} } finally { return 1 }",
+            instructions(),
+        )
+        .unwrap();
+        let sleep = pending(&mut run).remove(0);
+        run.complete(sleep.id, Ok(Json::Null)).unwrap();
+        assert_eq!(reason(run.poll()), TerminationReason::Instructions);
+        assert_eq!(reason(run.poll()), TerminationReason::Instructions);
+
+        let mut run = limited("return { toJSON() { while (true) {} } }", instructions()).unwrap();
+        assert_eq!(reason(run.poll()), TerminationReason::Instructions);
+
+        let mut run = limited("return call('a')", instructions()).unwrap();
+        let request = pending(&mut run).remove(0);
+        run.complete(request.id, Ok(json!(1))).unwrap();
+        assert_eq!(run.poll().unwrap(), Poll::Done(json!(1)));
+
+        let limits = ExecutionLimits {
+            heap_bytes: Some(1 << 20),
+            ..Default::default()
+        };
+        let mut run = limited("return call('a')", limits).unwrap();
+        let request = pending(&mut run).remove(0);
+        let result = run.complete(request.id, Ok(json!("x".repeat(1 << 21))));
+        assert_eq!(reason(result), TerminationReason::HeapBytes);
+
+        let limits = ExecutionLimits {
+            heap_bytes: Some(1 << 20),
+            ..Default::default()
+        };
+        let mut run = limited("return 'x'.repeat(600000)", limits).unwrap();
+        assert_eq!(reason(run.poll()), TerminationReason::HeapBytes);
+
+        let result = limited("throw { name: 'TerminationError' }", instructions())
+            .unwrap()
+            .poll();
+        assert_eq!(
+            result.unwrap(),
+            Poll::Failed(json!({"name": "TerminationError"}))
+        );
+    }
+
+    #[test]
+    fn cancellation() {
+        let token = CancellationToken::default();
+        let limits = || ExecutionLimits {
+            cancellation: Some(token.clone()),
+            ..Default::default()
+        };
+
+        let mut done = limited("return 1", limits()).unwrap();
+        assert_eq!(done.poll().unwrap(), Poll::Done(json!(1)));
+
+        let mut suspended =
+            limited("try { await call('a') } catch { return 1 }", limits()).unwrap();
+        let request = pending(&mut suspended).remove(0);
+
+        let mut spinning = limited("await null; while (true) {}", limits()).unwrap();
+        let host = token.clone();
+        let timeout = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            host.cancel();
+        });
+        assert_eq!(reason(spinning.poll()), TerminationReason::Cancelled);
+        timeout.join().unwrap();
+
+        assert_eq!(
+            reason(suspended.complete(request.id, Ok(Json::Null))),
+            TerminationReason::Cancelled
+        );
+        assert_eq!(reason(suspended.poll()), TerminationReason::Cancelled);
+
+        assert_eq!(
+            reason(limited("return 1", limits())),
+            TerminationReason::Cancelled
+        );
+
+        assert_eq!(done.poll().unwrap(), Poll::Done(json!(1)));
     }
 
     #[test]

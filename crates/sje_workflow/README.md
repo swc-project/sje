@@ -10,4 +10,9 @@ The `step` helper waits for a checkpoint after the step succeeds.
 A checkpoint only sends a request to the host. Keep the run alive in the
 same process. The host cannot save the VM to disk yet.
 
+Use `Workflow::start_with_limits` to set execution budgets, or to cancel a run
+from another thread, for example after a timeout. A stopped run reports
+`Error::Terminated` with the reason. The limits are cooperative and do not
+make untrusted code safe to run.
+
 Run the tests and the Rust usage example with `cargo test -p sje_workflow`.
