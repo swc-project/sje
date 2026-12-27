@@ -8122,6 +8122,12 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         let out = run_js_err_name("new SharedArrayBuffer(Number.MAX_SAFE_INTEGER)");
         assert_eq!(out, "RangeError");
 
+        let out = run_js_err_name("new Uint8Array({ length: Infinity })");
+        assert_eq!(out, "RangeError");
+
+        let out = run_js_err_name("new Uint8Array(1).set({ length: Infinity })");
+        assert_eq!(out, "RangeError");
+
         let out = run_js_err_name("new Float64Array({ length: Number.MAX_SAFE_INTEGER })");
         assert_eq!(out, "RangeError");
 
