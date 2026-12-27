@@ -1934,8 +1934,9 @@ impl Heap {
         self.module_namespace_evaluate(invoker, src_oid, None)?;
         let keys = self.object_own_all_keys_mut(src_oid);
         let syms = self.object_own_symbols(src_oid);
+        let dst = JsValue::from_obj_id(dst_oid);
         let root_len = self.temp_roots.len();
-        self.temp_roots.push(JsValue::from_obj_id(dst_oid));
+        self.temp_roots.push(dst);
         self.temp_roots.push(src_val);
         for &k in &keys {
             self.temp_roots.push(JsValue::from_str_id(k));
@@ -1947,7 +1948,7 @@ impl Heap {
                     .is_some_and(|a| a.enumerable)
                 {
                     let v = self.get_property_invoker(invoker, src_val, k)?;
-                    self.set_object_prop(dst_oid, k, v);
+                    self.create_data_property_str(invoker, dst, k, v)?;
                 }
             }
             for s in syms {
@@ -1956,7 +1957,7 @@ impl Heap {
                     .is_some_and(|a| a.enumerable)
                 {
                     let v = self.get_prop_key_invoker(invoker, src_val, PropKey::Sym(s))?;
-                    self.set_object_symbol_prop(dst_oid, s, v);
+                    self.create_data_property(invoker, dst, PropKey::Sym(s), v)?;
                 }
             }
             Ok(())
@@ -1982,8 +1983,9 @@ impl Heap {
         if src_val.is_nullish() {
             return Ok(());
         }
+        let dst = JsValue::from_obj_id(dst_oid);
         let root_mark = self.temp_roots_mark();
-        self.push_temp_root(JsValue::from_obj_id(dst_oid));
+        self.push_temp_root(dst);
         self.push_temp_root(src_val);
         let res = (|| -> JsResult<()> {
             let plain_oid = src_val.as_obj_id().filter(|&oid| !self.is_proxy_obj(oid));
@@ -2030,12 +2032,7 @@ impl Heap {
                     continue;
                 }
                 let v = self.get_prop_key_invoker(invoker, src_val, key)?;
-                match key {
-                    PropKey::Str(s) => self.set_object_prop(dst_oid, s, v),
-                    PropKey::Sym(s) => {
-                        self.set_object_symbol_prop(dst_oid, s, v);
-                    }
-                }
+                self.create_data_property(invoker, dst, key, v)?;
             }
             Ok(())
         })();

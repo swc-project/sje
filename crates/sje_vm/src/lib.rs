@@ -14046,6 +14046,29 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
     }
 
     #[test]
+    fn object_spread() {
+        let out = run_js("({ get x() { throw 1; }, ...{ x: 2 } }).x;");
+        assert_eq!(out, "2");
+
+        let out = run_js(
+            "const obj = { set x(value) { throw 1; }, ...{ x: 2 } };\nconst desc = Object.getOwnPropertyDescriptor(obj, 'x');\n[desc.value, desc.writable, desc.enumerable, desc.configurable].join();",
+        );
+        assert_eq!(out, "2,true,true,true");
+
+        let out = run_js("const key = Symbol();\n({ get [key]() {}, ...{ [key]: 2 } })[key];");
+        assert_eq!(out, "2");
+
+        let out = run_js("({ get 0() { return 1; }, ...[2] })[0];");
+        assert_eq!(out, "2");
+
+        let out = run_js("({ get 0() { return 1; }, ...'abc' })[0];");
+        assert_eq!(out, "a");
+
+        let out = run_js("({ get x() { return 1; }, ...new Proxy({ x: 2 }, {}) }).x;");
+        assert_eq!(out, "2");
+    }
+
+    #[test]
     fn spread_arguments() {
         let out = run_js("function C(...a) { this.a = a; }\nnew C(...[1, 2]).a.join();");
         assert_eq!(out, "1,2");
