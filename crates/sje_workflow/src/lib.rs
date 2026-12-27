@@ -390,7 +390,8 @@ impl Run {
         } else {
             self.heap.reject_promise(promise, value);
         }
-        Ok(())
+        // Settling a promise can stop the run without an error.
+        self.heap.check_execution()
     }
 }
 
@@ -583,6 +584,15 @@ mod tests {
 
         let mut run = limited("return { toJSON() { while (true) {} } }", instructions()).unwrap();
         assert_eq!(reason(run.poll()), TerminationReason::Instructions);
+
+        let mut run = limited(
+            "Object.defineProperty(Object.prototype, 'then', { get() { while (true) {} } }); await call('a')",
+            instructions(),
+        )
+        .unwrap();
+        let request = pending(&mut run).remove(0);
+        let result = run.complete(request.id, Ok(json!({})));
+        assert_eq!(reason(result), TerminationReason::Instructions);
 
         let mut run = limited("return call('a')", instructions()).unwrap();
         let request = pending(&mut run).remove(0);
