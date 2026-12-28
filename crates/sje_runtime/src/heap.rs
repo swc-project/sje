@@ -891,26 +891,32 @@ const NO_INLINE_BLOCK: u32 = u32::MAX;
 
 /// Fixed-address chunked slab pool of 4-`JsValue` property slot blocks.
 ///
-/// Each 32 KiB chunk is allocated on the heap and stored as a raw `*mut JsValue`
-/// so growing `chunks` never moves or retags existing allocations. A block's
-/// pointer therefore stays permanently valid for [`FastObjectView::slots`]
-/// across `Heap::objects` reallocations and pool growth.
+/// Each 32 KiB chunk is allocated uninitialized on the heap and stored as a raw
+/// `*mut JsValue` so growing `chunks` never moves or retags existing allocations.
+/// A block's pointer therefore stays permanently valid for [`FastObjectView::slots`]
+/// across `Heap::objects` reallocations and pool growth. Readers only access
+/// slots below `JsObject::slot_len`, which are always initialized before use.
 struct ObjectSlotPool {
-    chunks: Vec<*mut JsValue>,
+    cur_ptr: *mut JsValue,
     next_block: u32,
-    chunk_end_block: u32,
-    current_chunk: *mut JsValue,
+    /// Upper bound for fast-path bump allocation.
+    ///
+    /// Equals `(chunks.len() * SLOT_CHUNK_BLOCKS) as u32` when `free_blocks` is
+    /// empty, and `0` whenever `free_blocks` is non-empty so [`Self::alloc_block`]
+    /// only tests `next_block < bump_end_block` on the hot path.
+    bump_end_block: u32,
     free_blocks: Vec<u32>,
+    chunks: Vec<*mut JsValue>,
 }
 
 impl ObjectSlotPool {
     fn new() -> Self {
         Self {
-            chunks: Vec::new(),
+            cur_ptr: core::ptr::null_mut(),
             next_block: 0,
-            chunk_end_block: 0,
-            current_chunk: core::ptr::null_mut(),
+            bump_end_block: 0,
             free_blocks: Vec::new(),
+            chunks: Vec::new(),
         }
     }
 
@@ -925,16 +931,15 @@ impl ObjectSlotPool {
 
     #[inline(always)]
     fn alloc_block(&mut self) -> (u32, *mut JsValue) {
-        if let Some(block_id) = self.free_blocks.pop() {
-            return (block_id, self.block_ptr(block_id));
-        }
         let block_id = self.next_block;
-        if block_id < self.chunk_end_block {
+        if block_id < self.bump_end_block {
+            let ptr = self.cur_ptr;
             self.next_block = block_id + 1;
-            let offset = ((block_id as usize) & SLOT_CHUNK_BLOCKS_MASK) * INLINE_SLOT_CAP;
-            // SAFETY: `block_id < chunk_end_block` guarantees `current_chunk` is valid
-            // and `offset + INLINE_SLOT_CAP <= SLOT_CHUNK_SLOTS`.
-            let ptr = unsafe { self.current_chunk.add(offset) };
+            // SAFETY: `block_id < bump_end_block` guarantees `free_blocks` is empty,
+            // `chunks` is non-empty, and `cur_ptr` points to a writable `INLINE_SLOT_CAP`
+            // block inside the current chunk, so advancing by `INLINE_SLOT_CAP` stays
+            // within or at one-past-the-end of the chunk allocation.
+            self.cur_ptr = unsafe { ptr.add(INLINE_SLOT_CAP) };
             return (block_id, ptr);
         }
         self.alloc_block_slow()
@@ -943,34 +948,33 @@ impl ObjectSlotPool {
     #[cold]
     #[inline(never)]
     fn alloc_block_slow(&mut self) -> (u32, *mut JsValue) {
+        if let Some(block_id) = self.free_blocks.pop() {
+            if self.free_blocks.is_empty() {
+                self.bump_end_block = (self.chunks.len() * SLOT_CHUNK_BLOCKS) as u32;
+            }
+            return (block_id, self.block_ptr(block_id));
+        }
         assert!(
             self.chunks.len() < (NO_INLINE_BLOCK as usize / SLOT_CHUNK_BLOCKS),
             "object slot pool exhausted"
         );
-        let chunk = vec![JsValue::UNDEFINED; SLOT_CHUNK_SLOTS].into_boxed_slice();
-        debug_assert_eq!(chunk.len(), SLOT_CHUNK_SLOTS);
+        let chunk = Box::<[MaybeUninit<JsValue>]>::new_uninit_slice(SLOT_CHUNK_SLOTS);
         let raw = Box::into_raw(chunk) as *mut JsValue;
         self.chunks.push(raw);
-        self.current_chunk = raw;
         let block_id = self.next_block;
         self.next_block = block_id + 1;
-        self.chunk_end_block = (self.chunks.len() * SLOT_CHUNK_BLOCKS) as u32;
+        self.bump_end_block = (self.chunks.len() * SLOT_CHUNK_BLOCKS) as u32;
+        // SAFETY: `SLOT_CHUNK_SLOTS >= INLINE_SLOT_CAP`, so `raw.add(INLINE_SLOT_CAP)`
+        // stays within the newly allocated chunk.
+        self.cur_ptr = unsafe { raw.add(INLINE_SLOT_CAP) };
         (block_id, raw)
     }
 
     #[inline]
     fn free_block(&mut self, block_id: u32) {
         debug_assert_ne!(block_id, NO_INLINE_BLOCK);
-        let ptr = self.block_ptr(block_id);
-        // SAFETY: `block_id` owns a 4-slot block in `self.chunks`; clear stale values
-        // before returning the block to `free_blocks`.
-        unsafe {
-            ptr.write(JsValue::UNDEFINED);
-            ptr.add(1).write(JsValue::UNDEFINED);
-            ptr.add(2).write(JsValue::UNDEFINED);
-            ptr.add(3).write(JsValue::UNDEFINED);
-        }
         self.free_blocks.push(block_id);
+        self.bump_end_block = 0;
     }
 }
 
@@ -978,9 +982,14 @@ impl Drop for ObjectSlotPool {
     fn drop(&mut self) {
         for &raw in &self.chunks {
             // SAFETY: Every pointer in `self.chunks` was produced by
-            // `Box::into_raw(vec![...; SLOT_CHUNK_SLOTS].into_boxed_slice())`.
+            // `Box::into_raw(Box::<[MaybeUninit<JsValue>]>::new_uninit_slice(SLOT_CHUNK_SLOTS))`.
+            // `JsValue` is `Copy`, so dropping as `Box<[MaybeUninit<JsValue>]>`
+            // deallocates the exact layout without reading uninitialized slots.
             unsafe {
-                let slice = core::ptr::slice_from_raw_parts_mut(raw, SLOT_CHUNK_SLOTS);
+                let slice = core::ptr::slice_from_raw_parts_mut(
+                    raw.cast::<MaybeUninit<JsValue>>(),
+                    SLOT_CHUNK_SLOTS,
+                );
                 drop(Box::from_raw(slice));
             }
         }
@@ -1142,7 +1151,8 @@ impl JsObject {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn new_overflow(prototype: Option<ObjId>, cap: usize) -> Self {
         let mut rare = Box::new(ObjectRareData {
             overflow_slots: Some(Vec::with_capacity(cap)),
@@ -3635,31 +3645,42 @@ impl Heap {
             shape_id: obj.shape_id,
             flags: 0,
         };
-        if let Some(slot) = self.free_objects.pop() {
-            self.objects[slot as usize] = Some(obj);
-            self.fast_objects[slot as usize] = view;
-            ObjId(slot)
-        } else {
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(obj));
-            self.fast_objects.push(view);
-            id
-        }
+        self.push_object_fast(obj, view).0
     }
 
     #[inline(always)]
     fn push_object_fast(&mut self, obj: JsObject, view: FastObjectView) -> (ObjId, bool) {
+        let len = self.objects.len();
+        if (self.free_objects.len() | (len ^ self.fast_objects.len())) == 0
+            && len < self.objects.capacity().min(self.fast_objects.capacity())
+        {
+            // SAFETY: `len == self.objects.len() == self.fast_objects.len()` and
+            // `len < capacity` for both `Vec`s, so writing at `as_mut_ptr().add(len)`
+            // and updating both lengths to `len + 1` is in-bounds and initialized.
+            unsafe {
+                self.objects.as_mut_ptr().add(len).write(Some(obj));
+                self.objects.set_len(len + 1);
+                self.fast_objects.as_mut_ptr().add(len).write(view);
+                self.fast_objects.set_len(len + 1);
+            }
+            return (ObjId(len as u32), false);
+        }
+        self.push_object_slow(obj, view)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_object_slow(&mut self, obj: JsObject, view: FastObjectView) -> (ObjId, bool) {
         if let Some(slot) = self.free_objects.pop() {
             self.objects[slot as usize] = Some(obj);
             self.fast_objects[slot as usize] = view;
-            (ObjId(slot), false)
-        } else {
-            let grew = self.fast_objects.len() == self.fast_objects.capacity();
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(obj));
-            self.fast_objects.push(view);
-            (id, grew)
+            return (ObjId(slot), false);
         }
+        let grew = self.fast_objects.len() == self.fast_objects.capacity();
+        let id = ObjId(self.objects.len() as u32);
+        self.objects.push(Some(obj));
+        self.fast_objects.push(view);
+        (id, grew)
     }
 
     #[inline(always)]
@@ -3669,8 +3690,9 @@ impl Heap {
         shape_id: u32,
         values: &[JsValue],
     ) -> (ObjId, bool) {
-        debug_assert!(values.len() <= INLINE_SLOT_CAP);
-        debug_assert_eq!(self.shapes.get(shape_id).keys.len(), values.len());
+        let len = values.len();
+        debug_assert!(len <= INLINE_SLOT_CAP);
+        debug_assert_eq!(self.shapes.get(shape_id).keys.len(), len);
         if CHECK_LIMITS {
             self.charge_alloc::<JsObject>(0);
         } else {
@@ -3679,16 +3701,27 @@ impl Heap {
         }
         let (block_id, slots_ptr) = self.slot_pool.alloc_block();
         // SAFETY: `alloc_block` returns a writable block of `INLINE_SLOT_CAP` (4)
-        // `JsValue` slots and `values.len() <= INLINE_SLOT_CAP`.
+        // `JsValue` slots and every accessed index is `< len` and `< INLINE_SLOT_CAP`.
         unsafe {
-            core::ptr::copy_nonoverlapping(values.as_ptr(), slots_ptr, values.len());
+            if len >= 2 {
+                slots_ptr.write(*values.get_unchecked(0));
+                slots_ptr.add(1).write(*values.get_unchecked(1));
+                if len >= 3 {
+                    slots_ptr.add(2).write(*values.get_unchecked(2));
+                    if len >= 4 {
+                        slots_ptr.add(3).write(*values.get_unchecked(3));
+                    }
+                }
+            } else if len == 1 {
+                slots_ptr.write(*values.get_unchecked(0));
+            }
         }
         let obj = JsObject::new_inline_with_shape(
             prototype.map_or(JsValue::NULL, JsValue::from_obj_id),
             block_id,
             slots_ptr,
             shape_id,
-            values.len() as u8,
+            len as u8,
         );
         let view = FastObjectView {
             slots: slots_ptr.cast::<u64>(),
@@ -3871,16 +3904,7 @@ impl Heap {
             shape_id: obj.shape_id,
             flags: 0,
         };
-        if let Some(slot) = self.free_objects.pop() {
-            self.objects[slot as usize] = Some(obj);
-            self.fast_objects[slot as usize] = view;
-            ObjId(slot)
-        } else {
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(obj));
-            self.fast_objects.push(view);
-            id
-        }
+        self.push_object_fast(obj, view).0
     }
 
     /// Appends a property slot to `obj_id`, spilling from the 4-slot inline pool

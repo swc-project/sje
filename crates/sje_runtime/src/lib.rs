@@ -1523,26 +1523,137 @@ mod tests {
         assert_eq!(next_after_gc, next_before_gc);
         assert!(free_after_gc >= free_before_gc + 32);
 
-        // Recycled blocks must have stale slots cleared to `undefined`.
-        for &ptr in &dead_ptrs {
-            // SAFETY: Fixed-address chunk remains owned by `heap`.
-            unsafe {
-                assert_eq!(*ptr, JsValue::UNDEFINED.raw_bits());
-                assert_eq!(*ptr.add(1), JsValue::UNDEFINED.raw_bits());
-            }
-        }
-
-        // Reallocating 32 objects reuses recycled blocks without advancing `next_block`.
-        for _ in 0..32 {
+        // Reallocating 32 objects reuses recycled blocks without advancing `next_block`
+        // and does not expose stale slot data from collected objects.
+        let mut reused_objs = Vec::with_capacity(32);
+        for i in 0..32 {
             let reused = heap.alloc_object();
             assert!(heap.get_object(reused).is_inline_slots());
             assert_eq!(heap.get_object(reused).slots().len(), 0);
+            assert!(dead_ptrs.contains(&heap.fast_objects[reused.index()].slots));
+            assert_eq!(heap.get_object_prop(reused, keys[0]), JsValue::UNDEFINED);
+            assert_eq!(heap.get_object_prop(reused, keys[1]), JsValue::UNDEFINED);
+            heap.define_fast_shape_prop(reused, keys[0], JsValue::from_i32(3000 + i));
+            assert_eq!(
+                heap.get_object_prop(reused, keys[0]),
+                JsValue::from_i32(3000 + i)
+            );
+            reused_objs.push(reused);
         }
         let (_, next_after_reuse, _) = heap.slot_pool_stats();
         assert_eq!(next_after_reuse, next_after_gc);
 
+        // Once the free list drains, bump allocation resumes cleanly across chunk boundaries.
+        let extra = heap.alloc_object();
+        assert!(heap.get_object(extra).is_inline_slots());
+        heap.define_fast_shape_prop(extra, keys[0], JsValue::from_i32(42));
+        assert_eq!(heap.get_object_prop(extra, keys[0]), JsValue::from_i32(42));
+
         assert_eq!(heap.get_str(inline_str), "gc-inline-slot-live");
         assert_eq!(heap.get_str(spilled_str), "gc-spilled-slot-live");
+    }
+
+    #[test]
+    fn object_slot_pool_fast_shape_multichunk_and_lockstep_growth() {
+        let mut heap = Heap::new();
+        let k0 = heap.intern("x");
+        let k1 = heap.intern("y");
+        let k2 = heap.intern("z");
+        let k3 = heap.intern("w");
+        let k4 = heap.intern("v");
+        let shape2 = heap.resolve_shape_chain(&[k0, k1]).unwrap();
+        let shape3 = heap.resolve_shape_chain(&[k0, k1, k2]).unwrap();
+        let proto = heap.protos.object_proto;
+
+        // Allocate > 2048 objects across multiple pool chunks and slab growths via all fast paths.
+        let mut ids = Vec::with_capacity(2600);
+        let mut saw_grew = false;
+        for i in 0..2600i32 {
+            let at_cap = heap.fast_objects.len() == heap.fast_objects.capacity();
+            let id = if at_cap || i % 4 == 0 {
+                let (oid, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+                    Some(proto),
+                    shape2,
+                    [JsValue::from_i32(i), JsValue::from_i32(i + 1)],
+                );
+                assert_eq!(grew, at_cap);
+                saw_grew |= grew;
+                oid
+            } else if i % 4 == 1 {
+                heap.alloc_object_with_shape_inline(
+                    Some(proto),
+                    shape3,
+                    &[
+                        JsValue::from_i32(i),
+                        JsValue::from_i32(i + 1),
+                        JsValue::from_i32(i + 2),
+                    ],
+                )
+            } else if i % 4 == 2 {
+                heap.alloc_object_inline_lit(
+                    [k0, k1, k2],
+                    [
+                        JsValue::from_i32(i),
+                        JsValue::from_i32(i + 1),
+                        JsValue::from_i32(i + 2),
+                    ],
+                )
+            } else {
+                let oid = heap.alloc_object_with_capacity(4);
+                heap.define_fast_shape_prop(oid, k0, JsValue::from_i32(i));
+                heap.define_fast_shape_prop(oid, k1, JsValue::from_i32(i + 1));
+                oid
+            };
+            assert_eq!(heap.objects_len(), heap.fast_objects.len());
+            assert_eq!(
+                heap.fast_objects[id.index()].slots,
+                heap.get_object(id).slots_ptr_u64()
+            );
+            assert_eq!(
+                heap.fast_objects[id.index()].shape_id,
+                heap.get_object(id).shape_id
+            );
+            ids.push(id);
+        }
+
+        let (chunks, _, _) = heap.slot_pool_stats();
+        assert!(chunks >= 3);
+        assert!(saw_grew);
+        assert_eq!(heap.objects_len(), heap.fast_objects.len());
+
+        // Verify values survive across chunk boundaries and inline-to-overflow spill.
+        for (idx, &id) in ids.iter().enumerate() {
+            let i = idx as i32;
+            assert_eq!(heap.get_object_prop(id, k0), JsValue::from_i32(i));
+            assert_eq!(heap.get_object_prop(id, k1), JsValue::from_i32(i + 1));
+        }
+
+        let spilled = ids[1024];
+        heap.define_fast_shape_prop(spilled, k2, JsValue::from_i32(10));
+        heap.define_fast_shape_prop(spilled, k3, JsValue::from_i32(20));
+        heap.define_fast_shape_prop(spilled, k4, JsValue::from_i32(30));
+        assert!(!heap.get_object(spilled).is_inline_slots());
+        assert_eq!(heap.get_object_prop(spilled, k4), JsValue::from_i32(30));
+
+        // Collect all except `spilled`, then allocate again across free-list drain into bump.
+        heap.collect_garbage(&[JsValue::from_obj_id(spilled)]);
+        let (_, next_after_gc, free_after_gc) = heap.slot_pool_stats();
+        assert!(free_after_gc >= 2500);
+
+        for i in 0..(free_after_gc as i32 + 128) {
+            let (oid, _) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+                Some(proto),
+                shape2,
+                [JsValue::from_i32(i * 3), JsValue::from_i32(i * 5)],
+            );
+            assert_eq!(heap.objects_len(), heap.fast_objects.len());
+            assert_eq!(heap.get_object_prop(oid, k0), JsValue::from_i32(i * 3));
+            assert_eq!(heap.get_object_prop(oid, k1), JsValue::from_i32(i * 5));
+        }
+        let (_, next_after_drain, free_after_drain) = heap.slot_pool_stats();
+        assert_eq!(free_after_drain, 0);
+        assert_eq!(next_after_drain, next_after_gc + 128);
+        assert_eq!(heap.get_object_prop(spilled, k4), JsValue::from_i32(30));
     }
 
     #[test]
