@@ -153,7 +153,7 @@ fn define_linked_module(
     let mut table = vec![0u8; entry_size * plans.len()];
     for (i, plan) in plans.iter().enumerate() {
         put_u16(&mut table, i * entry_size + ptr, plan.arity);
-        table[i * entry_size + ptr + 2] = u8::from(plan.has_upvalues);
+        table[i * entry_size + ptr + 2] = plan.flags();
         if let Some((_, stack_bytes)) = plan.direct {
             put_u32(&mut table, i * entry_size + ptr + 4, stack_bytes);
         }
@@ -4396,7 +4396,8 @@ mod tests {
         let counter_src = "function counter() { let count = 0; return function next() { count += 1; return count; }; }\nfunction run(n) { const next = counter(); let last = 0; for (let i = 0; i < n; i++) last = next(); return last; }\nrun(1000);";
         let (entry, needs_roots) = upval_entry(counter_src, "next");
         assert!(!entry.ptr.is_null());
-        assert_eq!(entry.has_upvalues, 1);
+        assert!(entry.has_upvalues());
+        assert!(entry.is_native_leaf());
         assert!(!needs_roots);
         let (vm, aot) = run_both(counter_src);
         assert_eq!(vm, "1000");
@@ -4490,6 +4491,85 @@ mod tests {
         assert_eq!(out, "77");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
+    }
+
+    #[test]
+    fn native_leaf_tailcall_and_fused_upval_arith() {
+        let fn_entry = |src: &str, name: &str| {
+            let module = compile_source(src, "leaf.js").unwrap();
+            let engine = AotEngine::compile(&module).unwrap();
+            let idx = module
+                .functions
+                .iter()
+                .position(|proto| module.strings[proto.name_str as usize] == name)
+                .unwrap();
+            engine.native_fns[idx]
+        };
+
+        let classify_src = "function helper() { return 1; }\nfunction leafNoUpval() { return 7; }\nfunction callsKnown() { return helper(); }\nfunction callsDynamic(f) { return f(); }\nfunction callsMethod(o) { return o.m(); }\nfunction callsNew(C) { return new C(); }\nfunction makeLeaf() { let c = 0; return function leafWithUpval() { c += 1; return c; }; }\nmakeLeaf()() + leafNoUpval() + callsKnown() + callsDynamic(helper) + callsMethod({ m: helper }) + (callsNew(function C() { this.x = 1; }).x);";
+        let leaf_no_upval = fn_entry(classify_src, "leafNoUpval");
+        assert!(!leaf_no_upval.ptr.is_null());
+        assert!(!leaf_no_upval.has_upvalues());
+        assert!(leaf_no_upval.is_native_leaf());
+        let leaf_with_upval = fn_entry(classify_src, "leafWithUpval");
+        assert!(!leaf_with_upval.ptr.is_null());
+        assert!(leaf_with_upval.has_upvalues());
+        assert!(leaf_with_upval.is_native_leaf());
+        assert!(!fn_entry(classify_src, "callsKnown").is_native_leaf());
+        assert!(!fn_entry(classify_src, "callsDynamic").is_native_leaf());
+        assert!(!fn_entry(classify_src, "callsMethod").is_native_leaf());
+        assert!(!fn_entry(classify_src, "callsNew").is_native_leaf());
+
+        let (vm, aot) = run_both(
+            "function leafPlain() { return 41; }\nfunction run(n) { const f = leafPlain; let s = 0; for (let i = 0; i < n; i++) s += f(); return s; }\nrun(200);",
+        );
+        assert_eq!(vm, "8200");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeMismatch() { let c = 10; return function f(x) { c += (x === undefined ? 1 : x); return c; }; }\nfunction run(n) { const f = makeMismatch(); let last = 0; for (let i = 0; i < n; i++) last = f(); return last; }\nrun(50);",
+        );
+        assert_eq!(vm, "60");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeOverflow() { let a = 2147483646; let b = -2147483647; return [function incAdd() { a += 1; return a; }, function decSub() { b -= 1; return b; }, function postInc() { return a++; }, function preDec() { return --b; }]; }\nconst fs = makeOverflow(); [fs[0](), fs[0](), fs[0](), fs[1](), fs[1](), fs[1](), fs[2](), fs[2](), fs[3](), fs[3]()].join(',');",
+        );
+        assert_eq!(
+            vm,
+            "2147483647,2147483648,2147483649,-2147483648,-2147483649,-2147483650,2147483649,2147483650,-2147483651,-2147483652"
+        );
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeFallback() { let s = 'a'; let n = 1.5; let old = 10; return [function addStr() { s += 1; return s; }, function addFloat() { n += 2; return n; }, function subFloat() { n -= 1; return n; }, function keepOld() { const prev = old; old = prev + 3; return prev + ':' + old; }]; }\nconst fs = makeFallback(); [fs[0](), fs[0](), fs[1](), fs[2](), fs[3](), fs[3]()].join(',');",
+        );
+        assert_eq!(vm, "a1,a11,3.5,2.5,10:13,13:16");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function makeThrow() { let x = { valueOf() { throw new Error('boom'); } }; let y = 10n; return [function badObj() { x += 1; return x; }, function badBig() { y += 1; return y; }, function getX() { return typeof x; }, function getY() { return y.toString(); }]; }\nconst fs = makeThrow(); let e1 = ''; let e2 = ''; try { fs[0](); } catch (e) { e1 = e.message; } try { fs[1](); } catch (e) { e2 = e.name; } [e1, e2, fs[2](), fs[3]()].join(',');",
+        );
+        assert_eq!(vm, "boom,TypeError,object,10");
+        assert_eq!(vm, aot);
+
+        let (out, mut heap) = run_aot_with_eager_gc(
+            "function makeCounter() { let count = 0; return function next() { count += 1; return count; }; }\nfunction run(n) { const next = makeCounter(); const keep = { tag: 'ok' }; let last = 0; for (let i = 0; i < n; i++) { const tmp = { k: i }; last = next() + (tmp.k - tmp.k); } return keep.tag + ':' + last; }\nrun(64);",
+        );
+        assert_eq!(out, "ok:64");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let deep_src = "function makeDeep() { let hits = 0; const leaf = function leaf() { hits += 1; return hits; }; const rec = function rec(n) { const a = leaf(); const b = leaf(); if (n <= 0) return a + b; return rec(n - 1); }; return rec; }\nconst rec = makeDeep(); rec(600);";
+        let rec_entry = fn_entry(deep_src, "rec");
+        let leaf_entry = fn_entry(deep_src, "leaf");
+        assert!(!rec_entry.ptr.is_null());
+        assert!(!rec_entry.is_native_leaf());
+        assert!(leaf_entry.is_native_leaf());
+        assert!(rec_entry.stack_bytes.saturating_mul(600) > sje_aot_rt::MAX_NATIVE_STACK_BYTES);
+        let (vm, aot) = run_both(deep_src);
+        assert_eq!(vm, "2403");
+        assert_eq!(vm, aot);
     }
 
     #[test]

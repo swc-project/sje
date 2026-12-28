@@ -11033,6 +11033,87 @@ fn lower_function(
                 let addr = b.ins().iadd(base, off);
                 let val = b.ins().load(types::I64, MachMemFlags::trusted(), addr, 0);
                 b.def_var(vars[dst as usize], val);
+
+                // Fuse `GetUpval { dst, idx }` -> `AddIntImm`/`SubIntImm`/`Inc`/`Dec`
+                // -> `SetUpval { idx, src }` in the same basic block so the `i32`
+                // fast path stores straight back to `addr` without reloading
+                // `ctx->upvalues_ptr` or recomputing `base + off`.
+                if active_fused.is_none()
+                    && !cold_site
+                    && pc + 2 < code_len
+                    && pc_blocks[pc + 1].is_none()
+                    && pc_blocks[pc + 2].is_none()
+                    && let Instr::SetUpval { idx: set_idx, src } = proto.code[pc + 2]
+                    && set_idx == idx
+                {
+                    let fused_op = match proto.code[pc + 1] {
+                        Instr::AddIntImm {
+                            dst: arith_dst,
+                            lhs,
+                            imm,
+                        } if !uses_floats && lhs == dst && arith_dst == src => {
+                            Some((arith_dst, UpvalIntOp::AddImm(imm as i32)))
+                        }
+                        Instr::SubIntImm {
+                            dst: arith_dst,
+                            lhs,
+                            imm,
+                        } if !uses_floats && lhs == dst && arith_dst == src => {
+                            Some((arith_dst, UpvalIntOp::SubImm(imm as i32)))
+                        }
+                        Instr::Inc { reg } if reg == dst && reg == src => {
+                            Some((reg, UpvalIntOp::Inc))
+                        }
+                        Instr::Dec { reg } if reg == dst && reg == src => {
+                            Some((reg, UpvalIntOp::Dec))
+                        }
+                        _ => None,
+                    };
+                    if let Some((arith_dst, op)) = fused_op {
+                        let arith_instr = proto.code[pc + 1];
+                        let set_instr = proto.code[pc + 2];
+                        if !cold_fallback {
+                            known.step(instr, &compiled.constants);
+                        }
+                        roots.begin(&mut b, pc + 1, arith_instr);
+                        let res = emit_fused_upval_int_arith(
+                            &mut b,
+                            &roots,
+                            ctx_val,
+                            ptr_ty,
+                            upvalues_ptr_offset,
+                            addr,
+                            off,
+                            val,
+                            op,
+                            &mut refs,
+                            &mut exc_block,
+                        )?;
+                        b.def_var(vars[arith_dst as usize], res);
+                        if !cold_fallback {
+                            known.step(arith_instr, &compiled.constants);
+                            known.step(set_instr, &compiled.constants);
+                        }
+                        cached_upvalues_base = None;
+                        if pc + 3 < code_len
+                            && pc_blocks[pc + 3].is_none()
+                            && let Instr::GetUpval {
+                                dst: next_dst,
+                                idx: next_idx,
+                            } = proto.code[pc + 3]
+                            && next_idx == idx
+                        {
+                            b.def_var(vars[next_dst as usize], res);
+                            if !cold_fallback {
+                                known.step(proto.code[pc + 3], &compiled.constants);
+                            }
+                            pc += 4;
+                            continue;
+                        }
+                        pc += 3;
+                        continue;
+                    }
+                }
             }
             Instr::SetUpval { idx, src } => {
                 let base = *cached_upvalues_base.get_or_insert_with(|| {
@@ -12738,6 +12819,134 @@ fn emit_int_inc_dec(
     } else {
         emit_exc_check_or_jump(b, slow_res, exc_block, merge_blk, &[slow_res.into()]);
     }
+
+    b.switch_to_block(merge_blk);
+    Ok(b.block_params(merge_blk)[0])
+}
+
+#[derive(Clone, Copy)]
+enum UpvalIntOp {
+    AddImm(i32),
+    SubImm(i32),
+    Inc,
+    Dec,
+}
+
+/// Fuses `GetUpval` + integer immediate add/sub/inc/dec + `SetUpval` on the
+/// same upvalue cell.
+///
+/// The `i32` fast path runs no runtime call, so `addr` remains valid and the
+/// updated value is written directly to `[addr]`. The cold fallback reloads
+/// `ctx->upvalues_ptr` after the runtime helper returns because JS coercion or
+/// GC may have reallocated `Heap::upvalues`.
+#[allow(clippy::too_many_arguments)]
+fn emit_fused_upval_int_arith(
+    b: &mut FunctionBuilder<'_>,
+    roots: &RootFrame<'_>,
+    ctx: Value,
+    ptr_ty: types::Type,
+    upvalues_ptr_offset: i32,
+    addr: Value,
+    off: Value,
+    val: Value,
+    op: UpvalIntOp,
+    refs: &mut FuncRefs<'_>,
+    exc_block: &mut Option<Block>,
+) -> Result<Value, String> {
+    let fast_blk = b.create_block();
+    let slow_blk = b.create_block();
+    b.set_cold_block(slow_blk);
+    let merge_blk = b.create_block();
+    b.append_block_param(merge_blk, types::I64);
+
+    let is_int = emit_is_i32(b, val);
+    b.ins().brif(is_int, fast_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(fast_blk);
+    let ai = b.ins().ireduce(types::I32, val);
+    match op {
+        UpvalIntOp::AddImm(imm) | UpvalIntOp::SubImm(imm) => {
+            let is_add = matches!(op, UpvalIntOp::AddImm(_));
+            let imm_v = b.ins().iconst(types::I32, imm as i64);
+            let (res_i32, ovf) = if is_add {
+                b.ins().sadd_overflow(ai, imm_v)
+            } else {
+                b.ins().ssub_overflow(ai, imm_v)
+            };
+            let store_blk = b.create_block();
+            b.ins().brif(ovf, slow_blk, &[], store_blk, &[]);
+
+            b.switch_to_block(store_blk);
+            let boxed = emit_box_i32(b, res_i32);
+            b.ins().store(MachMemFlags::trusted(), boxed, addr, 0);
+            b.ins().jump(merge_blk, &[boxed.into()]);
+        }
+        UpvalIntOp::Inc | UpvalIntOp::Dec => {
+            let is_inc = matches!(op, UpvalIntOp::Inc);
+            let one = b.ins().iconst(types::I32, 1);
+            let (res_i32, ovf) = if is_inc {
+                b.ins().sadd_overflow(ai, one)
+            } else {
+                b.ins().ssub_overflow(ai, one)
+            };
+            let boxed = emit_box_i32(b, res_i32);
+            let ovf_val = if is_inc {
+                JsValue::from_f64(f64::from(i32::MAX) + 1.0)
+            } else {
+                JsValue::from_f64(f64::from(i32::MIN) - 1.0)
+            };
+            let ovf_bits = b.ins().iconst(types::I64, ovf_val.raw_bits() as i64);
+            let fast_res = b.ins().select(ovf, ovf_bits, boxed);
+            b.ins().store(MachMemFlags::trusted(), fast_res, addr, 0);
+            b.ins().jump(merge_blk, &[fast_res.into()]);
+        }
+    }
+
+    b.switch_to_block(slow_blk);
+    let slow_res = match op {
+        UpvalIntOp::AddImm(imm) => {
+            let slow_fn = refs.helper(b.func, Helper::Add)?;
+            let boxed_imm = b
+                .ins()
+                .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
+            roots.spill_if_object(b, &[val]);
+            let call = b.ins().call(slow_fn, &[ctx, val, boxed_imm]);
+            b.inst_results(call)[0]
+        }
+        UpvalIntOp::SubImm(imm) => {
+            let slow_fn = refs.helper(b.func, Helper::Sub)?;
+            let boxed_imm = b
+                .ins()
+                .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
+            roots.spill(b);
+            let call = b.ins().call(slow_fn, &[ctx, val, boxed_imm]);
+            b.inst_results(call)[0]
+        }
+        UpvalIntOp::Inc => {
+            let slow_fn = refs.helper(b.func, Helper::Inc)?;
+            roots.spill(b);
+            let call = b.ins().call(slow_fn, &[ctx, val]);
+            b.inst_results(call)[0]
+        }
+        UpvalIntOp::Dec => {
+            let slow_fn = refs.helper(b.func, Helper::Dec)?;
+            roots.spill(b);
+            let call = b.ins().call(slow_fn, &[ctx, val]);
+            b.inst_results(call)[0]
+        }
+    };
+    let slow_store_blk = b.create_block();
+    b.set_cold_block(slow_store_blk);
+    emit_exc_check_or_jump(b, slow_res, exc_block, slow_store_blk, &[]);
+
+    b.switch_to_block(slow_store_blk);
+    let slow_base = b
+        .ins()
+        .load(ptr_ty, MachMemFlags::trusted(), ctx, upvalues_ptr_offset);
+    let slow_addr = b.ins().iadd(slow_base, off);
+    b.ins()
+        .store(MachMemFlags::trusted(), slow_res, slow_addr, 0);
+    b.ins().jump(merge_blk, &[slow_res.into()]);
 
     b.switch_to_block(merge_blk);
     Ok(b.block_params(merge_blk)[0])

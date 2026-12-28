@@ -52,7 +52,7 @@ const _: () = {
     assert!(MAX_DIRECT_ARITY == 4);
 };
 
-/// Compiled native entry point, declared fixed parameter count, upvalue flag,
+/// Compiled native entry point, declared fixed parameter count, entry flags,
 /// and conservative maximum native stack bytes required by the function and any
 /// direct native `CallKnown` chain reachable from it.
 #[repr(C)]
@@ -60,10 +60,37 @@ const _: () = {
 pub struct NativeFnEntry {
     pub ptr: *const u8,
     pub arity: u16,
-    /// Non-zero when the compiled function captures upvalues and takes a
-    /// trailing `*const u32` pointer to the closure's upvalue ID table.
+    /// Bit flags describing the native entry:
+    /// - bit 0 ([`Self::HAS_UPVALUES_FLAG`]): the compiled function captures
+    ///   upvalues and takes a trailing `*const u32` pointer to the closure's
+    ///   upvalue ID table.
+    /// - bit 1 ([`Self::NATIVE_LEAF_FLAG`]): the compiled function never
+    ///   re-enters any compiled native function directly or through runtime
+    ///   dispatch helpers.
     pub has_upvalues: u8,
     pub stack_bytes: u32,
+}
+
+impl NativeFnEntry {
+    /// Bit 0 of [`Self::has_upvalues`]: function captures upvalues and expects
+    /// a trailing `*const u32` upvalue ID table pointer.
+    pub const HAS_UPVALUES_FLAG: u8 = 1 << 0;
+
+    /// Bit 1 of [`Self::has_upvalues`]: function is a native-stack leaf that
+    /// cannot re-enter compiled native code directly or via runtime helpers.
+    pub const NATIVE_LEAF_FLAG: u8 = 1 << 1;
+
+    /// Returns `true` when the compiled function captures upvalues.
+    #[inline(always)]
+    pub const fn has_upvalues(self) -> bool {
+        (self.has_upvalues & Self::HAS_UPVALUES_FLAG) != 0
+    }
+
+    /// Returns `true` when the compiled function is a native-stack leaf.
+    #[inline(always)]
+    pub const fn is_native_leaf(self) -> bool {
+        (self.has_upvalues & Self::NATIVE_LEAF_FLAG) != 0
+    }
 }
 
 const _: () = {
@@ -1838,7 +1865,7 @@ unsafe fn lookup_native_construct_entry_from_closure(
     if entry.ptr.is_null() {
         return None;
     }
-    if (entry.has_upvalues != 0) != !cl.upvalues.is_empty() {
+    if entry.has_upvalues() != !cl.upvalues.is_empty() {
         return None;
     }
     debug_assert!(entry.arity <= MAX_DIRECT_ARITY);
@@ -1886,7 +1913,7 @@ unsafe extern "C" fn sje_rt_gc_safepoint(ctx: *mut AotContext) {
 }
 
 /// Dispatches a verified native entry point using an already-resolved
-/// `upvals_ptr` (which may be null when `entry.has_upvalues == 0`) after GC
+/// `upvals_ptr` (which may be null when `!entry.has_upvalues()`) after GC
 /// polling has already run.
 #[inline(always)]
 unsafe fn invoke_native_entry_checked(
@@ -1900,7 +1927,7 @@ unsafe fn invoke_native_entry_checked(
     let stack_bytes = unsafe { (*ctx).native_stack_bytes };
     unsafe { (*ctx).native_stack_bytes = stack_bytes + entry.stack_bytes };
     let undef = JsValue::UNDEFINED.raw_bits();
-    let raw = if entry.has_upvalues == 0 {
+    let raw = if !entry.has_upvalues() {
         match entry.arity {
             0 => {
                 let f: extern "C" fn(*mut AotContext, u64) -> u64 =
@@ -2075,7 +2102,7 @@ unsafe fn invoke_native_entry_checked(
 /// polling the GC threshold on entry.
 ///
 /// The caller must guarantee that `callee_fid` is GC-rooted for the duration of
-/// the call whenever `entry.has_upvalues != 0`.
+/// the call whenever `entry.has_upvalues()`.
 #[inline]
 unsafe fn invoke_native_entry(
     ctx: *mut AotContext,
@@ -2088,7 +2115,7 @@ unsafe fn invoke_native_entry(
     if unsafe { (*(*ctx).heap).alloc_since_gc >= (*(*ctx).heap).gc_threshold } {
         unsafe { run_gc_safepoint(ctx) };
     }
-    let upvals_ptr = if entry.has_upvalues != 0 {
+    let upvals_ptr = if entry.has_upvalues() {
         unsafe { (*(*ctx).heap).get_closure(callee_fid).upvalues.as_ptr() as *const u32 }
     } else {
         std::ptr::null()
@@ -2100,7 +2127,7 @@ unsafe fn invoke_native_entry(
 /// upvalue IDs (`upvals_ptr`) after polling the GC threshold on entry.
 ///
 /// The caller must guarantee that the closure is GC-rooted for the duration of
-/// the call whenever `entry.has_upvalues != 0`.
+/// the call whenever `entry.has_upvalues()`.
 #[inline]
 unsafe fn invoke_native_entry_with_upvals(
     ctx: *mut AotContext,
@@ -2125,7 +2152,7 @@ unsafe fn invoke_native_entry_0_mismatch(
     upvals_ptr: *const u32,
 ) -> u64 {
     let undef = JsValue::UNDEFINED.raw_bits();
-    if entry.has_upvalues == 0 {
+    if !entry.has_upvalues() {
         match entry.arity {
             1 => {
                 let f: extern "C" fn(*mut AotContext, u64, u64) -> u64 =
@@ -2194,7 +2221,7 @@ unsafe fn invoke_native_entry_0(
     let stack_bytes = unsafe { (*ctx).native_stack_bytes };
     unsafe { (*ctx).native_stack_bytes = stack_bytes + entry.stack_bytes };
     let raw = if entry.arity == 0 {
-        if entry.has_upvalues == 0 {
+        if !entry.has_upvalues() {
             let f: extern "C" fn(*mut AotContext, u64) -> u64 =
                 unsafe { std::mem::transmute(entry.ptr) };
             f(ctx, this_val)
@@ -2208,6 +2235,16 @@ unsafe fn invoke_native_entry_0(
     };
     unsafe { (*ctx).native_stack_bytes = stack_bytes };
     raw
+}
+
+/// Out-of-line 0-argument MRU dispatch for non-leaf callees, arity mismatches,
+/// or calls that need a GC safepoint, keeping `sje_rt_call_0`'s leaf fast path
+/// frameless for sibling tail calls.
+#[inline(never)]
+unsafe fn invoke_native_entry_0_mru(ctx: *mut AotContext) -> u64 {
+    let entry = unsafe { (*ctx).mru_call.entry };
+    let upvals = unsafe { (*ctx).mru_call.upvals };
+    unsafe { invoke_native_entry_0(ctx, entry, JsValue::UNDEFINED.raw_bits(), upvals) }
 }
 
 #[cold]
@@ -2320,13 +2357,7 @@ unsafe fn sje_rt_call_0_miss(ctx: *mut AotContext, callee_val: JsValue) -> u64 {
             if let Some(entry) = lookup_native_entry_from_closure(ctx, cl) {
                 if cl.upvalues.len() <= 4 {
                     (*ctx).mru_call.store(heap.gc_collections, fid, entry, cl);
-                    let upvals = (*ctx).mru_call.upvals;
-                    return invoke_native_entry_0(
-                        ctx,
-                        entry,
-                        JsValue::UNDEFINED.raw_bits(),
-                        upvals,
-                    );
+                    return invoke_native_entry_0_mru(ctx);
                 }
                 return invoke_native_entry(
                     ctx,
@@ -2358,14 +2389,28 @@ unsafe extern "C" fn sje_rt_call_0(ctx: *mut AotContext, callee: u64) -> u64 {
                     <= MAX_NATIVE_STACK_BYTES
                 {
                     debug_assert!(!entry.ptr.is_null());
-                    debug_assert_eq!(entry.has_upvalues != 0, mru.upval_len > 0);
-                    let upvals = mru.upvals;
-                    return invoke_native_entry_0(
-                        ctx,
-                        entry,
-                        JsValue::UNDEFINED.raw_bits(),
-                        upvals,
-                    );
+                    debug_assert_eq!(entry.has_upvalues(), mru.upval_len > 0);
+                    if entry.is_native_leaf()
+                        && entry.arity == 0
+                        && heap.alloc_since_gc < heap.gc_threshold
+                    {
+                        let undef = JsValue::UNDEFINED.raw_bits();
+                        if entry.has_upvalues() {
+                            // Compiled callees snapshot all used `UpvalueId`
+                            // offsets in their entry prologue before any helper
+                            // call, and native-leaf callees never re-enter MRU
+                            // dispatch, so passing `mru_call.upvals` directly
+                            // avoids a stack copy and enables a sibling tail call.
+                            let upvals_ptr = (&raw const (*ctx).mru_call.upvals).cast::<u32>();
+                            let f: extern "C" fn(*mut AotContext, u64, *const u32) -> u64 =
+                                std::mem::transmute(entry.ptr);
+                            return f(ctx, undef, upvals_ptr);
+                        }
+                        let f: extern "C" fn(*mut AotContext, u64) -> u64 =
+                            std::mem::transmute(entry.ptr);
+                        return f(ctx, undef);
+                    }
+                    return invoke_native_entry_0_mru(ctx);
                 }
             }
         }
@@ -2391,7 +2436,7 @@ unsafe extern "C" fn sje_rt_call(
                     <= MAX_NATIVE_STACK_BYTES
                 {
                     debug_assert!(!entry.ptr.is_null());
-                    debug_assert_eq!(entry.has_upvalues != 0, mru.upval_len > 0);
+                    debug_assert_eq!(entry.has_upvalues(), mru.upval_len > 0);
                     let upvals = mru.upvals;
                     return invoke_native_entry_with_upvals(
                         ctx,
@@ -2481,7 +2526,7 @@ unsafe fn sje_rt_call_method_dispatch(
             && let Some(entry) = lookup_native_entry(ctx, fid)
         {
             (*ctx).refresh_views();
-            if entry.has_upvalues != 0 {
+            if entry.has_upvalues() {
                 return with_native_root(ctx, method, || {
                     invoke_native_entry(ctx, entry, fid, obj, args_ptr, argc)
                 });
@@ -2638,7 +2683,7 @@ unsafe fn try_store_method1_mru(
     entry: NativeFnEntry,
 ) {
     if entry.arity == 1
-        && entry.has_upvalues == 0
+        && !entry.has_upvalues()
         && let VmIc::ProtoRead {
             recv_shape,
             proto_oid,
@@ -2683,7 +2728,7 @@ unsafe fn sje_rt_call_method_1_miss(
         if let Some(entry) = lookup_native_entry_from_closure(ctx, cl) {
             if cl.upvalues.len() <= 4 {
                 (*ctx).mru_method.store(heap.gc_collections, fid, entry, cl);
-                if entry.has_upvalues != 0 {
+                if entry.has_upvalues() {
                     let upvals = (*ctx).mru_method.upvals;
                     return sje_rt_call_method_upval_1_cached(
                         ctx, entry, method, upvals, obj, arg0,
@@ -2726,8 +2771,8 @@ unsafe fn sje_rt_call_method_1_fallback(
                             <= MAX_NATIVE_STACK_BYTES
                         {
                             debug_assert!(!entry.ptr.is_null());
-                            debug_assert_eq!(entry.has_upvalues != 0, mru.upval_len > 0);
-                            if entry.has_upvalues == 0 {
+                            debug_assert_eq!(entry.has_upvalues(), mru.upval_len > 0);
+                            if !entry.has_upvalues() {
                                 try_store_method1_mru(ctx, packed_ic, heap, ic, method, entry);
                                 return invoke_native_entry_1(ctx, entry, obj, arg0);
                             }
@@ -2832,8 +2877,8 @@ unsafe extern "C" fn sje_rt_call_method(
                             <= MAX_NATIVE_STACK_BYTES
                         {
                             debug_assert!(!entry.ptr.is_null());
-                            debug_assert_eq!(entry.has_upvalues != 0, mru.upval_len > 0);
-                            if entry.has_upvalues != 0 {
+                            debug_assert_eq!(entry.has_upvalues(), mru.upval_len > 0);
+                            if entry.has_upvalues() {
                                 let upvals = mru.upvals;
                                 return with_native_root(ctx, method, || {
                                     invoke_native_entry_with_upvals(
@@ -2861,7 +2906,7 @@ unsafe extern "C" fn sje_rt_call_method(
                         if cl.upvalues.len() <= 4 {
                             (*ctx).mru_method.store(heap.gc_collections, fid, entry, cl);
                             let upvals = (*ctx).mru_method.upvals;
-                            if entry.has_upvalues != 0 {
+                            if entry.has_upvalues() {
                                 return with_native_root(ctx, method, || {
                                     invoke_native_entry_with_upvals(
                                         ctx,

@@ -22,7 +22,7 @@ pub const LINKED_MODULE_SYMBOL: &str = "sje_aot_module";
 /// the layouts of the shared structures change. Increase `REVISION` for other
 /// changes to the calling convention or to the meaning of a helper.
 pub const AOT_ABI_VERSION: u64 = {
-    const REVISION: &[u8] = b"sje-aot-abi-2";
+    const REVISION: &[u8] = b"sje-aot-abi-3";
 
     let mut hash = fnv1a(0xcbf2_9ce4_8422_2325, REVISION);
     let mut i = 0;

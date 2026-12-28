@@ -44,13 +44,13 @@ impl AotEngine {
                     Some((fid, stack_bytes)) => NativeFnEntry {
                         ptr: jit.get_finalized_function(fid),
                         arity: plan.arity,
-                        has_upvalues: u8::from(plan.has_upvalues),
+                        has_upvalues: plan.flags(),
                         stack_bytes,
                     },
                     None => NativeFnEntry {
                         ptr: std::ptr::null(),
                         arity: plan.arity,
-                        has_upvalues: u8::from(plan.has_upvalues),
+                        has_upvalues: plan.flags(),
                         stack_bytes: 0,
                     },
                 })

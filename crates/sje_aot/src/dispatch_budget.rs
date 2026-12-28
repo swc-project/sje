@@ -1,7 +1,9 @@
 //! Native stack and GC-poll budgets of native calls.
 
 use cranelift_module::FuncId as ClFuncId;
-use sje_aot_rt::{MAX_DIRECT_ARITY, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES};
+use sje_aot_rt::{
+    MAX_DIRECT_ARITY, MAX_HELPER_UNPOLLED_ALLOC_OPS, MAX_NATIVE_STACK_BYTES, NativeFnEntry,
+};
 use sje_compiler::{CompiledModule, FunctionProto, Instr};
 
 use crate::codegen::{
@@ -238,6 +240,24 @@ pub(crate) fn plan_direct_call_budgets(
     compute_dispatch_budget(module, has_native, true)
 }
 
+/// Returns `true` when compiled code for `proto` can never re-enter another
+/// native function directly (`CallKnown`) or through runtime dispatch helpers
+/// (`Call*`, `Construct*`, `DirectEval`).
+fn is_native_leaf(proto: &FunctionProto) -> bool {
+    !proto.code.iter().any(|instr| {
+        matches!(
+            instr,
+            Instr::Call { .. }
+                | Instr::CallMethod { .. }
+                | Instr::CallKnown { .. }
+                | Instr::CallSpread { .. }
+                | Instr::Construct { .. }
+                | Instr::ConstructSpread { .. }
+                | Instr::DirectEval { .. }
+        )
+    })
+}
+
 /// Entry of the native function table of a module, before the code has an
 /// address.
 #[derive(Clone, Copy)]
@@ -250,6 +270,23 @@ pub(crate) struct NativeFnPlan {
     /// Whether the function captures upvalues and takes a trailing `*const u32`
     /// upvalue ID table pointer.
     pub has_upvalues: bool,
+    /// Whether the function is a native-stack leaf that cannot re-enter any
+    /// compiled native function.
+    pub is_native_leaf: bool,
+}
+
+impl NativeFnPlan {
+    /// Packs the entry flags into the `NativeFnEntry::has_upvalues` byte.
+    pub fn flags(self) -> u8 {
+        let mut flags = 0u8;
+        if self.has_upvalues {
+            flags |= NativeFnEntry::HAS_UPVALUES_FLAG;
+        }
+        if self.direct.is_some() && self.is_native_leaf {
+            flags |= NativeFnEntry::NATIVE_LEAF_FLAG;
+        }
+        flags
+    }
 }
 
 /// Plans the native function table of `module`, which helper dispatch reads
@@ -273,6 +310,7 @@ pub(crate) fn plan_native_fns(
             },
             arity: proto.arity,
             has_upvalues: !proto.upvalues.is_empty(),
+            is_native_leaf: is_native_leaf(proto),
         })
         .collect()
 }
