@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell, RefMut};
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use swc_next_allocator::{Allocator, Idx};
 use swc_next_ecma_ast::*;
 use swc_next_ecma_parser::{CommentMode, NoTokenParserConfig, Options, Parser};
@@ -390,7 +391,7 @@ struct FastState<'a> {
     top_bindings_len: u8,
     /// Captured `NodeId`s for the currently compiling `fn_stack[1]` function
     /// (and functions nested inside it).
-    captured: Vec<NodeId>,
+    captured: SmallVec<[NodeId; 8]>,
     /// Top-level binding names (top-level function declarations + top-level
     /// `let`/`const`) for duplicate detection.
     top_bindings_inline: [&'a str; FAST_TOP_BINDINGS_INLINE],
@@ -404,7 +405,7 @@ impl<'a> FastState<'a> {
             has_non_top_fns: false,
             in_capture_scanned_fn: false,
             top_bindings_len: 0,
-            captured: Vec::new(),
+            captured: SmallVec::new(),
             top_bindings_inline: [""; FAST_TOP_BINDINGS_INLINE],
             top_bindings_overflow: Vec::new(),
         }
@@ -672,8 +673,8 @@ fn check_direct_eval_early_errors(
 /// on any TDZ-after-closure declaration or disallowed nested construct.
 struct FastCaptureScanner<'a, 'c, B> {
     ast: &'a Ast<'a, B>,
-    bindings: Vec<FastCaptureBinding<'a>>,
-    captured: &'c mut Vec<NodeId>,
+    bindings: SmallVec<[FastCaptureBinding<'a>; 16]>,
+    captured: &'c mut SmallVec<[NodeId; 8]>,
     fn_depth: u16,
     fn_count: usize,
 }
@@ -683,12 +684,12 @@ impl<'a, 'c, B: Copy> FastCaptureScanner<'a, 'c, B> {
         ast: &'a Ast<'a, B>,
         params: FormalParameters<B>,
         body: FastFnBody<B>,
-        captured: &'c mut Vec<NodeId>,
+        captured: &'c mut SmallVec<[NodeId; 8]>,
     ) -> CompileResult {
         captured.clear();
         let mut scanner = Self {
             ast,
-            bindings: Vec::with_capacity(8),
+            bindings: SmallVec::new(),
             captured,
             fn_depth: 1,
             fn_count: 1,
@@ -1436,7 +1437,7 @@ struct FunctionBuilder<'a, B> {
     /// On the fast path, the names of the variables that code of this function resolved to
     /// a global or an enclosing function. A `let` or `const` declaration of one of these names
     /// later in the function means that the reference ran in the temporal dead zone.
-    fast_refs: Vec<&'a str>,
+    fast_refs: SmallVec<[&'a str; 8]>,
     /// Whether `fast_refs` dropped a name because it was full.
     fast_refs_overflow: bool,
     /// On the fast path, the name of the `let` or `const` binding whose initializer is being
@@ -1503,7 +1504,7 @@ impl<'a, B> FunctionBuilder<'a, B> {
             in_loop_head: false,
             derived_ctor: false,
             this_initialized: false,
-            fast_refs: Vec::new(),
+            fast_refs: SmallVec::new(),
             fast_refs_overflow: false,
             uninit_name: None,
             uninit_hit: Cell::new(false),
@@ -1791,12 +1792,34 @@ impl<'a, B> FunctionBuilder<'a, B> {
         None
     }
 
-    /// Makes the `Nop` at the start of a non-arrow function body a `CoerceThis` when the
-    /// function is not strict and reads `this` (ECMA-262 OrdinaryCallBindThis).
+    /// Prepends `CoerceThis` to a non-arrow, non-strict function body when it reads `this`
+    /// (ECMA-262 OrdinaryCallBindThis), shifting jump targets and handler PCs by 1.
     fn finish_this_binding(&mut self) {
         if !self.is_arrow && !self.strict && self.uses_this {
-            debug_assert_eq!(self.code.first(), Some(&Instr::Nop));
-            self.code[0] = Instr::CoerceThis;
+            self.code.insert(0, Instr::CoerceThis);
+            for instr in &mut self.code[1..] {
+                match instr {
+                    Instr::Jump { target }
+                    | Instr::JumpIfFalse { target, .. }
+                    | Instr::JumpIfTrue { target, .. }
+                    | Instr::JumpIfNullish { target, .. }
+                    | Instr::JumpIfNotNullish { target, .. }
+                    | Instr::LtJumpFalse { target, .. }
+                    | Instr::LeJumpFalse { target, .. }
+                    | Instr::LtIntImmJumpFalse { target, .. } => *target += 1,
+                    _ => {}
+                }
+            }
+            for h in &mut self.handlers {
+                h.try_start += 1;
+                h.try_end += 1;
+                h.catch_pc += 1;
+            }
+            for rh in &mut self.return_handlers {
+                rh.try_start += 1;
+                rh.try_end += 1;
+                rh.handler_pc += 1;
+            }
         }
     }
 
@@ -2963,8 +2986,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // Pass 1: Pre-reserve proto_ids for top-level (and exported) function declarations.
         // The last field is the inferred name of an anonymous `export default function`.
         type HoistedFn<'a, B> = (Function<B>, u32, &'a str, Option<&'static str>);
-        let mut hoisted_fns: Vec<HoistedFn<'a, B>> =
-            Vec::with_capacity(self.fn_scope_count.min(body_stmts.len()).min(16));
+        let mut hoisted_fns: SmallVec<[HoistedFn<'a, B>; 16]> = SmallVec::new();
         for id in body_stmts.iter() {
             let stmt = self.ast.get_node_in_sub_range(id);
             let (func_opt, default_export_name) = match self.ast.stmt_data(stmt) {
@@ -3073,7 +3095,8 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         // declarations against the existing global bindings and create their bindings,
         // including the `var` binding of each eligible block-level function (Annex B.3.2.2).
         if !self.is_module && !self.local_var_env {
-            let fn_names: Vec<&'a str> = hoisted_fns.iter().map(|&(_, _, name, _)| name).collect();
+            let fn_names: SmallVec<[&'a str; 16]> =
+                hoisted_fns.iter().map(|&(_, _, name, _)| name).collect();
             let decls = self.global_declarations(body_stmts, &fn_names);
             if self.eval_in_function {
                 self.declare_eval_function_vars(&decls);
@@ -5940,14 +5963,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             StmtData::Declaration(decl) => self.compile_decl(decl),
             StmtData::IfStatement(if_stmt) => {
                 self.reset_completion();
-                let save = self.cur().next_reg;
-                let cond_reg = self.cur_mut().alloc_reg();
-                self.compile_expr_into(if_stmt.test(self.ast), cond_reg)?;
-                let jump_else = self.cur_mut().emit(Instr::JumpIfFalse {
-                    cond: cond_reg,
-                    target: 0,
-                });
-                self.cur_mut().next_reg = save;
+                let jump_else = self.compile_jump_if_false(if_stmt.test(self.ast), 0)?;
 
                 self.compile_if_clause(if_stmt.consequent(self.ast))?;
 
@@ -6943,14 +6959,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             iter_close: None,
         });
 
-        let save = self.cur().next_reg;
-        let cond_reg = self.cur_mut().alloc_reg();
-        self.compile_expr_into(w.test(self.ast), cond_reg)?;
-        let exit_jump = self.cur_mut().emit(Instr::JumpIfFalse {
-            cond: cond_reg,
-            target: 0,
-        });
-        self.cur_mut().next_reg = save;
+        let exit_jump = self.compile_jump_if_false(w.test(self.ast), 0)?;
 
         self.compile_stmt(w.body(self.ast))?;
         self.cur_mut().emit(Instr::Jump { target: loop_start });
@@ -7039,15 +7048,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
 
         let test_pc = self.cur().current_pc();
         let exit_jump = if let Some(test) = f.test(self.ast) {
-            let save = self.cur().next_reg;
-            let cond_reg = self.cur_mut().alloc_reg();
-            self.compile_expr_into(test, cond_reg)?;
-            let jp = self.cur_mut().emit(Instr::JumpIfFalse {
-                cond: cond_reg,
-                target: 0,
-            });
-            self.cur_mut().next_reg = save;
-            Some(jp)
+            Some(self.compile_jump_if_false(test, 0)?)
         } else {
             None
         };
@@ -7928,11 +7929,6 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         builder.is_generator = is_generator;
         builder.is_async = is_async;
         builder.strict |= strict;
-        if !is_arrow {
-            // Placeholder for `CoerceThis`, which `finish_this_binding` sets when needed.
-            // The optimizer removes it otherwise.
-            builder.emit(Instr::Nop);
-        }
         if !is_arrow
             && let Some(fn_var) = self
                 .cold
@@ -8019,10 +8015,15 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             self.emit_load_arguments_into(storage);
         }
 
+        let mut last_stmt_terminates = false;
         if self.is_fast() {
             // Fast path forbids nested function declarations; compile_decl bails if one appears.
             for id in stmts.iter() {
                 let stmt = self.ast.get_node_in_sub_range(id);
+                last_stmt_terminates = matches!(
+                    self.ast.stmt_data(stmt),
+                    StmtData::ReturnStatement(_) | StmtData::ThrowStatement(_)
+                );
                 self.compile_stmt(stmt)?;
             }
         } else {
@@ -8077,6 +8078,10 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 {
                     continue;
                 }
+                last_stmt_terminates = matches!(
+                    self.ast.stmt_data(stmt),
+                    StmtData::ReturnStatement(_) | StmtData::ThrowStatement(_)
+                );
                 self.compile_stmt(stmt)?;
                 if self.cur().derived_ctor && self.is_super_call_stmt(stmt) {
                     // Each later statement runs after this `super()` call bound `this`.
@@ -8085,10 +8090,23 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
             }
         }
 
+        let has_using_scope = self
+            .cur()
+            .cold()
+            .and_then(|c| c.using_scopes.last())
+            .is_some_and(|scope| scope.depth == 0);
         self.emit_using_scope_exit(0);
-        let undef = self.cur_mut().alloc_reg();
-        self.cur_mut().emit(Instr::LoadUndef { dst: undef });
-        self.cur_mut().emit(Instr::Return { val: undef });
+        if has_using_scope
+            || !last_stmt_terminates
+            || !matches!(
+                self.cur().code.last(),
+                Some(Instr::Return { .. } | Instr::Throw { .. })
+            )
+        {
+            let undef = self.cur_mut().alloc_reg();
+            self.cur_mut().emit(Instr::LoadUndef { dst: undef });
+            self.cur_mut().emit(Instr::Return { val: undef });
+        }
 
         // The fast path has no semantic model to find out before the parameters are bound
         // whether the function references `arguments`, so its parameters are not in cells.
@@ -11452,14 +11470,7 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 Ok(())
             }
             ExprData::ConditionalExpression(cond) => {
-                let save = self.cur().next_reg;
-                let test_reg = self.cur_mut().alloc_reg();
-                self.compile_expr_into(cond.test(self.ast), test_reg)?;
-                let to_alt = self.cur_mut().emit(Instr::JumpIfFalse {
-                    cond: test_reg,
-                    target: 0,
-                });
-                self.cur_mut().next_reg = save;
+                let to_alt = self.compile_jump_if_false(cond.test(self.ast), 0)?;
                 self.compile_expr_into(cond.consequent(self.ast), dst)?;
                 let to_end = self.cur_mut().emit(Instr::Jump { target: 0 });
                 let alt_pc = self.cur().current_pc();
@@ -11626,6 +11637,93 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
         }
     }
 
+    /// Returns `Some(imm)` if `expr` is a numeric literal (or negated numeric literal)
+    /// representable as an exact `i16` integer (excluding `-0.0`).
+    #[inline]
+    fn expr_i16_literal(&self, mut expr: Expr<B>) -> Option<i16> {
+        loop {
+            match self.ast.expr_data(expr) {
+                ExprData::ParenthesizedExpression(p) => expr = p.expression(self.ast),
+                ExprData::NumericLiteral(n) => {
+                    let v = n.value(self.ast);
+                    let i = v as i32;
+                    return if (i as f64) == v && !(i == 0 && v.is_sign_negative()) {
+                        i16::try_from(i).ok()
+                    } else {
+                        None
+                    };
+                }
+                ExprData::UnaryExpression(un) if un.operator(self.ast) == UnaryOperator::Negate => {
+                    if let ExprData::NumericLiteral(n) = self.ast.expr_data(un.argument(self.ast)) {
+                        let v = -n.value(self.ast);
+                        let i = v as i32;
+                        return if (i as f64) == v && !(i == 0 && v.is_sign_negative()) {
+                            i16::try_from(i).ok()
+                        } else {
+                            None
+                        };
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Compiles `cond` and emits a conditional jump to `target` when `cond` is falsy,
+    /// returning the emitted jump PC for patching. Directly emits fused `LtJumpFalse`,
+    /// `LeJumpFalse`, and `LtIntImmJumpFalse` for `<` and `<=` comparisons.
+    fn compile_jump_if_false(&mut self, mut cond: Expr<B>, target: u32) -> CompileResult<usize> {
+        while let ExprData::ParenthesizedExpression(p) = self.ast.expr_data(cond) {
+            cond = p.expression(self.ast);
+        }
+        let save = self.cur().next_reg;
+        let jump_pc = if let ExprData::BinaryExpression(bin) = self.ast.expr_data(cond) {
+            let op = bin.operator(self.ast);
+            if matches!(
+                op,
+                BinaryOperator::LessThan | BinaryOperator::LessThanOrEqual
+            ) {
+                let left_expr = bin.left(self.ast);
+                let right_expr = bin.right(self.ast);
+                if op == BinaryOperator::LessThan
+                    && let Some(imm) = self.expr_i16_literal(right_expr)
+                {
+                    let lhs = self.compile_operand(left_expr)?;
+                    self.cur_mut()
+                        .emit(Instr::LtIntImmJumpFalse { lhs, imm, target })
+                } else {
+                    // A write to the local in the right operand, as in `if (a < (a = 2))`,
+                    // must not change the left operand.
+                    let lhs = self.compile_operand_kept(left_expr, |c| {
+                        c.expr_may_write_local_reg(right_expr)
+                    })?;
+                    let rhs = self.compile_operand(right_expr)?;
+                    let instr = if op == BinaryOperator::LessThan {
+                        Instr::LtJumpFalse { lhs, rhs, target }
+                    } else {
+                        Instr::LeJumpFalse { lhs, rhs, target }
+                    };
+                    self.cur_mut().emit(instr)
+                }
+            } else {
+                let cond_reg = self.compile_operand(cond)?;
+                self.cur_mut().emit(Instr::JumpIfFalse {
+                    cond: cond_reg,
+                    target,
+                })
+            }
+        } else {
+            let cond_reg = self.compile_operand(cond)?;
+            self.cur_mut().emit(Instr::JumpIfFalse {
+                cond: cond_reg,
+                target,
+            })
+        };
+        self.cur_mut().next_reg = save;
+        Ok(jump_pc)
+    }
+
     fn compile_binary(&mut self, bin: BinaryExpression<B>, dst: u16) -> CompileResult {
         let op = bin.operator(self.ast);
         let left_expr = bin.left(self.ast);
@@ -11669,6 +11767,21 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 }
                 return Ok(());
             }
+        }
+
+        if matches!(op, BinaryOperator::Add | BinaryOperator::Subtract)
+            && let Some(imm) = self.expr_i16_literal(right_expr)
+        {
+            let save = self.cur().next_reg;
+            let lhs = self.compile_operand(left_expr)?;
+            let instr = if op == BinaryOperator::Add {
+                Instr::AddIntImm { dst, lhs, imm }
+            } else {
+                Instr::SubIntImm { dst, lhs, imm }
+            };
+            self.cur_mut().emit(instr);
+            self.cur_mut().next_reg = save;
+            return Ok(());
         }
 
         let save = self.cur().next_reg;
@@ -12584,6 +12697,20 @@ impl<'a, 's, B: Copy> ModuleCompiler<'a, 's, B> {
                 return Ok(());
             }
             _ => {}
+        }
+
+        if matches!(
+            op,
+            AssignmentOperator::AddAssign | AssignmentOperator::SubtractAssign
+        ) && let Some(imm) = self.expr_i16_literal(right)
+        {
+            let instr = if op == AssignmentOperator::AddAssign {
+                Instr::AddIntImm { dst, lhs, imm }
+            } else {
+                Instr::SubIntImm { dst, lhs, imm }
+            };
+            self.cur_mut().emit(instr);
+            return Ok(());
         }
 
         let rhs = self.compile_operand(right)?;
@@ -15439,5 +15566,83 @@ mod tests {
         assert_eq!(fn_moves("function f(g, x) { x = g(x); return x; }"), 0);
 
         assert!(fn_moves("function f(x) { try { return x; } finally { x = 2; } }") >= 1);
+    }
+
+    #[test]
+    fn direct_fused_emission_and_body_trimming() {
+        fn fn_proto(src: &str) -> FunctionProto {
+            compile_source(src, "direct_fuse.js").unwrap().functions[1].clone()
+        }
+
+        let add_imm = fn_proto("function f(x) { return x + 32767; }");
+        assert!(
+            add_imm
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::AddIntImm { imm: 32767, .. }))
+        );
+        assert!(
+            !add_imm
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::LoadUndef { .. }))
+        );
+
+        let sub_neg = fn_proto("function f(x) { x -= -32768; return x; }");
+        assert!(
+            sub_neg
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::SubIntImm { imm: -32768, .. }))
+        );
+
+        let neg_zero = fn_proto("function f(x) { return x + -0.0; }");
+        assert!(
+            !neg_zero
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::AddIntImm { .. }))
+        );
+
+        let out_of_i16 = fn_proto("function f(x) { return x + 32768; }");
+        assert!(
+            !out_of_i16
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::AddIntImm { .. }))
+        );
+
+        let side_effect_cmp = fn_proto("function f(a) { if (a < (a = 2)) return 1; return 0; }");
+        assert!(
+            side_effect_cmp
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::Move { .. }))
+        );
+        assert!(
+            side_effect_cmp
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::LtJumpFalse { .. }))
+        );
+
+        let throw_tail = fn_proto("function f(x) { throw x; }");
+        assert_eq!(throw_tail.code, vec![Instr::Throw { val: 0 }]);
+
+        let using_tail = fn_proto("function f(r) { using x = r; return x; }");
+        assert!(
+            using_tail
+                .code
+                .iter()
+                .any(|i| matches!(i, Instr::Dispose { .. }))
+        );
+
+        let coerce_try = fn_proto("function f() { try { return this; } catch (e) { return e; } }");
+        assert_eq!(coerce_try.code.first(), Some(&Instr::CoerceThis));
+        assert!(coerce_try.handlers.iter().all(|h| h.try_start >= 1));
+
+        let coerce_gen = fn_proto("function* g() { try { yield this; } finally { this.x = 1; } }");
+        assert_eq!(coerce_gen.code.first(), Some(&Instr::CoerceThis));
+        assert!(coerce_gen.return_handlers.iter().all(|h| h.try_start >= 1));
     }
 }
