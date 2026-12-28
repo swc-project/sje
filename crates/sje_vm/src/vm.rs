@@ -341,19 +341,73 @@ impl PureCtorFastPath {
         final_shape_id: u32,
         args: &[JsValue],
     ) -> ObjId {
+        self.alloc_instance_inner::<true>(heap, proto_obj, final_shape_id, args)
+    }
+
+    /// No-limits fast path for [`Self::alloc_instance`].
+    ///
+    /// Caller must ensure `!heap.has_execution_limits()`.
+    #[inline(always)]
+    pub fn alloc_instance_no_limits(
+        &self,
+        heap: &mut Heap,
+        proto_obj: ObjId,
+        final_shape_id: u32,
+        args: &[JsValue],
+    ) -> ObjId {
+        debug_assert!(!heap.has_execution_limits());
+        self.alloc_instance_inner::<false>(heap, proto_obj, final_shape_id, args)
+    }
+
+    #[inline(always)]
+    fn alloc_instance_inner<const CHECK_LIMITS: bool>(
+        &self,
+        heap: &mut Heap,
+        proto_obj: ObjId,
+        final_shape_id: u32,
+        args: &[JsValue],
+    ) -> ObjId {
         let count = self.field_count as usize;
         if self.all_identity_args && args.len() >= count {
-            return heap.alloc_object_with_shape_inline(
-                Some(proto_obj),
-                final_shape_id,
-                &args[..count],
-            );
+            if CHECK_LIMITS {
+                return heap.alloc_object_with_shape_inline(
+                    Some(proto_obj),
+                    final_shape_id,
+                    &args[..count],
+                );
+            }
+            return match count {
+                1 => {
+                    heap.alloc_object_with_shape_inline_fixed_no_limits(
+                        Some(proto_obj),
+                        final_shape_id,
+                        [args[0]],
+                    )
+                    .0
+                }
+                2 => {
+                    heap.alloc_object_with_shape_inline_fixed_no_limits(
+                        Some(proto_obj),
+                        final_shape_id,
+                        [args[0], args[1]],
+                    )
+                    .0
+                }
+                _ => {
+                    heap.alloc_object_with_shape_inline_no_limits(
+                        Some(proto_obj),
+                        final_shape_id,
+                        &args[..count],
+                    )
+                    .0
+                }
+            };
         }
-        self.alloc_instance_general(heap, proto_obj, final_shape_id, args)
+        self.alloc_instance_general::<CHECK_LIMITS>(heap, proto_obj, final_shape_id, args)
     }
 
     #[inline]
-    fn alloc_instance_general(
+    fn alloc_instance_general<const CHECK_LIMITS: bool>(
         &self,
         heap: &mut Heap,
         proto_obj: ObjId,
@@ -374,7 +428,16 @@ impl PureCtorFastPath {
             };
             i += 1;
         }
-        heap.alloc_object_with_shape_inline(Some(proto_obj), final_shape_id, &vals[..count])
+        if CHECK_LIMITS {
+            heap.alloc_object_with_shape_inline(Some(proto_obj), final_shape_id, &vals[..count])
+        } else {
+            heap.alloc_object_with_shape_inline_no_limits(
+                Some(proto_obj),
+                final_shape_id,
+                &vals[..count],
+            )
+            .0
+        }
     }
 }
 
@@ -1146,7 +1209,6 @@ enum InnerExit {
     DerivedReturnRefError,
 }
 
-#[cold]
 #[inline(never)]
 fn add_upval_int_imm_fast(
     heap: &mut Heap,
@@ -1154,8 +1216,13 @@ fn add_upval_int_imm_fast(
     upval_idx: usize,
     imm: i32,
 ) -> Option<JsValue> {
-    let uid = heap.get_closure(FuncId(closure_id)).upvalues[upval_idx];
-    let cell = &mut heap.upvalues[uid.index()];
+    let uid = *heap
+        .closures
+        .get(closure_id as usize)?
+        .as_ref()?
+        .upvalues
+        .get(upval_idx)?;
+    let cell = heap.upvalues.get_mut(uid.index())?;
     let v = cell.value;
     if v.is_i32()
         && let Some(sum) = v.as_i32_unchecked().checked_add(imm)
@@ -1197,7 +1264,6 @@ fn vm_add_str_fast(heap: &mut Heap, a: JsValue, b: JsValue) -> Option<JsValue> {
     heap.add_str_fast(a, b)
 }
 
-#[cold]
 #[inline(never)]
 fn vm_define_own_prop_fast(heap: &mut Heap, obj: JsValue, key: StrId, val: JsValue) -> bool {
     if let Some(oid) = obj.as_obj_id()
@@ -3881,6 +3947,103 @@ impl Vm {
         Ok(None)
     }
 
+    #[inline(never)]
+    fn exec_call_method_at(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: usize,
+        base: usize,
+        orig_pc: u32,
+    ) -> JsResult<()> {
+        let packed = self.prepared.packed_code[proto_id][orig_pc as usize];
+        if packed.op() == OP_CALL_METHOD {
+            let dst = packed.a() as u16;
+            let obj = packed.b() as usize;
+            let args_start = packed.c() as usize;
+            let d = packed.d();
+            let argc = (d >> 16) as usize;
+            let ic = (d & 0xffff) as usize;
+            let recv = self.regs[base + obj];
+            if let Some(oid) = recv.as_obj_id()
+                && let Some(method_val) =
+                    self.prepared.vm_ics[proto_id][ic].get_prop_fast(heap, oid)
+            {
+                if let Some(fid) = method_val.as_func_id() {
+                    let cl = heap.get_closure(fid);
+                    let target_proto = cl.proto_id;
+                    let meta = self.prepared.func_meta[target_proto as usize];
+                    let next_frame = self.frames.len();
+                    if !heap.has_execution_limits()
+                        && meta.is_simple
+                        && cl.module_exports.is_none()
+                        && !cl.is_class_constructor
+                        && next_frame < self.frames.capacity().min(MAX_CALL_DEPTH)
+                    {
+                        debug_assert_eq!(self.last_gc_collections, heap.gc_collections);
+                        let effective_this = cl.bound_this.unwrap_or(recv);
+                        let caller_args_start = base + args_start;
+                        let copy_n = argc.min(meta.arity as usize);
+                        let (new_base, _) = push_simple_regs(
+                            &mut self.regs,
+                            &mut self.regs_top,
+                            caller_args_start,
+                            copy_n,
+                            meta.num_regs as usize,
+                            meta.init_regs as usize,
+                        );
+                        // SAFETY: `next_frame == self.frames.len() < self.frames.capacity()`.
+                        unsafe {
+                            self.frames.as_mut_ptr().add(next_frame).write(CallFrame {
+                                proto_id: target_proto,
+                                closure_id: fid.0,
+                                base: new_base as u32,
+                                pc: 0,
+                                ret_dst: dst,
+                                construct_obj: NONE_U32,
+                                rare_idx: NONE_U16,
+                                this_val: effective_this,
+                            });
+                            self.frames.set_len(next_frame + 1);
+                        }
+                        return Ok(());
+                    }
+                }
+                return self.dispatch_call_from_regs(
+                    heap,
+                    method_val,
+                    recv,
+                    base + args_start,
+                    argc,
+                    base + dst as usize,
+                    None,
+                );
+            }
+        }
+        self.exec_call_method_miss(heap, proto_id, base, orig_pc)
+    }
+
+    #[inline(never)]
+    fn exec_call_method_miss(
+        &mut self,
+        heap: &mut Heap,
+        proto_id: usize,
+        base: usize,
+        orig_pc: u32,
+    ) -> JsResult<()> {
+        let Instr::CallMethod {
+            dst,
+            obj,
+            key,
+            args_start,
+            argc,
+            ic,
+        } = self.prepared.module.functions[proto_id].code[orig_pc as usize]
+        else {
+            unreachable!("CallMethod exit must correspond to Instr::CallMethod");
+        };
+        self.exec_call_method(heap, proto_id, base, dst, obj, key, args_start, argc, ic)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec_call_method(
         &mut self,
@@ -3935,119 +4098,131 @@ impl Vm {
         argc: u16,
     ) -> JsResult<()> {
         let callee_val = self.regs[base + callee as usize];
-        if let Some(fid) = callee_val.as_func_id() {
-            let (
-                proto_obj_opt,
-                target_proto,
-                bound_this,
-                is_arrow,
-                is_constructor,
-                has_super,
-                field_init,
-                module_exports,
-                has_upvalues,
-                has_prototype_value,
-            ) = {
-                let cl = heap.get_closure(fid);
-                (
-                    cl.prototype,
-                    cl.proto_id,
-                    cl.bound_this,
-                    cl.is_arrow,
-                    cl.is_constructor,
-                    cl.is_derived,
-                    cl.field_init,
-                    cl.module_exports,
-                    !cl.upvalues.is_empty(),
-                    cl.prototype_value.is_some(),
-                )
-            };
-            if !is_constructor {
+        let Some(fid) = callee_val.as_func_id() else {
+            return self.exec_construct_slow(heap, base, dst, callee_val, args_start, argc);
+        };
+        let (target_proto, proto_obj_opt, can_pure) = {
+            let cl = heap.get_closure(fid);
+            if !cl.is_constructor {
                 cold_path();
                 return Err(JsError::type_error("Target is not a constructor"));
             }
-            if !heap.has_execution_limits()
-                && !is_arrow
-                && !has_super
-                && field_init.is_none()
-                && bound_this.is_none()
-                && module_exports.is_none()
-                && !has_upvalues
-                && !has_prototype_value
-            {
-                if !self.prepared.pure_ctors_initialized {
-                    cold_path();
-                    self.prepared.init_pure_ctors(heap.well_known.proto_key);
-                }
-                let ctor_idx = self.prepared.pure_ctor_indices[target_proto as usize];
-                if ctor_idx != NO_PURE_CTOR {
-                    let fast = &mut self.prepared.pure_ctors[ctor_idx as usize];
-                    let cached = if let Some(proto_obj) = proto_obj_opt
-                        && fast.proto_set_version == heap.proto_set_version
-                        && fast.expected_proto == proto_obj
-                    {
-                        Some((proto_obj, fast.final_shape_id))
-                    } else {
-                        fast.prepare_cache_slow(heap, fid)
-                    };
-                    if let Some((proto_obj, final_shape_id)) = cached {
-                        let args_base = base + args_start as usize;
-                        let args = &self.regs[args_base..args_base + argc as usize];
-                        let inst = fast.alloc_instance(heap, proto_obj, final_shape_id, args);
-                        self.regs[base + dst as usize] = JsValue::from_obj_id(inst);
-                        return Ok(());
-                    }
+            let can_pure = !heap.has_execution_limits()
+                && !cl.is_arrow
+                && !cl.is_derived
+                && cl.field_init.is_none()
+                && cl.bound_this.is_none()
+                && cl.module_exports.is_none()
+                && cl.upvalues.is_empty()
+                && cl.prototype_value.is_none();
+            (cl.proto_id, cl.prototype, can_pure)
+        };
+        if can_pure {
+            if !self.prepared.pure_ctors_initialized {
+                cold_path();
+                self.prepared.init_pure_ctors(heap.well_known.proto_key);
+            }
+            let ctor_idx = self.prepared.pure_ctor_indices[target_proto as usize];
+            if ctor_idx != NO_PURE_CTOR {
+                let fast = &mut self.prepared.pure_ctors[ctor_idx as usize];
+                let cached = if let Some(proto_obj) = proto_obj_opt
+                    && fast.proto_set_version == heap.proto_set_version
+                    && fast.expected_proto == proto_obj
+                {
+                    Some((proto_obj, fast.final_shape_id))
+                } else {
+                    fast.prepare_cache_slow(heap, fid)
+                };
+                if let Some((proto_obj, final_shape_id)) = cached {
+                    let args_base = base + args_start as usize;
+                    let args = &self.regs[args_base..args_base + argc as usize];
+                    let inst = fast.alloc_instance_no_limits(heap, proto_obj, final_shape_id, args);
+                    self.regs[base + dst as usize] = JsValue::from_obj_id(inst);
+                    return Ok(());
                 }
             }
-            if has_super {
-                let call_args: SmallVec<[JsValue; 8]> = self.regs
-                    [base + args_start as usize..base + args_start as usize + argc as usize]
-                    .iter()
-                    .copied()
-                    .collect();
-                self.construct_value_with_new_target(heap, callee_val, &call_args, callee_val)
-                    .map(|v| {
-                        self.regs[base + dst as usize] = v;
-                    })
-            } else {
-                let inst = if has_prototype_value {
-                    let proto = heap.closure_instance_prototype(fid);
-                    heap.alloc_object_with_proto_value(proto)
-                } else {
-                    let proto_obj = match proto_obj_opt {
-                        Some(p) => p,
-                        None => heap.closure_prototype(fid),
-                    };
-                    heap.alloc_object_with_proto(Some(proto_obj))
-                };
-                let init_res = if let Some(fi) = field_init {
-                    let root_mark = heap.temp_roots_mark();
-                    heap.push_temp_root(JsValue::from_obj_id(inst));
-                    let r = self
-                        .invoke(heap, fi, JsValue::from_obj_id(inst), &[])
-                        .map(|_| ());
-                    heap.truncate_temp_roots(root_mark);
-                    r
-                } else {
-                    Ok(())
-                };
-                match init_res {
-                    Ok(()) => self.push_or_call_closure_from_regs(
-                        heap,
-                        fid,
-                        target_proto,
-                        bound_this.unwrap_or(JsValue::from_obj_id(inst)),
-                        module_exports,
-                        base + args_start as usize,
-                        argc as usize,
-                        base + dst as usize,
-                        Some(inst),
-                    ),
-                    Err(e) => Err(e),
-                }
-            }
+        }
+        self.exec_construct_closure_general(heap, fid, callee_val, base, dst, args_start, argc)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_construct_closure_general(
+        &mut self,
+        heap: &mut Heap,
+        fid: FuncId,
+        callee_val: JsValue,
+        base: usize,
+        dst: u16,
+        args_start: u16,
+        argc: u16,
+    ) -> JsResult<()> {
+        let (
+            proto_obj_opt,
+            target_proto,
+            bound_this,
+            has_super,
+            field_init,
+            module_exports,
+            has_prototype_value,
+        ) = {
+            let cl = heap.get_closure(fid);
+            (
+                cl.prototype,
+                cl.proto_id,
+                cl.bound_this,
+                cl.is_derived,
+                cl.field_init,
+                cl.module_exports,
+                cl.prototype_value.is_some(),
+            )
+        };
+        if has_super {
+            let call_args: SmallVec<[JsValue; 8]> = self.regs
+                [base + args_start as usize..base + args_start as usize + argc as usize]
+                .iter()
+                .copied()
+                .collect();
+            self.construct_value_with_new_target(heap, callee_val, &call_args, callee_val)
+                .map(|v| {
+                    self.regs[base + dst as usize] = v;
+                })
         } else {
-            self.exec_construct_slow(heap, base, dst, callee_val, args_start, argc)
+            let inst = if has_prototype_value {
+                let proto = heap.closure_instance_prototype(fid);
+                heap.alloc_object_with_proto_value(proto)
+            } else {
+                let proto_obj = match proto_obj_opt {
+                    Some(p) => p,
+                    None => heap.closure_prototype(fid),
+                };
+                heap.alloc_object_with_proto(Some(proto_obj))
+            };
+            let init_res = if let Some(fi) = field_init {
+                let root_mark = heap.temp_roots_mark();
+                heap.push_temp_root(JsValue::from_obj_id(inst));
+                let r = self
+                    .invoke(heap, fi, JsValue::from_obj_id(inst), &[])
+                    .map(|_| ());
+                heap.truncate_temp_roots(root_mark);
+                r
+            } else {
+                Ok(())
+            };
+            match init_res {
+                Ok(()) => self.push_or_call_closure_from_regs(
+                    heap,
+                    fid,
+                    target_proto,
+                    bound_this.unwrap_or(JsValue::from_obj_id(inst)),
+                    module_exports,
+                    base + args_start as usize,
+                    argc as usize,
+                    base + dst as usize,
+                    Some(inst),
+                ),
+                Err(e) => Err(e),
+            }
         }
     }
     fn run_loop_outcome(&mut self, heap: &mut Heap, min_depth: usize) -> JsResult<FrameOutcome> {
@@ -5118,7 +5293,7 @@ impl Vm {
                             }
                         }
                         OP_CALL_METHOD => {
-                            break InnerExit::CallMethod(instr.d());
+                            break InnerExit::CallMethod((pc - 1) as u32);
                         }
                         OP_CONSTRUCT => {
                             break InnerExit::Construct {
@@ -5472,20 +5647,7 @@ impl Vm {
                 }
                 InnerExit::CallMethod(orig_pc) => {
                     self.frames[frame_idx].pc = pc as u32;
-                    let Instr::CallMethod {
-                        dst,
-                        obj,
-                        key,
-                        args_start,
-                        argc,
-                        ic,
-                    } = self.prepared.module.functions[proto_id].code[orig_pc as usize]
-                    else {
-                        unreachable!("CallMethod exit must correspond to Instr::CallMethod");
-                    };
-                    if let Err(err) = self
-                        .exec_call_method(heap, proto_id, base, dst, obj, key, args_start, argc, ic)
-                    {
+                    if let Err(err) = self.exec_call_method_at(heap, proto_id, base, orig_pc) {
                         cold_path();
                         if !self.handle_exception(heap, &err, min_depth) {
                             return Err(err);
