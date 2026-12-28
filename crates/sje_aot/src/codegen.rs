@@ -9662,7 +9662,11 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Pow)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                roots.spill_if_object(&mut b, &[a, c]);
+                if cold_site {
+                    roots.spill(&mut b);
+                } else {
+                    roots.spill_if_object(&mut b, &[a, c]);
+                }
                 let call = b.ins().call(h, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -9803,7 +9807,11 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Ushr)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                roots.spill_if_object(&mut b, &[a, c]);
+                if cold_site {
+                    roots.spill(&mut b);
+                } else {
+                    roots.spill_if_object(&mut b, &[a, c]);
+                }
                 let call = b.ins().call(h, &[ctx_val, a, c]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -9852,7 +9860,11 @@ fn lower_function(
             Instr::ToNumber { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToNumber)?;
                 let a = b.use_var(vars[src as usize]);
-                roots.spill_if_object(&mut b, &[a]);
+                if cold_site {
+                    roots.spill(&mut b);
+                } else {
+                    roots.spill_if_object(&mut b, &[a]);
+                }
                 let call = b.ins().call(h, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -9865,7 +9877,11 @@ fn lower_function(
             Instr::ToNumeric { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToNumeric)?;
                 let a = b.use_var(vars[src as usize]);
-                roots.spill_if_object(&mut b, &[a]);
+                if cold_site {
+                    roots.spill(&mut b);
+                } else {
+                    roots.spill_if_object(&mut b, &[a]);
+                }
                 let call = b.ins().call(h, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -9874,7 +9890,11 @@ fn lower_function(
             Instr::ToString { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToString)?;
                 let a = b.use_var(vars[src as usize]);
-                roots.spill_if_object(&mut b, &[a]);
+                if cold_site {
+                    roots.spill(&mut b);
+                } else {
+                    roots.spill_if_object(&mut b, &[a]);
+                }
                 let call = b.ins().call(h, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -9945,7 +9965,11 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Eq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let eq = emit_loose_eq_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
+                let eq = if cold_site {
+                    emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h)
+                } else {
+                    emit_loose_eq_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
+                };
                 let res = bool_to_jsval(&mut b, eq);
                 b.def_var(vars[dst as usize], res);
             }
@@ -9953,7 +9977,11 @@ fn lower_function(
                 let h = refs.helper(b.func, Helper::Eq)?;
                 let a = b.use_var(vars[lhs as usize]);
                 let c = b.use_var(vars[rhs as usize]);
-                let eq = emit_loose_eq_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block);
+                let eq = if cold_site {
+                    emit_relational_cmp(&mut b, &roots, &mut exc_block, ctx_val, a, c, h)
+                } else {
+                    emit_loose_eq_call(&mut b, &roots, ctx_val, a, c, h, &mut exc_block)
+                };
                 let t_val = b.ins().iconst(types::I64, JsValue::TRUE.raw_bits() as i64);
                 let f_val = b.ins().iconst(types::I64, JsValue::FALSE.raw_bits() as i64);
                 let res = b.ins().select(eq, f_val, t_val);
@@ -10683,7 +10711,11 @@ fn lower_function(
             Instr::ToPropKey { dst, src } => {
                 let h = refs.helper(b.func, Helper::ToPropKey)?;
                 let a = b.use_var(vars[src as usize]);
-                roots.spill_if_object(&mut b, &[a]);
+                if cold_site {
+                    roots.spill(&mut b);
+                } else {
+                    roots.spill_if_object(&mut b, &[a]);
+                }
                 let call = b.ins().call(h, &[ctx_val, a]);
                 let res = b.inst_results(call)[0];
                 emit_exc_check(&mut b, res, &mut exc_block);
@@ -10746,17 +10778,25 @@ fn lower_function(
                 let bound_blk = b.create_block();
                 let unbound_blk = b.create_block();
                 let done_blk = b.create_block();
+                b.append_block_param(done_blk, types::I64);
                 b.set_cold_block(unbound_blk);
                 let known_bound = refs.helper(b.func, Helper::KnownBound)?;
-                emit_known_bound_guard(
-                    &mut b,
-                    known_bound,
-                    ctx_val,
-                    ptr_ty,
-                    target_proto,
-                    bound_blk,
-                    unbound_blk,
-                );
+                if cold_site {
+                    let pid = b.ins().iconst(types::I32, i64::from(target_proto));
+                    let call = b.ins().call(known_bound, &[ctx_val, pid]);
+                    let bound = b.inst_results(call)[0];
+                    b.ins().brif(bound, bound_blk, &[], unbound_blk, &[]);
+                } else {
+                    emit_known_bound_guard(
+                        &mut b,
+                        known_bound,
+                        ctx_val,
+                        ptr_ty,
+                        target_proto,
+                        bound_blk,
+                        unbound_blk,
+                    );
+                }
                 b.switch_to_block(unbound_blk);
                 {
                     let h = refs.helper(b.func, Helper::CallKnownByName)?;
@@ -10766,9 +10806,7 @@ fn lower_function(
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, pid, ptr, cnt]);
                     let res = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, res, &mut exc_block);
-                    b.def_var(vars[dst as usize], res);
-                    b.ins().jump(done_blk, &[]);
+                    emit_exc_check_or_jump(&mut b, res, &mut exc_block, done_blk, &[res.into()]);
                 }
                 b.switch_to_block(bound_blk);
                 let target_proto_fn = &compiled.functions[target_proto as usize];
@@ -10795,8 +10833,7 @@ fn lower_function(
                         .ins()
                         .call(callee_ref, &call_args[..2 + target_arity as usize]);
                     let res = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, res, &mut exc_block);
-                    b.def_var(vars[dst as usize], res);
+                    emit_exc_check_or_jump(&mut b, res, &mut exc_block, done_blk, &[res.into()]);
                 } else if target_proto_fn.upvalues.is_empty()
                     && argc == target_arity
                     && let Some(twin) = direct_twins[target_proto as usize]
@@ -10812,7 +10849,7 @@ fn lower_function(
                             known,
                         );
                     }
-                    let res = emit_inline_direct_twin_call(
+                    emit_inline_direct_twin_call(
                         &mut b,
                         &mut refs,
                         &roots,
@@ -10825,9 +10862,9 @@ fn lower_function(
                         argc,
                         &arg_known[..argc as usize],
                         &mut exc_block,
+                        done_blk,
                         ptr_ty,
                     )?;
-                    b.def_var(vars[dst as usize], res);
                 } else {
                     let h = refs.helper(b.func, Helper::CallKnown)?;
                     let ptr = store_args_to_slot(&mut b, args_slot, vars, args_start, argc, ptr_ty);
@@ -10836,11 +10873,11 @@ fn lower_function(
                     roots.spill(&mut b);
                     let call = b.ins().call(h, &[ctx_val, pid, ptr, cnt]);
                     let res = b.inst_results(call)[0];
-                    emit_exc_check(&mut b, res, &mut exc_block);
-                    b.def_var(vars[dst as usize], res);
+                    emit_exc_check_or_jump(&mut b, res, &mut exc_block, done_blk, &[res.into()]);
                 }
-                b.ins().jump(done_blk, &[]);
                 b.switch_to_block(done_blk);
+                let res = b.block_params(done_blk)[0];
+                b.def_var(vars[dst as usize], res);
             }
             Instr::Call {
                 dst,
@@ -12205,11 +12242,7 @@ fn emit_float_arith_binop(
     b.switch_to_block(slow_blk);
     let slow_fn = refs.helper(b.func, slow_helper)?;
     if !(ak.is_non_object_prim() && ck.is_non_object_prim()) {
-        if matches!(op, FloatArithOp::Add) {
-            roots.spill_if_object(b, &[a, c]);
-        } else {
-            roots.spill(b);
-        }
+        roots.spill(b);
     }
     let call = b.ins().call(slow_fn, &[ctx, a, c]);
     let slow_res = b.inst_results(call)[0];
@@ -12269,11 +12302,7 @@ fn emit_float_arith_imm(
         .ins()
         .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
     if !ak.is_non_object_prim() {
-        if is_add {
-            roots.spill_if_object(b, &[a]);
-        } else {
-            roots.spill(b);
-        }
+        roots.spill(b);
     }
     let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
     let slow_res = b.inst_results(call)[0];
@@ -12557,11 +12586,7 @@ fn emit_int_arith_binop(
         b.switch_to_block(slow_blk);
         let slow_fn = refs.helper(b.func, slow_helper)?;
         if !(ak.is_non_object_prim() && ck.is_non_object_prim()) {
-            if matches!(op, IntArithOp::Add) {
-                roots.spill_if_object(b, &[a, c]);
-            } else {
-                roots.spill(b);
-            }
+            roots.spill(b);
         }
         let call = b.ins().call(slow_fn, &[ctx, a, c]);
         let slow_res = b.inst_results(call)[0];
@@ -12638,11 +12663,7 @@ fn emit_int_arith_imm(
             .ins()
             .iconst(types::I64, JsValue::from_i32(imm).raw_bits() as i64);
         if !ak.is_non_object_prim() {
-            if is_add {
-                roots.spill_if_object(b, &[a]);
-            } else {
-                roots.spill(b);
-            }
+            roots.spill(b);
         }
         let call = b.ins().call(slow_fn, &[ctx, a, boxed_imm]);
         let slow_res = b.inst_results(call)[0];
@@ -13429,7 +13450,8 @@ fn emit_known_bound_guard(
 }
 
 /// Emits an inline direct call to an unboxed twin at a single-site
-/// `Instr::CallKnown` whose NaN-boxed wrapper was skipped.
+/// `Instr::CallKnown` whose NaN-boxed wrapper was skipped, jumping to
+/// `done_blk` with the NaN-boxed result on every non-exception path.
 #[allow(clippy::too_many_arguments)]
 fn emit_inline_direct_twin_call(
     b: &mut FunctionBuilder<'_>,
@@ -13444,8 +13466,9 @@ fn emit_inline_direct_twin_call(
     argc: u16,
     arg_known: &[KnownVal],
     exc_block: &mut Option<Block>,
+    done_blk: Block,
     ptr_ty: types::Type,
-) -> Result<Value, String> {
+) -> Result<(), String> {
     let arity = argc as usize;
     match twin {
         DirectTwin::I32(twin) => {
@@ -13460,8 +13483,6 @@ fn emit_inline_direct_twin_call(
             let ret_fast_blk = b.create_block();
             let fallback_blk = b.create_block();
             b.set_cold_block(fallback_blk);
-            let done_blk = b.create_block();
-            b.append_block_param(done_blk, types::I64);
 
             let mut all_int: Option<Value> = None;
             for i in 0..arity {
@@ -13513,8 +13534,7 @@ fn emit_inline_direct_twin_call(
             let res = b.inst_results(call)[0];
             emit_exc_check_or_jump(b, res, exc_block, done_blk, &[res.into()]);
 
-            b.switch_to_block(done_blk);
-            Ok(b.block_params(done_blk)[0])
+            Ok(())
         }
         DirectTwin::F64(twin_id) => {
             let twin_ref = refs.direct_twin(b.func, target_proto as usize, twin_id);
@@ -13557,14 +13577,14 @@ fn emit_inline_direct_twin_call(
                 }
                 let call = b.ins().call(twin_ref, &f64_args[..arity]);
                 let res_f64 = b.inst_results(call)[0];
-                return Ok(emit_box_number(b, res_f64));
+                let boxed = emit_box_number(b, res_f64);
+                b.ins().jump(done_blk, &[boxed.into()]);
+                return Ok(());
             };
 
             let fast_call_blk = b.create_block();
             let fallback_blk = b.create_block();
             b.set_cold_block(fallback_blk);
-            let done_blk = b.create_block();
-            b.append_block_param(done_blk, types::I64);
 
             b.ins().brif(cond, fast_call_blk, &[], fallback_blk, &[]);
 
@@ -13588,8 +13608,7 @@ fn emit_inline_direct_twin_call(
             let res = b.inst_results(call)[0];
             emit_exc_check_or_jump(b, res, exc_block, done_blk, &[res.into()]);
 
-            b.switch_to_block(done_blk);
-            Ok(b.block_params(done_blk)[0])
+            Ok(())
         }
     }
 }
