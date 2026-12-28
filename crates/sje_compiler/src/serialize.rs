@@ -647,59 +647,51 @@ fn decode_long_string(slice: &[u8]) -> Result<String, DecodeErr> {
 }
 
 #[inline(always)]
-unsafe fn encode_string_pool(mut dst: *mut u8, mut strings: &[String]) -> *mut u8 {
-    while let Some((s, rest)) = strings.split_first() {
+unsafe fn encode_string_pool(mut dst: *mut u8, strings: &[String]) -> *mut u8 {
+    for s in strings {
         let bytes = s.as_bytes();
         let n = bytes.len();
-        if n > 16 {
-            // SAFETY: Caller guarantees `dst` has space for all remaining strings in `strings`.
-            return unsafe { encode_string_pool_long(dst, strings) };
-        }
+        let src = bytes.as_ptr();
         // SAFETY: Caller guarantees `dst` has at least `4 + n` writable bytes for this string.
         unsafe {
             dst.cast::<u32>().write_unaligned((n as u32).to_le());
             dst = dst.add(4);
-            let src = bytes.as_ptr();
-            if n >= 8 {
+            if n < 8 {
+                if n >= 4 {
+                    let lo = src.cast::<u32>().read_unaligned();
+                    let hi = src.add(n - 4).cast::<u32>().read_unaligned();
+                    dst.cast::<u32>().write_unaligned(lo);
+                    dst.add(n - 4).cast::<u32>().write_unaligned(hi);
+                } else if n >= 2 {
+                    let lo = src.cast::<u16>().read_unaligned();
+                    let hi = src.add(n - 2).cast::<u16>().read_unaligned();
+                    dst.cast::<u16>().write_unaligned(lo);
+                    dst.add(n - 2).cast::<u16>().write_unaligned(hi);
+                } else if n == 1 {
+                    dst.write(src.read());
+                }
+            } else if n <= 16 {
                 let lo = src.cast::<u64>().read_unaligned();
                 let hi = src.add(n - 8).cast::<u64>().read_unaligned();
                 dst.cast::<u64>().write_unaligned(lo);
                 dst.add(n - 8).cast::<u64>().write_unaligned(hi);
-            } else if n >= 4 {
-                let lo = src.cast::<u32>().read_unaligned();
-                let hi = src.add(n - 4).cast::<u32>().read_unaligned();
-                dst.cast::<u32>().write_unaligned(lo);
-                dst.add(n - 4).cast::<u32>().write_unaligned(hi);
-            } else if n >= 2 {
-                let lo = src.cast::<u16>().read_unaligned();
-                let hi = src.add(n - 2).cast::<u16>().read_unaligned();
-                dst.cast::<u16>().write_unaligned(lo);
-                dst.add(n - 2).cast::<u16>().write_unaligned(hi);
-            } else if n == 1 {
-                dst.write(src.read());
+            } else {
+                encode_long_string_bytes(dst, src, n);
             }
             dst = dst.add(n);
         }
-        strings = rest;
     }
     dst
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn encode_string_pool_long(mut dst: *mut u8, strings: &[String]) -> *mut u8 {
-    for s in strings {
-        let bytes = s.as_bytes();
-        let n = bytes.len();
-        // SAFETY: Caller guarantees `dst` has at least `4 + n` writable bytes for every string.
-        unsafe {
-            dst.cast::<u32>().write_unaligned((n as u32).to_le());
-            dst = dst.add(4);
-            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
-            dst = dst.add(n);
-        }
+unsafe fn encode_long_string_bytes(dst: *mut u8, src: *const u8, len: usize) {
+    // SAFETY: Caller guarantees `src..src + len` is readable, `dst..dst + len` is writable,
+    // and the two ranges do not overlap.
+    unsafe {
+        ptr::copy_nonoverlapping(src, dst, len);
     }
-    dst
 }
 
 type TemplateSitesAndDeps = (Vec<(Vec<u32>, Vec<u32>)>, Vec<ModuleDep>);
@@ -8084,7 +8076,7 @@ mod tests {
         ]);
         assert_module_roundtrip(&multi_byte_pool);
 
-        // Long string first forces immediate transition into `encode_string_pool_long`
+        // Long string first exercises the cold copy path and resumes the short fast path
         let long_first_pool = module_with_strings(vec![
             "0123456789abcdef_long".to_owned(),
             String::new(),
