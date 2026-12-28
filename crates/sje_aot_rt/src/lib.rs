@@ -444,6 +444,7 @@ define_runtime_symbols!(
     sje_rt_array_push,
     sje_rt_array_push_one,
     sje_rt_local_buf_grow,
+    sje_rt_local_buf_fill,
     sje_rt_local_buf_free,
     sje_rt_array_push_intact,
     sje_rt_array_spread,
@@ -1325,6 +1326,71 @@ unsafe extern "C" fn sje_rt_local_buf_grow(state: *mut LocalBufState, elem_size:
     }
     st.data = new_ptr;
     st.cap = new_cap;
+    1
+}
+
+/// Ensures capacity for `old_len + count` elements in a native twin's
+/// non-escaping local dense array buffer and fills the appended range with
+/// `val` (`elem_size` in `{1, 4}`).
+/// Returns `1` on success or `0` if the resulting length would exceed
+/// `i32::MAX` (deopt without mutating `state`).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sje_rt_local_buf_fill(
+    state: *mut LocalBufState,
+    old_len: usize,
+    count: u64,
+    val: u32,
+    elem_size: u32,
+) -> u64 {
+    let elem_size = elem_size as usize;
+    debug_assert!(elem_size == 1 || elem_size == 4);
+    let Ok(count) = usize::try_from(count) else {
+        return 0;
+    };
+    let Some(new_len) = old_len.checked_add(count) else {
+        return 0;
+    };
+    if new_len > i32::MAX as usize {
+        return 0;
+    }
+    let st = unsafe { &mut *state };
+    if new_len > st.cap {
+        let old_cap = st.cap;
+        let new_cap = if old_cap == 0 {
+            new_len.max(16)
+        } else {
+            old_cap
+                .saturating_mul(2)
+                .max(new_len)
+                .min(i32::MAX as usize)
+        };
+        let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
+            return 0;
+        };
+        let Ok(new_layout) = std::alloc::Layout::from_size_align(new_bytes, elem_size) else {
+            return 0;
+        };
+        let new_ptr = if old_cap == 0 {
+            unsafe { std::alloc::alloc(new_layout) }
+        } else {
+            let old_bytes = old_cap * elem_size;
+            let old_layout =
+                unsafe { std::alloc::Layout::from_size_align_unchecked(old_bytes, elem_size) };
+            unsafe { std::alloc::realloc(st.data, old_layout, new_bytes) }
+        };
+        if new_ptr.is_null() {
+            std::alloc::handle_alloc_error(new_layout);
+        }
+        st.data = new_ptr;
+        st.cap = new_cap;
+    }
+    if elem_size == 1 {
+        unsafe { std::ptr::write_bytes(st.data.add(old_len), val as u8, count) };
+    } else {
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(st.data.cast::<u32>().add(old_len), count) };
+        dst.fill(val);
+    }
     1
 }
 
