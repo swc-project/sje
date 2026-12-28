@@ -3906,52 +3906,100 @@ mod tests {
         assert_eq!(vm, "-Infinity,Infinity");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkStep(start, limit, val) { const a = []; let last = -1; let i = start; for (; i <= limit; i += 3) last = a.push(val); let s = 0; for (let k = 0; k < a.length; k++) s += a[k]; return s * 1000 + last * 100 + i; }\n[bulkStep(0, 10, 5), bulkStep(-10, -2, -4), bulkStep(5, 4, 7), bulkStep(0, 0, 9)].join(',');",
-        );
-        assert_eq!(vm, "20412,-11701,-95,9103");
+        fn run_call(def: &str, call: &str) -> (String, String) {
+            run_both_i32_array(&format!("{def}\n{call}"))
+        }
+
+        let bulk_step = "function bulkStep(start, limit, val) { const a = []; let last = -1; let i = start; for (; i <= limit; i += 3) last = a.push(val); let s = 0; for (let k = 0; k < a.length; k++) s += a[k]; return s * 1000 + last * 100 + i; }";
+        let (vm, aot) = run_call(bulk_step, "bulkStep(0, 10, 5);");
+        assert_eq!(vm, "20412");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkStepLt(start, limit, val) { const a = []; let i = start; for (; i < limit; i += 3) a.push(val); let s = 0; for (let k = 0; k < a.length; k++) s += a[k]; return s * 100 + i; }\n[bulkStepLt(0, 9, 2), bulkStepLt(0, 10, 2), bulkStepLt(5, 5, 2)].join(',');",
-        );
-        assert_eq!(vm, "609,812,5");
+        let (vm, aot) = run_call(bulk_step, "bulkStep(-10, -2, -4);");
+        assert_eq!(vm, "-11701");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkAppend(n, m, x) { const a = []; a.push(10); for (let i = 0; i < n; i++) a.push(x); for (let i = 0; i < m; i++) a.push(i); let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }\n[bulkAppend(0, 0, 5), bulkAppend(4, 3, 5), bulkAppend(20, 5, -2)].join(',');",
-        );
-        assert_eq!(vm, "10,33,-20");
+        let (vm, aot) = run_call(bulk_step, "bulkStep(5, 4, 7);");
+        assert_eq!(vm, "-95");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkArrLen(n) { const b = []; const a = []; for (let i = 0; i < n; i++) b.push(i); for (let i = 0; i < b.length; i++) a.push(true); let c = 0; for (let i = 0; i < a.length; i++) if (a[i]) c++; return c; }\n[bulkArrLen(0), bulkArrLen(7)].join(',');",
-        );
-        assert_eq!(vm, "0,7");
+        let (vm, aot) = run_call(bulk_step, "bulkStep(0, 0, 9);");
+        assert_eq!(vm, "9103");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkNested(rows, cols) { const a = []; for (let r = 0; r < rows; r++) { for (let c = 0; c < cols; c++) a.push(r + 1); } let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }\n[bulkNested(0, 4), bulkNested(3, 0), bulkNested(3, 5)].join(',');",
-        );
-        assert_eq!(vm, "0,0,30");
+        let bulk_step_lt = "function bulkStepLt(start, limit, val) { const a = []; let i = start; for (; i < limit; i += 3) a.push(val); let s = 0; for (let k = 0; k < a.length; k++) s += a[k]; return s * 100 + i; }";
+        let (vm, aot) = run_call(bulk_step_lt, "bulkStepLt(0, 9, 2);");
+        assert_eq!(vm, "609");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkMutatedVal(n) { const a = []; let v = true; for (let i = 0; i < n; i++) { a.push(v); v = false; } let c = 0; for (let i = 0; i < a.length; i++) if (a[i]) c++; return c; }\n[bulkMutatedVal(0), bulkMutatedVal(5)].join(',');",
-        );
-        assert_eq!(vm, "0,1");
+        let (vm, aot) = run_call(bulk_step_lt, "bulkStepLt(0, 10, 2);");
+        assert_eq!(vm, "812");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkOvf(start, limit) { const a = []; for (let i = start; i <= limit; i++) a.push(1); return a.length; }\n[bulkOvf(2147483647, 2147483647), bulkOvf(2147483646, 2147483646)].join(',');",
-        );
-        assert_eq!(vm, "1,1");
+        let (vm, aot) = run_call(bulk_step_lt, "bulkStepLt(5, 5, 2);");
+        assert_eq!(vm, "5");
         assert_eq!(vm, aot);
 
-        let (vm, aot) = run_both_i32_array(
-            "function bulkOvfStep(start, limit) { const a = []; for (let i = start; i < limit; i += 2) a.push(1); return a.length; }\n[bulkOvfStep(2147483646, 2147483647), bulkOvfStep(2147483645, 2147483647)].join(',');",
-        );
-        assert_eq!(vm, "1,1");
+        let bulk_append = "function bulkAppend(n, m, x) { const a = []; a.push(10); for (let i = 0; i < n; i++) a.push(x); for (let i = 0; i < m; i++) a.push(i); let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }";
+        let (vm, aot) = run_call(bulk_append, "bulkAppend(0, 0, 5);");
+        assert_eq!(vm, "10");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_append, "bulkAppend(4, 3, 5);");
+        assert_eq!(vm, "33");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_append, "bulkAppend(20, 5, -2);");
+        assert_eq!(vm, "-20");
+        assert_eq!(vm, aot);
+
+        let bulk_arr_len = "function bulkArrLen(n) { const b = []; const a = []; for (let i = 0; i < n; i++) b.push(i); for (let i = 0; i < b.length; i++) a.push(true); let c = 0; for (let i = 0; i < a.length; i++) if (a[i]) c++; return c; }";
+        let (vm, aot) = run_call(bulk_arr_len, "bulkArrLen(0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_arr_len, "bulkArrLen(7);");
+        assert_eq!(vm, "7");
+        assert_eq!(vm, aot);
+
+        let bulk_nested = "function bulkNested(rows, cols) { const a = []; for (let r = 0; r < rows; r++) { for (let c = 0; c < cols; c++) a.push(r + 1); } let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }";
+        let (vm, aot) = run_call(bulk_nested, "bulkNested(0, 4);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_nested, "bulkNested(3, 0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_nested, "bulkNested(3, 5);");
+        assert_eq!(vm, "30");
+        assert_eq!(vm, aot);
+
+        let bulk_mutated_val = "function bulkMutatedVal(n) { const a = []; let v = true; for (let i = 0; i < n; i++) { a.push(v); v = false; } let c = 0; for (let i = 0; i < a.length; i++) if (a[i]) c++; return c; }";
+        let (vm, aot) = run_call(bulk_mutated_val, "bulkMutatedVal(0);");
+        assert_eq!(vm, "0");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_mutated_val, "bulkMutatedVal(5);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let bulk_ovf = "function bulkOvf(start, limit) { const a = []; for (let i = start; i <= limit; i++) a.push(1); return a.length; }";
+        let (vm, aot) = run_call(bulk_ovf, "bulkOvf(2147483647, 2147483647);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_ovf, "bulkOvf(2147483646, 2147483646);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let bulk_ovf_step = "function bulkOvfStep(start, limit) { const a = []; for (let i = start; i < limit; i += 2) a.push(1); return a.length; }";
+        let (vm, aot) = run_call(bulk_ovf_step, "bulkOvfStep(2147483646, 2147483647);");
+        assert_eq!(vm, "1");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_call(bulk_ovf_step, "bulkOvfStep(2147483645, 2147483647);");
+        assert_eq!(vm, "1");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both_i32_array(
