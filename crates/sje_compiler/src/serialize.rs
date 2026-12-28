@@ -7725,45 +7725,59 @@ mod tests {
             }
         ));
 
-        for instr in [
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
             Instr::DynamicImport {
                 dst: 0,
                 spec: 0,
                 opts: u16::MAX,
-            },
-            Instr::DynamicImportSource {
-                dst: 0,
-                spec: 0,
-                opts: u16::MAX,
-            },
-            Instr::DynamicImportDefer {
-                dst: 0,
-                spec: 0,
-                opts: u16::MAX,
-            },
-        ] {
-            assert!(!rejects_instr(OPERAND_SOURCE, instr));
-        }
+            }
+        ));
 
-        for instr in [
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImportSource {
+                dst: 0,
+                spec: 0,
+                opts: u16::MAX,
+            }
+        ));
+
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImportDefer {
+                dst: 0,
+                spec: 0,
+                opts: u16::MAX,
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
             Instr::DynamicImport {
                 dst: 0,
                 spec: 0,
                 opts: num_regs,
-            },
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
             Instr::DynamicImportSource {
                 dst: 0,
                 spec: 0,
                 opts: num_regs,
-            },
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
             Instr::DynamicImportDefer {
                 dst: 0,
                 spec: 0,
                 opts: num_regs,
-            },
-        ] {
-            assert!(rejects_instr(OPERAND_SOURCE, instr));
-        }
+            }
+        ));
 
         assert!(!rejects_instr(
             OPERAND_SOURCE,
