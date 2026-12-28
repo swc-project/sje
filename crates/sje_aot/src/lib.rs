@@ -4217,6 +4217,24 @@ mod tests {
         assert_eq!(vm, "120");
         assert_eq!(vm, aot);
 
+        let (vm, aot) = run_both_native(
+            "function Tri(x, y, z) { this.x = x; this.y = y; this.z = z; }\nlet a = null; for (let i = 0; i < 6; i++) a = new Tri(i, i + 1, i + 2);\nconst p1 = { kind: 'def' }; Object.defineProperty(Tri, 'prototype', { value: p1 });\nconst b = new Tri(1, 2, 3);\nconst p2 = { kind: 'refl' }; Reflect.defineProperty(Tri, 'prototype', { value: p2 });\nconst c = new Tri(4, 5, 6);\nconst p3 = { kind: 'set' }; Reflect.set(Tri, 'prototype', p3);\nconst d = new Tri(7, 8, 9);\n[a.z, b.kind, Object.getPrototypeOf(b) === p1, c.kind, Object.getPrototypeOf(c) === p2, d.kind, Object.getPrototypeOf(d) === p3].join(',');",
+        );
+        assert_eq!(vm, "7,def,true,refl,true,set,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function Point(x, y) { this.x = x; this.y = y; }\nfor (let i = 0; i < 6; i++) new Point(i, i + 1);\nPoint.prototype = 123;\nconst a = new Point(10, 20);\nPoint.prototype = Object.prototype;\nfor (let i = 0; i < 6; i++) new Point(i, i + 1);\nPoint.prototype = 123;\nconst b = new Point(30, 40);\nconst arrProto = [9]; Point.prototype = arrProto;\nconst c = new Point(50, 60);\n[a.x, Object.getPrototypeOf(a) === Object.prototype, b.y, Object.getPrototypeOf(b) === Object.prototype, c.x, Object.getPrototypeOf(c) === arrProto].join(',');",
+        );
+        assert_eq!(vm, "10,true,40,true,50,true");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both_native(
+            "function make() { return function Point(x, y) { this.x = x; this.y = y; }; }\nconst P1 = make(); const P2 = make();\nP1.prototype.tag = 'p1'; P2.prototype.tag = 'p2';\nlet a = null; let b = null; for (let i = 0; i < 6; i++) { a = new P1(i, 1); b = new P2(i, 2); }\n[a.tag, b.tag, a instanceof P1, a instanceof P2, b instanceof P2].join(',');",
+        );
+        assert_eq!(vm, "p1,p2,true,false,true");
+        assert_eq!(vm, aot);
+
         let (out, mut heap) = run_all_native_with_gc_threshold(
             "function Box(x) { this.x = x; }\nlet last = null; for (let i = 0; i < 300; i++) last = new Box({ n: i }); last.x.n;",
             8,
@@ -4230,6 +4248,14 @@ mod tests {
             8,
         );
         assert_eq!(out, "40100");
+        assert!(heap.gc_collections > 0);
+        assert!(native_roots_unlinked(&mut heap));
+
+        let (out, mut heap) = run_all_native_with_gc_threshold(
+            "function makePure() { return function A(x, y) { this.x = x; this.y = y; }; }\nfunction makeAlt() { return function B(x, y) { this.sum = x + y; }; }\nlet ok = 0;\nfor (let i = 0; i < 40; i++) {\n  let F = makePure();\n  const a1 = new F(i, 1); const a2 = new F(i, 2);\n  if (a1.x === i && a2.y === 2) ok++;\n  F = null;\n  let trash = null; for (let j = 0; j < 20; j++) trash = { v: j };\n  const G = makeAlt(); G.prototype.tag = 'alt';\n  const b = new G(i, 5);\n  if (b.sum === i + 5 && b.tag === 'alt' && !b.hasOwnProperty('x')) ok++;\n}\nok;",
+            8,
+        );
+        assert_eq!(out, "80");
         assert!(heap.gc_collections > 0);
         assert!(native_roots_unlinked(&mut heap));
 

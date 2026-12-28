@@ -6626,12 +6626,11 @@ impl Heap {
             // keeps an array, `Map`, `Set`, or function and ignores a primitive.
             closure.prototype = Some(object_proto);
             closure.prototype_value = Some(value);
-            if value.is_object_like() {
-                // `new` now uses an array, `Map`, `Set`, or function as the prototype,
-                // which caches that expect `closure.prototype` do not see.
-                self.bump_proto_set_version();
-            }
         }
+        // Invalidate cached constructor prototype lookups (for example,
+        // `PureCtorMruCache` and `PureCtorFastPath`) on every `.prototype` write
+        // so fast paths can rely on `proto_set_version` without re-reading the closure.
+        self.bump_proto_set_version();
     }
 
     #[cold]

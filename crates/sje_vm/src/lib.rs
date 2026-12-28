@@ -15378,6 +15378,23 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         assert_eq!(out, "1,3,4,true");
 
         let out = run_js(
+            "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(1, 2);\nconst p1 = { tag: 'def' }; Object.defineProperty(Point, 'prototype', { value: p1 });\nconst b = new Point(3, 4);\nconst p2 = { tag: 'refl' }; Reflect.defineProperty(Point, 'prototype', { value: p2 });\nconst c = new Point(5, 6);\nconst arr = [7]; Point.prototype = arr;\nconst d = new Point(8, 9);\n[a.x, b.tag, Object.getPrototypeOf(b) === p1, c.tag, Object.getPrototypeOf(c) === p2, d.x, Object.getPrototypeOf(d) === arr].join(',');",
+        );
+        assert_eq!(out, "1,def,true,refl,true,8,true");
+
+        let out = run_js(
+            "function make() { return function Point(x, y) { this.x = x; this.y = y; }; }\nconst P1 = make(); const P2 = make();\nP1.prototype.tag = 'p1'; P2.prototype.tag = 'p2';\nconst a = new P1(1, 2); const b = new P2(3, 4);\n[a.tag, b.tag, a instanceof P1, a instanceof P2, b instanceof P2].join(',');",
+        );
+        assert_eq!(out, "p1,p2,true,false,true");
+
+        let (out, gcs) = run_js_gc(
+            "function makePure() { return function A(x, y) { this.x = x; this.y = y; }; }\nfunction makeAlt() { return function B(x, y) { this.sum = x + y; }; }\nlet ok = 0;\nfor (let i = 0; i < 40; i++) {\n  let F = makePure();\n  const a1 = new F(i, 1); const a2 = new F(i, 2);\n  if (a1.x === i && a2.y === 2) ok++;\n  F = null;\n  let trash = null; for (let j = 0; j < 20; j++) trash = { v: j };\n  const G = makeAlt(); G.prototype.tag = 'alt';\n  const b = new G(i, 5);\n  if (b.sum === i + 5 && b.tag === 'alt' && !b.hasOwnProperty('x')) ok++;\n}\nok;",
+            8,
+        );
+        assert_eq!(out, "80");
+        assert!(gcs > 0);
+
+        let out = run_js(
             "function Point(x, y) { this.x = x; this.y = y; }\nconst a = new Point(1, 2);\nlet hits = 0;\nObject.defineProperty(Object.prototype, 'x', { set(v) { hits += v; }, get() { return -5; }, configurable: true });\nconst b = new Point(9, 10);\nPoint.prototype = null;\nconst c = new Point(4, 5);\nconst res = [a.x, b.x, b.y, c.x, c.y, hits, b.hasOwnProperty('x'), c.hasOwnProperty('x')].join(',');\ndelete Object.prototype.x;\nres;",
         );
         assert_eq!(out, "1,-5,10,-5,5,13,false,false");

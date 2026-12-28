@@ -140,27 +140,34 @@ const _: () = {
 };
 
 /// 1-entry MRU cache for pure field-initializer constructors.
+///
+/// Keyed by `(callee_bits, proto_set_version)`:
+/// - `callee_bits` is the exact NaN-boxed `JsValue::from_func_id(fid).raw_bits()`
+///   for the cached constructor closure, so a match proves `callee` is that
+///   specific `FuncId`.
+/// - `Heap::proto_set_version` starts at `1`, skips `0`, and is bumped on every
+///   GC collection (the only place `FuncId` slots are recycled), every
+///   `Heap::set_closure_prototype_value` write, and every prototype-chain or
+///   property-attribute mutation.
+/// - `fast_arity` is `field_count` (`1..=4`) when `all_identity_args` is true,
+///   or `0` when the cache is empty.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PureCtorMruCache {
-    pub gc_epoch: usize,
+    pub callee_bits: u64,
     pub proto_set_version: u64,
-    pub fid: u32,
     pub expected_proto: ObjId,
     pub final_shape_id: u32,
-    pub field_count: u8,
-    pub all_identity_args: bool,
+    pub fast_arity: u8,
 }
 
 impl PureCtorMruCache {
     pub const EMPTY: Self = Self {
-        gc_epoch: 0,
+        callee_bits: 0,
         proto_set_version: 0,
-        fid: u32::MAX,
         expected_proto: ObjId(u32::MAX),
         final_shape_id: 0,
-        field_count: 0,
-        all_identity_args: false,
+        fast_arity: 0,
     };
 }
 
@@ -3059,15 +3066,16 @@ unsafe fn try_construct_pure_ctor_fast(
         };
         let args = args_slice(args_ptr, argc);
         let inst = fast.alloc_instance(heap, proto_obj, final_shape_id, args);
-        (*ctx).pure_ctor_mru = PureCtorMruCache {
-            gc_epoch: heap.gc_collections,
-            proto_set_version: heap.proto_set_version,
-            fid: fid.0,
-            expected_proto: proto_obj,
-            final_shape_id,
-            field_count: fast.field_count,
-            all_identity_args: fast.all_identity_args,
-        };
+        if fast.all_identity_args {
+            debug_assert!(fast.field_count > 0);
+            (*ctx).pure_ctor_mru = PureCtorMruCache {
+                callee_bits: JsValue::from_func_id(fid).raw_bits(),
+                proto_set_version: heap.proto_set_version,
+                expected_proto: proto_obj,
+                final_shape_id,
+                fast_arity: fast.field_count,
+            };
+        }
         (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
         Some(JsValue::from_obj_id(inst).raw_bits())
     }
@@ -3125,30 +3133,33 @@ unsafe fn sje_rt_construct_1_miss(ctx: *mut AotContext, callee: u64, a0: u64) ->
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sje_rt_construct_1(ctx: *mut AotContext, callee: u64, a0: u64) -> u64 {
     unsafe {
-        let callee_val = v(callee);
-        if let Some(fid) = callee_val.as_func_id() {
-            let mru = (*ctx).pure_ctor_mru;
-            let heap = (*ctx).heap();
-            debug_assert!(!heap.has_execution_limits());
-            if mru.fid == fid.0
-                && mru.all_identity_args
-                && mru.field_count == 1
-                && heap.alloc_since_gc < heap.gc_threshold
-                && mru.gc_epoch == heap.gc_collections
-                && mru.proto_set_version == heap.proto_set_version
-                && heap.get_closure(fid).prototype == Some(mru.expected_proto)
-            {
-                let (inst, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
-                    Some(mru.expected_proto),
-                    mru.final_shape_id,
-                    [v(a0)],
-                );
-                if grew {
-                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
-                }
-                debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
-                return JsValue::from_obj_id(inst).raw_bits();
+        let mru = (*ctx).pure_ctor_mru;
+        let heap = (*ctx).heap();
+        debug_assert!(!heap.has_execution_limits());
+        if mru.callee_bits == callee
+            && mru.fast_arity == 1
+            && mru.proto_set_version == heap.proto_set_version
+            && heap.alloc_since_gc < heap.gc_threshold
+        {
+            debug_assert!({
+                let fid = v(callee).as_func_id().expect("cached callee is a FuncId");
+                let cl = heap.get_closure(fid);
+                cl.is_constructor
+                    && !cl.is_derived
+                    && cl.field_init.is_none()
+                    && cl.prototype_value.is_none()
+                    && cl.prototype == Some(mru.expected_proto)
+            });
+            let (inst, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+                Some(mru.expected_proto),
+                mru.final_shape_id,
+                [v(a0)],
+            );
+            if grew {
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
             }
+            debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
+            return JsValue::from_obj_id(inst).raw_bits();
         }
         sje_rt_construct_1_miss(ctx, callee, a0)
     }
@@ -3168,30 +3179,33 @@ unsafe extern "C" fn sje_rt_construct_2(
     a1: u64,
 ) -> u64 {
     unsafe {
-        let callee_val = v(callee);
-        if let Some(fid) = callee_val.as_func_id() {
-            let mru = (*ctx).pure_ctor_mru;
-            let heap = (*ctx).heap();
-            debug_assert!(!heap.has_execution_limits());
-            if mru.fid == fid.0
-                && mru.all_identity_args
-                && mru.field_count == 2
-                && heap.alloc_since_gc < heap.gc_threshold
-                && mru.gc_epoch == heap.gc_collections
-                && mru.proto_set_version == heap.proto_set_version
-                && heap.get_closure(fid).prototype == Some(mru.expected_proto)
-            {
-                let (inst, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
-                    Some(mru.expected_proto),
-                    mru.final_shape_id,
-                    [v(a0), v(a1)],
-                );
-                if grew {
-                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
-                }
-                debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
-                return JsValue::from_obj_id(inst).raw_bits();
+        let mru = (*ctx).pure_ctor_mru;
+        let heap = (*ctx).heap();
+        debug_assert!(!heap.has_execution_limits());
+        if mru.callee_bits == callee
+            && mru.fast_arity == 2
+            && mru.proto_set_version == heap.proto_set_version
+            && heap.alloc_since_gc < heap.gc_threshold
+        {
+            debug_assert!({
+                let fid = v(callee).as_func_id().expect("cached callee is a FuncId");
+                let cl = heap.get_closure(fid);
+                cl.is_constructor
+                    && !cl.is_derived
+                    && cl.field_init.is_none()
+                    && cl.prototype_value.is_none()
+                    && cl.prototype == Some(mru.expected_proto)
+            });
+            let (inst, grew) = heap.alloc_object_with_shape_inline_fixed_no_limits(
+                Some(mru.expected_proto),
+                mru.final_shape_id,
+                [v(a0), v(a1)],
+            );
+            if grew {
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
             }
+            debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
+            return JsValue::from_obj_id(inst).raw_bits();
         }
         sje_rt_construct_2_miss(ctx, callee, a0, a1)
     }
@@ -3205,35 +3219,38 @@ unsafe extern "C" fn sje_rt_construct(
     argc: u32,
 ) -> u64 {
     unsafe {
-        let callee_val = v(callee);
-        if let Some(fid) = callee_val.as_func_id() {
-            let mru = (*ctx).pure_ctor_mru;
-            let count = mru.field_count as usize;
-            let heap = (*ctx).heap();
-            debug_assert!(!heap.has_execution_limits());
-            if mru.fid == fid.0
-                && mru.all_identity_args
-                && count > 0
-                && (argc as usize) >= count
-                && heap.alloc_since_gc < heap.gc_threshold
-                && mru.gc_epoch == heap.gc_collections
-                && mru.proto_set_version == heap.proto_set_version
-                && heap.get_closure(fid).prototype == Some(mru.expected_proto)
-            {
-                let args = args_slice(args_ptr, mru.field_count as u32);
-                let (inst, grew) = heap.alloc_object_with_shape_inline_no_limits(
-                    Some(mru.expected_proto),
-                    mru.final_shape_id,
-                    args,
-                );
-                if grew {
-                    (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
-                }
-                debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
-                return JsValue::from_obj_id(inst).raw_bits();
+        let mru = (*ctx).pure_ctor_mru;
+        let count = mru.fast_arity as usize;
+        let heap = (*ctx).heap();
+        debug_assert!(!heap.has_execution_limits());
+        if mru.callee_bits == callee
+            && count > 0
+            && (argc as usize) >= count
+            && mru.proto_set_version == heap.proto_set_version
+            && heap.alloc_since_gc < heap.gc_threshold
+        {
+            debug_assert!({
+                let fid = v(callee).as_func_id().expect("cached callee is a FuncId");
+                let cl = heap.get_closure(fid);
+                cl.is_constructor
+                    && !cl.is_derived
+                    && cl.field_init.is_none()
+                    && cl.prototype_value.is_none()
+                    && cl.prototype == Some(mru.expected_proto)
+            });
+            let args = args_slice(args_ptr, mru.fast_arity as u32);
+            let (inst, grew) = heap.alloc_object_with_shape_inline_no_limits(
+                Some(mru.expected_proto),
+                mru.final_shape_id,
+                args,
+            );
+            if grew {
+                (*ctx).fast_objects_ptr = heap.fast_objects.as_ptr();
             }
+            debug_assert_eq!((*ctx).fast_objects_ptr, heap.fast_objects.as_ptr());
+            return JsValue::from_obj_id(inst).raw_bits();
         }
-        sje_rt_construct_miss(ctx, callee_val, args_ptr, argc)
+        sje_rt_construct_miss(ctx, v(callee), args_ptr, argc)
     }
 }
 
