@@ -9,11 +9,14 @@ use std::{
 };
 
 use crate::ir::{
-    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, ModuleDep,
-    ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport, ModuleRecord, ReturnHandler,
-    SourceRange, UpvalueDesc,
+    CompiledModule, ConstValue, ExceptionHandler, FunctionProto, Instr, MODULE_NAME_ALL,
+    MODULE_NAME_DEFERRED, ModuleDep, ModuleImportEntry, ModuleIndirectExport, ModuleLocalExport,
+    ModuleRecord, ReturnHandler, SourceRange, UpvalueDesc,
 };
-use crate::validate::validate_module;
+use crate::validate::{
+    CodeBounds, DeferredProtos, RareBounds, args_max_reg, is_valid_bigint_const,
+    is_valid_import_name, is_valid_utf16_const, opt_reg_max, regs_max_reg,
+};
 
 const MAGIC: &[u8; 4] = b"SJEC";
 const FORMAT_VERSION: u32 = 6;
@@ -262,15 +265,20 @@ fn encode_module_record(w: &mut BufWriter<'_>, record: &ModuleRecord) {
 /// operand refers to an entry that exists, so a corrupt artifact is an error and not a panic
 /// when the module runs.
 pub fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
-    decode_module_inner(bytes)
-        .and_then(|module| {
-            validate_module(&module).map_err(DecodeErr::Invalid)?;
-            Ok(module)
-        })
-        .map_err(DecodeErr::into_string)
+    decode_module_inner::<true>(bytes).map_err(DecodeErr::into_string)
 }
 
-fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
+/// Cross-function validation state threaded through function decoding when `VALIDATE` is true.
+struct DecodeValidateCtx<'a> {
+    strings_len: usize,
+    constants_len: usize,
+    fn_count: usize,
+    any_upvalues: &'a mut bool,
+    max_template_site: &'a mut i64,
+    deferred_protos: &'a mut DeferredProtos,
+}
+
+fn decode_module_inner<const VALIDATE: bool>(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
     let mut cur = Reader { rest: bytes };
     if let Some((hdr, tail)) = cur.rest.split_first_chunk::<HEADER_BYTES>()
         && *hdr == MAGIC_AND_VERSION
@@ -298,6 +306,7 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         let mut dst = constants.as_mut_ptr();
         // SAFETY: `constants` has capacity >= `const_count`.
         let dst_end = unsafe { dst.add(const_count) };
+        let mut max_const_str: i64 = -1;
 
         if cur.rest.len() >= MAX_CONST_BYTES {
             // SAFETY: `cur.rest.len() >= MAX_CONST_BYTES`, so `end.sub(MAX_CONST_BYTES) >= start`.
@@ -306,10 +315,9 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
                 // SAFETY: `p <= end - MAX_CONST_BYTES` guarantees `MAX_CONST_BYTES` readable bytes,
                 // and `dst < dst_end` points into `constants`'s spare capacity.
                 let buf = unsafe { &*p.cast::<[u8; MAX_CONST_BYTES]>() };
-                let len = unsafe { decode_const_into(buf, dst) };
-                if len == 0 {
-                    return Err(DecodeErr::UnknownConstTag(buf[0]));
-                }
+                let len = unsafe {
+                    decode_const_into::<VALIDATE>(buf, dst, &strings, &mut max_const_str)?
+                };
                 debug_assert!(len <= MAX_CONST_BYTES);
                 // SAFETY: `p <= end - MAX_CONST_BYTES` and `len <= MAX_CONST_BYTES`, so `p.add(len) <= end`.
                 p = unsafe { p.add(len) };
@@ -324,12 +332,16 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         cur.rest = unsafe { cur.rest.get_unchecked(consumed..) };
 
         while dst < dst_end {
-            let val = decode_const_tail(&mut cur)?;
+            let val = decode_const_tail::<VALIDATE>(&mut cur, &strings, &mut max_const_str)?;
             // SAFETY: `dst < dst_end` points into `constants`'s spare capacity.
             unsafe {
                 dst.write(val);
                 dst = dst.add(1);
             }
+        }
+        if VALIDATE && max_const_str >= strings.len() as i64 {
+            cold_path();
+            return Err(DecodeErr::Invalid("string constant out of range"));
         }
         // SAFETY: All `const_count` elements were initialized above and `ConstValue: Copy`.
         unsafe {
@@ -338,55 +350,100 @@ fn decode_module_inner(bytes: &[u8]) -> Result<CompiledModule, DecodeErr> {
         constants
     };
 
-    for constant in &constants {
-        if let ConstValue::Utf16(index) = *constant
-            && !strings.get(index as usize).is_some_and(|hex| {
-                !hex.is_empty()
-                    && hex.len().is_multiple_of(4)
-                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-        {
-            return Err(DecodeErr::InvalidUtf16Literal);
-        }
-    }
-
     let fn_count = cur.read_u32()? as usize;
+    if VALIDATE && fn_count == 0 {
+        cold_path();
+        return Err(DecodeErr::Invalid("module has no entry function"));
+    }
     if cur.rest.len() / FUNC_MIN_BYTES < fn_count {
         return Err(DecodeErr::Eof);
     }
+    let mut any_upvalues = false;
+    let mut max_template_site: i64 = -1;
+    let mut deferred_protos = DeferredProtos::new();
     let functions = if fn_count == 0 {
         Vec::new()
     } else {
         let mut functions = Vec::<FunctionProto>::with_capacity(fn_count);
+        let mut vctx = DecodeValidateCtx {
+            strings_len: strings.len(),
+            constants_len: constants.len(),
+            fn_count,
+            any_upvalues: &mut any_upvalues,
+            max_template_site: &mut max_template_site,
+            deferred_protos: &mut deferred_protos,
+        };
         {
             let mut guard = InitGuard::new(&mut functions);
             let mut dst = guard.as_mut_ptr();
             while guard.len < fn_count {
+                let fn_idx = guard.len as u32;
                 // SAFETY: `guard.len < fn_count <= functions.capacity()`, so `dst` points into
                 // `functions`'s spare capacity. `decode_function_into` only initializes `*dst` on
                 // `Ok(())`, and incrementing `guard.len` immediately afterward ensures
                 // `InitGuard::drop` commits all initialized `FunctionProto`s on error or unwind.
                 unsafe {
-                    decode_function_into(&mut cur, dst)?;
+                    decode_function_into::<VALIDATE>(&mut cur, dst, fn_idx, &mut vctx)?;
                     guard.len += 1;
                     dst = dst.add(1);
                 }
             }
+        }
+        if VALIDATE && any_upvalues {
+            deferred_protos
+                .validate(&functions)
+                .map_err(DecodeErr::Invalid)?;
         }
         functions
     };
 
     let (source, functions) = decode_source(&mut cur, functions)?;
 
-    let (template_sites, module_deps) = if let Some(counts) = cur.rest.first_chunk::<8>()
-        && u64::from_ne_bytes(*counts) == 0
-    {
-        cur.read_bytes(8)?;
-        (Vec::new(), Vec::new())
+    // Fast path for scripts and modules with no template sites, static dependencies, or module
+    // record tables: 6 zero `u32` counts (24 bytes) followed by the 4-byte module record flags.
+    let (template_sites, module_deps, module_record) = if let Some(tail_hdr) =
+        cur.rest.first_chunk::<28>()
+        && {
+            // SAFETY: `tail_hdr` has length 28, so bytes `0..24` hold three `u64`s.
+            let (w0, w1, w2) = unsafe {
+                let base = tail_hdr.as_ptr();
+                (
+                    base.cast::<u64>().read_unaligned(),
+                    base.add(8).cast::<u64>().read_unaligned(),
+                    base.add(16).cast::<u64>().read_unaligned(),
+                )
+            };
+            (w0 | w1 | w2) == 0
+        } {
+        let flags = u32::from_le_bytes([tail_hdr[24], tail_hdr[25], tail_hdr[26], tail_hdr[27]]);
+        if VALIDATE && max_template_site >= 0 {
+            cold_path();
+            return Err(DecodeErr::Invalid("instruction operand out of range"));
+        }
+        (
+            Vec::new(),
+            Vec::new(),
+            ModuleRecord {
+                has_top_level_await: flags & MODULE_RECORD_TLA_BIT != 0,
+                ..ModuleRecord::default()
+            },
+        )
     } else {
-        decode_template_sites_and_deps(&mut cur)?
+        let (template_sites, module_deps) = if let Some(counts) = cur.rest.first_chunk::<8>()
+            && u64::from_ne_bytes(*counts) == 0
+        {
+            cur.read_bytes(8)?;
+            (Vec::new(), Vec::new())
+        } else {
+            decode_template_sites_and_deps::<VALIDATE>(&mut cur, strings.len())?
+        };
+        if VALIDATE && max_template_site >= template_sites.len() as i64 {
+            cold_path();
+            return Err(DecodeErr::Invalid("instruction operand out of range"));
+        }
+        let module_record = decode_module_record::<VALIDATE>(&mut cur, strings.len())?;
+        (template_sites, module_deps, module_record)
     };
-    let module_record = decode_module_record(&mut cur)?;
 
     Ok(CompiledModule {
         source,
@@ -408,7 +465,34 @@ fn decode_source(
     if len == 0 {
         return Ok((String::new(), functions));
     }
-    let source = std::str::from_utf8(cur.read_bytes(len)?)
+    let raw = cur.read_bytes(len)?;
+    if raw.is_ascii() {
+        // SAFETY: Every byte in `raw` is `< 0x80`, which is valid UTF-8.
+        let source = unsafe { String::from_utf8_unchecked(raw.to_vec()) };
+        let ranges = cur.read_table::<SOURCE_RANGE_BYTES>(functions.len())?;
+        for (func, bytes) in functions.iter_mut().zip(ranges) {
+            let start = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let end = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            if start < end && (end as usize) > len {
+                cold_path();
+                return Err(DecodeErr::InvalidSourceRange);
+            }
+            func.source = SourceRange { start, end };
+        }
+        Ok((source, functions))
+    } else {
+        decode_non_ascii_source(cur, raw, functions)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn decode_non_ascii_source(
+    cur: &mut Reader<'_>,
+    raw: &[u8],
+    mut functions: Vec<FunctionProto>,
+) -> Result<(String, Vec<FunctionProto>), DecodeErr> {
+    let source = std::str::from_utf8(raw)
         .map_err(|_| DecodeErr::InvalidUtf8)?
         .to_owned();
     let ranges = cur.read_table::<SOURCE_RANGE_BYTES>(functions.len())?;
@@ -621,46 +705,112 @@ unsafe fn encode_string_pool_long(mut dst: *mut u8, strings: &[String]) -> *mut 
 type TemplateSitesAndDeps = (Vec<(Vec<u32>, Vec<u32>)>, Vec<ModuleDep>);
 
 #[inline(never)]
-fn decode_template_sites_and_deps(cur: &mut Reader<'_>) -> Result<TemplateSitesAndDeps, DecodeErr> {
+fn decode_template_sites_and_deps<const VALIDATE: bool>(
+    cur: &mut Reader<'_>,
+    strings_len: usize,
+) -> Result<TemplateSitesAndDeps, DecodeErr> {
     let site_count = cur.read_u32()? as usize;
     if cur.rest.len() / TEMPLATE_SITE_MIN_BYTES < site_count {
         return Err(DecodeErr::Eof);
     }
     let mut template_sites = Vec::with_capacity(site_count);
+    let mut max_tpl_str: i64 = -1;
     for _ in 0..site_count {
-        let cooked = decode_table::<4, _>(cur, |&b| u32::from_le_bytes(b))?;
-        let raw = decode_table::<4, _>(cur, |&b| u32::from_le_bytes(b))?;
+        let cooked = decode_table::<4, _>(cur, |&b| {
+            let idx = u32::from_le_bytes(b);
+            if VALIDATE {
+                max_tpl_str = max_tpl_str.max(idx as i64);
+            }
+            idx
+        })?;
+        let raw = decode_table::<4, _>(cur, |&b| {
+            let idx = u32::from_le_bytes(b);
+            if VALIDATE {
+                max_tpl_str = max_tpl_str.max(idx as i64);
+            }
+            idx
+        })?;
         template_sites.push((cooked, raw));
     }
+    if VALIDATE && max_tpl_str >= strings_len as i64 {
+        return Err(DecodeErr::Invalid("template string out of range"));
+    }
 
-    let module_deps = decode_table::<MODULE_DEP_BYTES, _>(cur, |b| ModuleDep {
-        spec: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        is_json: b[4] & IMPORT_JSON_BIT != 0,
-        is_defer: b[4] & IMPORT_DEFER_BIT != 0,
+    let mut max_dep_str: i64 = -1;
+    let module_deps = decode_table::<MODULE_DEP_BYTES, _>(cur, |b| {
+        let spec = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if VALIDATE {
+            max_dep_str = max_dep_str.max(spec as i64);
+        }
+        ModuleDep {
+            spec,
+            is_json: b[4] & IMPORT_JSON_BIT != 0,
+            is_defer: b[4] & IMPORT_DEFER_BIT != 0,
+        }
     })?;
+    if VALIDATE && max_dep_str >= strings_len as i64 {
+        return Err(DecodeErr::Invalid("module dependency out of range"));
+    }
 
     Ok((template_sites, module_deps))
 }
 
 #[inline(never)]
-fn decode_module_record(cur: &mut Reader<'_>) -> Result<ModuleRecord, DecodeErr> {
+fn decode_module_record<const VALIDATE: bool>(
+    cur: &mut Reader<'_>,
+    strings_len: usize,
+) -> Result<ModuleRecord, DecodeErr> {
     let word = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    let imports = decode_table::<MODULE_IMPORT_BYTES, _>(cur, |b| ModuleImportEntry {
-        request: word(b, 0),
-        import_name: word(b, 4),
+    let mut ok = true;
+    let imports = decode_table::<MODULE_IMPORT_BYTES, _>(cur, |b| {
+        let request = word(b, 0);
+        let import_name = word(b, 4);
+        if VALIDATE {
+            ok &=
+                (request as usize) < strings_len && is_valid_import_name(import_name, strings_len);
+        }
+        ModuleImportEntry {
+            request,
+            import_name,
+        }
     })?;
-    let local_exports = decode_table::<MODULE_LOCAL_EXPORT_BYTES, _>(cur, |b| ModuleLocalExport {
-        export_name: word(b, 0),
-        local_name: word(b, 4),
+    let local_exports = decode_table::<MODULE_LOCAL_EXPORT_BYTES, _>(cur, |b| {
+        let export_name = word(b, 0);
+        let local_name = word(b, 4);
+        if VALIDATE {
+            ok &= (export_name as usize) < strings_len && (local_name as usize) < strings_len;
+        }
+        ModuleLocalExport {
+            export_name,
+            local_name,
+        }
     })?;
-    let indirect_exports =
-        decode_table::<MODULE_INDIRECT_EXPORT_BYTES, _>(cur, |b| ModuleIndirectExport {
-            export_name: word(b, 0),
-            request: word(b, 4),
-            import_name: word(b, 8),
-        })?;
-    let star_exports = decode_table::<MODULE_STAR_EXPORT_BYTES, _>(cur, |b| word(b, 0))?;
+    let indirect_exports = decode_table::<MODULE_INDIRECT_EXPORT_BYTES, _>(cur, |b| {
+        let export_name = word(b, 0);
+        let request = word(b, 4);
+        let import_name = word(b, 8);
+        if VALIDATE {
+            ok &= (export_name as usize) < strings_len
+                && (request as usize) < strings_len
+                && is_valid_import_name(import_name, strings_len);
+        }
+        ModuleIndirectExport {
+            export_name,
+            request,
+            import_name,
+        }
+    })?;
+    let star_exports = decode_table::<MODULE_STAR_EXPORT_BYTES, _>(cur, |b| {
+        let request = word(b, 0);
+        if VALIDATE {
+            ok &= (request as usize) < strings_len;
+        }
+        request
+    })?;
     let flags = cur.read_u32()?;
+    if VALIDATE && !ok {
+        return Err(DecodeErr::Invalid("module record entry out of range"));
+    }
     Ok(ModuleRecord {
         imports,
         local_exports,
@@ -754,13 +904,25 @@ fn encode_function(w: &mut BufWriter<'_>, f: &FunctionProto) {
 ///
 /// # Safety
 /// `dst` must be valid for writes and properly aligned for `FunctionProto`.
-unsafe fn decode_function_into(
+unsafe fn decode_function_into<const VALIDATE: bool>(
     cur: &mut Reader<'_>,
     dst: *mut FunctionProto,
+    fn_idx: u32,
+    vctx: &mut DecodeValidateCtx<'_>,
 ) -> Result<(), DecodeErr> {
     let Some((prefix, after_prefix)) = cur.rest.split_first_chunk::<FUNC_MIN_BYTES>() else {
         return Err(DecodeErr::Eof);
     };
+
+    let name_str = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    let num_regs = u16::from_le_bytes([prefix[11], prefix[12]]);
+    let num_local_cells = u16::from_le_bytes([prefix[13], prefix[14]]);
+    let ic_count = u32::from_le_bytes([prefix[15], prefix[16], prefix[17], prefix[18]]);
+
+    if VALIDATE && (name_str as usize) >= vctx.strings_len {
+        cold_path();
+        return Err(DecodeErr::Invalid("function name out of range"));
+    }
 
     // Fast path when all four metadata tables (`captured_params`, `upvalues`, `handlers`,
     // `return_handlers`) are empty: 16 zero bytes at `prefix[21..37]`, followed by `code_len`
@@ -776,7 +938,19 @@ unsafe fn decode_function_into(
         cur.rest = after_prefix;
         let code_len =
             u32::from_le_bytes([prefix[37], prefix[38], prefix[39], prefix[40]]) as usize;
-        let code = decode_code(cur, code_len)?;
+        let (code, bounds) =
+            decode_code_validated::<VALIDATE>(cur, code_len, fn_idx, vctx.deferred_protos)?;
+        if VALIDATE {
+            finish_function_code_validation(
+                &code,
+                &bounds,
+                num_regs,
+                num_local_cells,
+                0,
+                ic_count,
+                vctx,
+            )?;
+        }
         // SAFETY: Caller guarantees `dst` is valid for writes and properly aligned.
         unsafe {
             write_function_proto(
@@ -795,8 +969,23 @@ unsafe fn decode_function_into(
     // SAFETY: `cur.rest.len() >= FUNC_MIN_BYTES > FUNC_HEADER_BYTES`.
     cur.rest = unsafe { cur.rest.get_unchecked(FUNC_HEADER_BYTES..) };
     let (captured_params, upvalues, handlers, return_handlers, code_len) =
-        decode_function_tables_and_code_len(cur)?;
-    let code = decode_code(cur, code_len)?;
+        decode_function_tables_and_code_len::<VALIDATE>(cur, num_regs, num_local_cells)?;
+    if VALIDATE && !upvalues.is_empty() {
+        *vctx.any_upvalues = true;
+    }
+    let (code, bounds) =
+        decode_code_validated::<VALIDATE>(cur, code_len, fn_idx, vctx.deferred_protos)?;
+    if VALIDATE {
+        finish_function_code_validation(
+            &code,
+            &bounds,
+            num_regs,
+            num_local_cells,
+            upvalues.len(),
+            ic_count,
+            vctx,
+        )?;
+    }
 
     // SAFETY: Caller guarantees `dst` is valid for writes and properly aligned.
     unsafe {
@@ -813,13 +1002,60 @@ unsafe fn decode_function_into(
     Ok(())
 }
 
+#[inline(always)]
+fn finish_function_code_validation(
+    code: &[Instr],
+    bounds: &CodeBounds,
+    num_regs: u16,
+    num_local_cells: u16,
+    num_upvalues: usize,
+    ic_count: u32,
+    vctx: &mut DecodeValidateCtx<'_>,
+) -> Result<(), DecodeErr> {
+    if !matches!(
+        code.last(),
+        Some(Instr::Return { .. } | Instr::Throw { .. } | Instr::Jump { .. })
+    ) {
+        cold_path();
+        return Err(DecodeErr::Invalid(
+            "function code does not end with a terminator",
+        ));
+    }
+    if !bounds.check(
+        num_regs,
+        num_local_cells,
+        num_upvalues,
+        code.len(),
+        ic_count,
+        vctx.strings_len,
+        vctx.constants_len,
+        vctx.fn_count,
+    ) {
+        cold_path();
+        return Err(DecodeErr::Invalid("instruction operand out of range"));
+    }
+    *vctx.max_template_site = (*vctx.max_template_site).max(bounds.max_site);
+    Ok(())
+}
+
 #[cfg(test)]
 fn decode_function(cur: &mut Reader<'_>) -> Result<FunctionProto, DecodeErr> {
     let mut slot = MaybeUninit::<FunctionProto>::uninit();
+    let mut any_upvalues = false;
+    let mut max_template_site = -1;
+    let mut deferred_protos = DeferredProtos::new();
+    let mut vctx = DecodeValidateCtx {
+        strings_len: 0,
+        constants_len: 0,
+        fn_count: 0,
+        any_upvalues: &mut any_upvalues,
+        max_template_site: &mut max_template_site,
+        deferred_protos: &mut deferred_protos,
+    };
     // SAFETY: `slot` is properly aligned and valid for writes, and `decode_function_into`
     // initializes `*slot` whenever it returns `Ok(())`.
     unsafe {
-        decode_function_into(cur, slot.as_mut_ptr())?;
+        decode_function_into::<false>(cur, slot.as_mut_ptr(), 0, &mut vctx)?;
         Ok(slot.assume_init())
     }
 }
@@ -871,36 +1107,84 @@ type FunctionTablesAndCodeLen = (
 );
 
 #[inline(never)]
-fn decode_function_tables_and_code_len(
+fn decode_function_tables_and_code_len<const VALIDATE: bool>(
     cur: &mut Reader<'_>,
+    num_regs: u16,
+    num_local_cells: u16,
 ) -> Result<FunctionTablesAndCodeLen, DecodeErr> {
+    let mut max_param: i32 = -1;
+    let mut max_cell: i32 = -1;
     let captured_params = decode_table::<CAPTURED_PARAM_BYTES, _>(cur, |b| {
-        (
-            u16::from_le_bytes([b[0], b[1]]),
-            u16::from_le_bytes([b[2], b[3]]),
-        )
+        let param = u16::from_le_bytes([b[0], b[1]]);
+        let cell = u16::from_le_bytes([b[2], b[3]]);
+        if VALIDATE {
+            max_param = max_param.max(param as i32);
+            max_cell = max_cell.max(cell as i32);
+        }
+        (param, cell)
     })?;
+    if VALIDATE && (max_param >= num_regs as i32 || max_cell >= num_local_cells as i32) {
+        return Err(DecodeErr::Invalid("captured parameter out of range"));
+    }
 
     let upvalues = decode_table::<UPVALUE_BYTES, _>(cur, |b| UpvalueDesc {
         is_local: b[0] != 0,
         index: u16::from_le_bytes([b[1], b[2]]),
     })?;
 
-    let handlers = decode_table::<HANDLER_BYTES, _>(cur, |b| ExceptionHandler {
-        try_start: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        try_end: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        catch_pc: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-        catch_reg: u16::from_le_bytes([b[12], b[13]]),
+    let mut bad_handler_order = false;
+    let mut max_try_end: i64 = -1;
+    let mut max_handler_pc: i64 = -1;
+    let mut max_handler_reg: i32 = -1;
+
+    let handlers = decode_table::<HANDLER_BYTES, _>(cur, |b| {
+        let try_start = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let try_end = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let catch_pc = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let catch_reg = u16::from_le_bytes([b[12], b[13]]);
+        if VALIDATE {
+            bad_handler_order |= try_start > try_end;
+            max_try_end = max_try_end.max(try_end as i64);
+            max_handler_pc = max_handler_pc.max(catch_pc as i64);
+            max_handler_reg = max_handler_reg.max(catch_reg as i32);
+        }
+        ExceptionHandler {
+            try_start,
+            try_end,
+            catch_pc,
+            catch_reg,
+        }
     })?;
 
-    let return_handlers = decode_table::<HANDLER_BYTES, _>(cur, |b| ReturnHandler {
-        try_start: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        try_end: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        handler_pc: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-        ret_reg: u16::from_le_bytes([b[12], b[13]]),
+    let return_handlers = decode_table::<HANDLER_BYTES, _>(cur, |b| {
+        let try_start = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let try_end = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let handler_pc = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let ret_reg = u16::from_le_bytes([b[12], b[13]]);
+        if VALIDATE {
+            bad_handler_order |= try_start > try_end;
+            max_try_end = max_try_end.max(try_end as i64);
+            max_handler_pc = max_handler_pc.max(handler_pc as i64);
+            max_handler_reg = max_handler_reg.max(ret_reg as i32);
+        }
+        ReturnHandler {
+            try_start,
+            try_end,
+            handler_pc,
+            ret_reg,
+        }
     })?;
 
     let code_len = cur.read_u32()? as usize;
+    if VALIDATE
+        && (bad_handler_order
+            || max_try_end > code_len as i64
+            || max_handler_pc >= code_len as i64
+            || max_handler_reg >= num_regs as i32)
+    {
+        return Err(DecodeErr::Invalid("exception handler out of range"));
+    }
+
     Ok((
         captured_params,
         upvalues,
@@ -1012,6 +1296,102 @@ macro_rules! dispatch_op_shape {
             _ => $invalid,
         }
     };
+}
+
+/// Dispatches an `.sjec` wire opcode (`u8`) to a fused decode-and-validate handler.
+///
+/// Groups all assigned opcodes by `(wire_shape, validation_kind)` using explicit integer literals
+/// so rustc lowers the dispatch into a single dense 256-entry jump table while keeping each arm's
+/// byte length a compile-time constant and validating operands straight from the decoded registers.
+macro_rules! dispatch_op_decode_validate {
+    (
+        $op:expr,
+        empty => $empty:expr,
+        u16_reg => $u16_reg:expr,
+        u16_cell => $u16_cell:expr,
+        u32_pc => $u32_pc:expr,
+        u32_str => $u32_str:expr,
+        u16x2_reg2 => $u16x2_reg2:expr,
+        u16x2_reg1 => $u16x2_reg1:expr,
+        u16x2_reg_upval => $u16x2_reg_upval:expr,
+        u16x2_upval_reg => $u16x2_upval_reg:expr,
+        u16x2_reg_cell => $u16x2_reg_cell:expr,
+        u16x2_cell_reg => $u16x2_cell_reg:expr,
+        u16x3_reg3 => $u16x3_reg3:expr,
+        u16x3_reg2 => $u16x3_reg2:expr,
+        u16x3_reg_regs => $u16x3_reg_regs:expr,
+        u16x3_reg_args => $u16x3_reg_args:expr,
+        u16x3_reg2_optreg => $u16x3_reg2_optreg:expr,
+        u32_u16_str_reg => $u32_u16_str_reg:expr,
+        u16_u32_reg_const => $u16_u32_reg_const:expr,
+        u16_u32_reg1 => $u16_u32_reg1:expr,
+        u16_u32_reg_str => $u16_u32_reg_str:expr,
+        u16_u32_reg_pc => $u16_u32_reg_pc:expr,
+        u16_u32_reg_proto => $u16_u32_reg_proto:expr,
+        u16_u32_reg_site => $u16_u32_reg_site:expr,
+        u16x2_u32_reg2_pc => $u16x2_u32_reg2_pc:expr,
+        u16x2_u32_reg1_imm_pc => $u16x2_u32_reg1_imm_pc:expr,
+        u16x2_u32_reg2_str => $u16x2_u32_reg2_str:expr,
+        u16x4_reg2_args => $u16x4_reg2_args:expr,
+        u16x4_reg4 => $u16x4_reg4:expr,
+        u16x4_reg3 => $u16x4_reg3:expr,
+        u16x4_super_call_from => $u16x4_super_call_from:expr,
+        u16_u32_u16_reg_str_reg => $u16_u32_u16_reg_str_reg:expr,
+        u16_u32_u16x2_call_known => $u16_u32_u16x2_call_known:expr,
+        u16_u32_u16x2_resolve_with => $u16_u32_u16x2_resolve_with:expr,
+        get_prop => $get_prop:expr,
+        set_prop => $set_prop:expr,
+        call_method => $call_method:expr,
+        rare => $rare:expr,
+        invalid => $invalid:expr $(,)?
+    ) => {{
+        #[allow(clippy::manual_range_patterns)]
+        match $op {
+            73 | 120 => $empty,
+            2 | 3 | 4 | 5 | 6 | 30 | 31 | 71 | 72 | 78 | 79 | 80 | 91 | 100 | 106 | 108 | 113
+            | 190 | 192 | 233 => $u16_reg,
+            77 => $u16_cell,
+            45 => $u32_pc,
+            96 | 180 | 195 => $u32_str,
+            7 | 22 | 23 | 32 | 33 | 34 | 55 | 56 | 57 | 63 | 64 | 75 | 81 | 82 | 83 | 86 | 101
+            | 102 | 112 | 121 | 200 => $u16x2_reg2,
+            53 => $u16x2_reg1,
+            10 => $u16x2_reg_upval,
+            11 => $u16x2_upval_reg,
+            12 => $u16x2_reg_cell,
+            13 => $u16x2_cell_reg,
+            14 | 16 | 18 | 19 | 20 | 21 | 24 | 25 | 26 | 27 | 28 | 29 | 35 | 36 | 37 | 38 | 39
+            | 40 | 41 | 42 | 43 | 44 | 60 | 61 | 62 | 99 | 111 | 115 | 118 | 193 | 250 => {
+                $u16x3_reg3
+            }
+            15 | 17 | 116 => $u16x3_reg2,
+            54 => $u16x3_reg_regs,
+            84 => $u16x3_reg_args,
+            105 | 210 | 211 => $u16x3_reg2_optreg,
+            9 | 107 | 182 => $u32_u16_str_reg,
+            0 => $u16_u32_reg_const,
+            1 => $u16_u32_reg1,
+            8 | 76 | 85 | 181 | 191 => $u16_u32_reg_str,
+            46 | 47 | 48 | 49 => $u16_u32_reg_pc,
+            65 => $u16_u32_reg_proto,
+            114 => $u16_u32_reg_site,
+            50 | 51 => $u16x2_u32_reg2_pc,
+            52 => $u16x2_u32_reg1_imm_pc,
+            92 => $u16x2_u32_reg2_str,
+            66 | 70 => $u16x4_reg2_args,
+            69 | 230 => $u16x4_reg4,
+            117 | 194 | 231 | 232 => $u16x4_reg3,
+            220 => $u16x4_super_call_from,
+            93 | 110 => $u16_u32_u16_reg_str_reg,
+            68 => $u16_u32_u16x2_call_known,
+            94 => $u16_u32_u16x2_resolve_with,
+            58 => $get_prop,
+            59 => $set_prop,
+            67 => $call_method,
+            74 | 87 | 88 | 89 | 90 | 95 | 97 | 98 | 103 | 104 | 109 | 119 | 122 | 240 => $rare,
+            _ => $invalid,
+        }
+    }};
 }
 
 /// Dispatches an `.sjec` wire opcode (`u8`) to a little-endian decode shape handler.
@@ -1137,6 +1517,48 @@ const _: () = {
     while op < 256 {
         let assigned = op < OPCODE_COUNT || is_high_opcode(op);
         assert!((shape_of_op(op as u8) as u8 != InstrShape::Invalid as u8) == assigned);
+        let validated_shape = dispatch_op_decode_validate!(
+            op as u8,
+            empty => InstrShape::Empty,
+            u16_reg => InstrShape::U16,
+            u16_cell => InstrShape::U16,
+            u32_pc => InstrShape::U32,
+            u32_str => InstrShape::U32,
+            u16x2_reg2 => InstrShape::U16x2,
+            u16x2_reg1 => InstrShape::U16x2,
+            u16x2_reg_upval => InstrShape::U16x2,
+            u16x2_upval_reg => InstrShape::U16x2,
+            u16x2_reg_cell => InstrShape::U16x2,
+            u16x2_cell_reg => InstrShape::U16x2,
+            u16x3_reg3 => InstrShape::U16x3,
+            u16x3_reg2 => InstrShape::U16x3,
+            u16x3_reg_regs => InstrShape::U16x3,
+            u16x3_reg_args => InstrShape::U16x3,
+            u16x3_reg2_optreg => InstrShape::U16x3,
+            u32_u16_str_reg => InstrShape::U32U16,
+            u16_u32_reg_const => InstrShape::U16U32,
+            u16_u32_reg1 => InstrShape::U16U32,
+            u16_u32_reg_str => InstrShape::U16U32,
+            u16_u32_reg_pc => InstrShape::U16U32,
+            u16_u32_reg_proto => InstrShape::U16U32,
+            u16_u32_reg_site => InstrShape::U16U32,
+            u16x2_u32_reg2_pc => InstrShape::U16x2U32,
+            u16x2_u32_reg1_imm_pc => InstrShape::U16x2U32,
+            u16x2_u32_reg2_str => InstrShape::U16x2U32,
+            u16x4_reg2_args => InstrShape::U16x4,
+            u16x4_reg4 => InstrShape::U16x4,
+            u16x4_reg3 => InstrShape::U16x4,
+            u16x4_super_call_from => InstrShape::U16x4,
+            u16_u32_u16_reg_str_reg => InstrShape::U16U32U16,
+            u16_u32_u16x2_call_known => InstrShape::U16U32U16x2,
+            u16_u32_u16x2_resolve_with => InstrShape::U16U32U16x2,
+            get_prop => InstrShape::GetProp,
+            set_prop => InstrShape::SetProp,
+            call_method => InstrShape::CallMethod,
+            rare => InstrShape::Rare,
+            invalid => InstrShape::Invalid,
+        );
+        assert!(validated_shape as u8 == shape_of_op(op as u8) as u8);
         op += 1;
     }
 
@@ -2450,19 +2872,24 @@ unsafe fn encode_rare_instr(dst: *mut u8, instr: &Instr) -> usize {
 }
 
 /// Decodes one constant value from `buf` directly into `dst`, returning the encoded byte length
-/// (`1..=MAX_CONST_BYTES`) or `0` if `buf[0]` is an unknown constant tag.
+/// (`1..=MAX_CONST_BYTES`) or an error for an unknown tag or invalid string/BigInt/UTF-16 literal.
 ///
 /// # Safety
 /// `dst` must be valid for writes.
 #[inline(always)]
-unsafe fn decode_const_into(buf: &[u8; MAX_CONST_BYTES], dst: *mut ConstValue) -> usize {
+unsafe fn decode_const_into<const VALIDATE: bool>(
+    buf: &[u8; MAX_CONST_BYTES],
+    dst: *mut ConstValue,
+    strings: &[String],
+    max_const_str: &mut i64,
+) -> Result<usize, DecodeErr> {
     macro_rules! emit {
         ($val:expr, $len:expr $(,)?) => {{
             // SAFETY: Caller guarantees `dst` is valid for writes.
             unsafe {
                 dst.write($val);
             }
-            $len
+            Ok($len)
         }};
     }
 
@@ -2477,45 +2904,67 @@ unsafe fn decode_const_into(buf: &[u8; MAX_CONST_BYTES], dst: *mut ConstValue) -
             ])),
             9
         ),
-        2 => emit!(
-            ConstValue::Str(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
-            5
-        ),
+        2 => {
+            let idx = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+            if VALIDATE {
+                *max_const_str = (*max_const_str).max(idx as i64);
+            }
+            emit!(ConstValue::Str(idx), 5)
+        }
         3 => emit!(ConstValue::Bool(buf[1] != 0), 2),
         4 => emit!(ConstValue::Null, 1),
         5 => emit!(ConstValue::Undefined, 1),
-        6 => emit!(
-            ConstValue::BigInt(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
-            5
-        ),
-        7 => emit!(
-            ConstValue::Utf16(u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]])),
-            5
-        ),
-        _ => 0,
+        6 => {
+            let idx = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+            if VALIDATE && !is_valid_bigint_const(strings, idx) {
+                return Err(DecodeErr::Invalid("invalid BigInt constant"));
+            }
+            emit!(ConstValue::BigInt(idx), 5)
+        }
+        7 => {
+            let idx = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+            if !is_valid_utf16_const(strings, idx) {
+                return Err(DecodeErr::InvalidUtf16Literal);
+            }
+            emit!(ConstValue::Utf16(idx), 5)
+        }
+        tag => {
+            cold_path();
+            Err(DecodeErr::UnknownConstTag(tag))
+        }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn decode_const_tail(cur: &mut Reader<'_>) -> Result<ConstValue, DecodeErr> {
+fn decode_const_tail<const VALIDATE: bool>(
+    cur: &mut Reader<'_>,
+    strings: &[String],
+    max_const_str: &mut i64,
+) -> Result<ConstValue, DecodeErr> {
     let rem = cur.rest.len();
     if rem == 0 {
         return Err(DecodeErr::Eof);
     }
     let mut tmp = [0u8; MAX_CONST_BYTES];
     tmp[..rem].copy_from_slice(cur.rest);
-    let mut slot = MaybeUninit::<ConstValue>::uninit();
-    // SAFETY: `slot` is valid for writes.
-    let len = unsafe { decode_const_into(&tmp, slot.as_mut_ptr()) };
-    if len == 0 {
-        return Err(DecodeErr::UnknownConstTag(tmp[0]));
-    }
+    let len = match tmp[0] {
+        0 | 2 | 6 | 7 => 5,
+        1 => 9,
+        3 => 2,
+        4 | 5 => 1,
+        tag => return Err(DecodeErr::UnknownConstTag(tag)),
+    };
     let Some(tail) = cur.rest.get(len..) else {
         return Err(DecodeErr::Eof);
     };
+    let mut slot = MaybeUninit::<ConstValue>::uninit();
+    // SAFETY: `slot` is valid for writes.
+    let decoded_len =
+        unsafe { decode_const_into::<VALIDATE>(&tmp, slot.as_mut_ptr(), strings, max_const_str)? };
+    debug_assert_eq!(decoded_len, len);
     cur.rest = tail;
-    // SAFETY: `len != 0` guarantees `decode_const_into` initialized `slot`.
+    // SAFETY: `decode_const_into` initialized `slot` on `Ok`.
     Ok(unsafe { slot.assume_init() })
 }
 
@@ -2605,10 +3054,11 @@ unsafe fn write_instr_u128(out: *mut u8, off: usize, v: u128) {
 
 #[cold]
 #[inline(never)]
-unsafe fn decode_rare_instr_into(
+unsafe fn decode_rare_instr_into<const VALIDATE: bool>(
     op: u8,
     buf: &[u8; MAX_INSTR_BYTES],
     dst: *mut Instr,
+    bounds: &mut RareBounds,
 ) -> NonZeroUsize {
     macro_rules! nz {
         ($n:expr) => {
@@ -2617,128 +3067,245 @@ unsafe fn decode_rare_instr_into(
     }
 
     let (instr, len) = match op {
-        74 => (
-            Instr::DefineAccessor {
-                obj: read_u16_at(buf, 1),
-                key: read_u16_at(buf, 3),
-                func: read_u16_at(buf, 5),
-                is_setter: buf[7] != 0,
-            },
-            nz!(8),
-        ),
-        87 => (
-            Instr::DefinePrivate {
-                obj: read_u16_at(buf, 1),
-                brand: read_u16_at(buf, 3),
-                slot_id: read_u32_at(buf, 5),
-                val: read_u16_at(buf, 9),
-                kind: buf[11],
-            },
-            nz!(12),
-        ),
-        88 => (
-            Instr::GetPrivate {
-                dst: read_u16_at(buf, 1),
-                obj: read_u16_at(buf, 3),
-                brand: read_u16_at(buf, 5),
-                slot_id: read_u32_at(buf, 7),
-            },
-            nz!(11),
-        ),
-        89 => (
-            Instr::SetPrivate {
-                obj: read_u16_at(buf, 1),
-                brand: read_u16_at(buf, 3),
-                slot_id: read_u32_at(buf, 5),
-                val: read_u16_at(buf, 9),
-            },
-            nz!(11),
-        ),
-        90 => (
-            Instr::HasPrivate {
-                dst: read_u16_at(buf, 1),
-                obj: read_u16_at(buf, 3),
-                brand: read_u16_at(buf, 5),
-                slot_id: read_u32_at(buf, 7),
-            },
-            nz!(11),
-        ),
-        95 => (
-            Instr::Dispose {
-                reg: read_u16_at(buf, 1),
-                is_async: buf[3] != 0,
-            },
-            nz!(4),
-        ),
-        97 => (
-            Instr::CallWithThis {
-                dst: read_u16_at(buf, 1),
-                callee: read_u16_at(buf, 3),
-                this_reg: read_u16_at(buf, 5),
-                args_start: read_u16_at(buf, 7),
-                argc: read_u16_at(buf, 9),
-            },
-            nz!(11),
-        ),
-        119 => (
-            Instr::DirectEval {
-                dst: read_u16_at(buf, 1),
-                callee: read_u16_at(buf, 3),
-                args_start: read_u16_at(buf, 5),
-                argc: read_u16_at(buf, 7),
-                ctx: read_u32_at(buf, 9),
-            },
-            nz!(13),
-        ),
-        98 => (
-            Instr::GetIterator {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-                is_async: buf[5] != 0,
-            },
-            nz!(6),
-        ),
-        122 => (
-            Instr::AddDisposable {
-                dst: read_u16_at(buf, 1),
-                src: read_u16_at(buf, 3),
-                is_async: buf[5] != 0,
-            },
-            nz!(6),
-        ),
-        103 => (
-            Instr::NewRegExp {
-                dst: read_u16_at(buf, 1),
-                pattern: read_u32_at(buf, 3),
-                flags: read_u32_at(buf, 7),
-            },
-            nz!(11),
-        ),
-        240 => (
-            Instr::NewRegExpUtf16 {
-                dst: read_u16_at(buf, 1),
-                pattern: read_u32_at(buf, 3),
-                flags: read_u32_at(buf, 7),
-            },
-            nz!(11),
-        ),
-        104 => (
-            Instr::ImportModule {
-                dst: read_u16_at(buf, 1),
-                spec: read_u32_at(buf, 3),
-                is_json: buf[7] & IMPORT_JSON_BIT != 0,
-                is_defer: buf[7] & IMPORT_DEFER_BIT != 0,
-            },
-            nz!(8),
-        ),
-        109 => (
-            Instr::ReexportBinding {
-                name: read_u32_at(buf, 1),
-                ns: read_u16_at(buf, 5),
-                src_name: read_u32_at(buf, 7),
-            },
-            nz!(11),
-        ),
+        74 => {
+            let obj = read_u16_at(buf, 1);
+            let key = read_u16_at(buf, 3);
+            let func = read_u16_at(buf, 5);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(obj.max(key).max(func) as i32);
+            }
+            (
+                Instr::DefineAccessor {
+                    obj,
+                    key,
+                    func,
+                    is_setter: buf[7] != 0,
+                },
+                nz!(8),
+            )
+        }
+        87 => {
+            let obj = read_u16_at(buf, 1);
+            let brand = read_u16_at(buf, 3);
+            let val = read_u16_at(buf, 9);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(obj.max(brand).max(val) as i32);
+            }
+            (
+                Instr::DefinePrivate {
+                    obj,
+                    brand,
+                    slot_id: read_u32_at(buf, 5),
+                    val,
+                    kind: buf[11],
+                },
+                nz!(12),
+            )
+        }
+        88 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let obj = read_u16_at(buf, 3);
+            let brand = read_u16_at(buf, 5);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg_dst.max(obj).max(brand) as i32);
+            }
+            (
+                Instr::GetPrivate {
+                    dst: reg_dst,
+                    obj,
+                    brand,
+                    slot_id: read_u32_at(buf, 7),
+                },
+                nz!(11),
+            )
+        }
+        89 => {
+            let obj = read_u16_at(buf, 1);
+            let brand = read_u16_at(buf, 3);
+            let val = read_u16_at(buf, 9);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(obj.max(brand).max(val) as i32);
+            }
+            (
+                Instr::SetPrivate {
+                    obj,
+                    brand,
+                    slot_id: read_u32_at(buf, 5),
+                    val,
+                },
+                nz!(11),
+            )
+        }
+        90 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let obj = read_u16_at(buf, 3);
+            let brand = read_u16_at(buf, 5);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg_dst.max(obj).max(brand) as i32);
+            }
+            (
+                Instr::HasPrivate {
+                    dst: reg_dst,
+                    obj,
+                    brand,
+                    slot_id: read_u32_at(buf, 7),
+                },
+                nz!(11),
+            )
+        }
+        95 => {
+            let reg = read_u16_at(buf, 1);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg as i32);
+            }
+            (
+                Instr::Dispose {
+                    reg,
+                    is_async: buf[3] != 0,
+                },
+                nz!(4),
+            )
+        }
+        97 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let callee = read_u16_at(buf, 3);
+            let this_reg = read_u16_at(buf, 5);
+            let args_start = read_u16_at(buf, 7);
+            let argc = read_u16_at(buf, 9);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(
+                    (reg_dst.max(callee).max(this_reg) as i32).max(args_max_reg(args_start, argc)),
+                );
+            }
+            (
+                Instr::CallWithThis {
+                    dst: reg_dst,
+                    callee,
+                    this_reg,
+                    args_start,
+                    argc,
+                },
+                nz!(11),
+            )
+        }
+        119 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let callee = read_u16_at(buf, 3);
+            let args_start = read_u16_at(buf, 5);
+            let argc = read_u16_at(buf, 7);
+            let ctx = read_u32_at(buf, 9);
+            if VALIDATE {
+                bounds.max_reg = bounds
+                    .max_reg
+                    .max((reg_dst.max(callee) as i32).max(args_max_reg(args_start, argc)));
+                bounds.max_str = bounds.max_str.max(ctx as i64);
+            }
+            (
+                Instr::DirectEval {
+                    dst: reg_dst,
+                    callee,
+                    args_start,
+                    argc,
+                    ctx,
+                },
+                nz!(13),
+            )
+        }
+        98 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let src = read_u16_at(buf, 3);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg_dst.max(src) as i32);
+            }
+            (
+                Instr::GetIterator {
+                    dst: reg_dst,
+                    src,
+                    is_async: buf[5] != 0,
+                },
+                nz!(6),
+            )
+        }
+        122 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let src = read_u16_at(buf, 3);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg_dst.max(src) as i32);
+            }
+            (
+                Instr::AddDisposable {
+                    dst: reg_dst,
+                    src,
+                    is_async: buf[5] != 0,
+                },
+                nz!(6),
+            )
+        }
+        103 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let pattern = read_u32_at(buf, 3);
+            let flags = read_u32_at(buf, 7);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg_dst as i32);
+                bounds.max_str = bounds.max_str.max(pattern.max(flags) as i64);
+            }
+            (
+                Instr::NewRegExp {
+                    dst: reg_dst,
+                    pattern,
+                    flags,
+                },
+                nz!(11),
+            )
+        }
+        240 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let pattern = read_u32_at(buf, 3);
+            let flags = read_u32_at(buf, 7);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg_dst as i32);
+                bounds.max_const = bounds.max_const.max(pattern as i64);
+                bounds.max_str = bounds.max_str.max(flags as i64);
+            }
+            (
+                Instr::NewRegExpUtf16 {
+                    dst: reg_dst,
+                    pattern,
+                    flags,
+                },
+                nz!(11),
+            )
+        }
+        104 => {
+            let reg_dst = read_u16_at(buf, 1);
+            let spec = read_u32_at(buf, 3);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(reg_dst as i32);
+                bounds.max_str = bounds.max_str.max(spec as i64);
+            }
+            (
+                Instr::ImportModule {
+                    dst: reg_dst,
+                    spec,
+                    is_json: buf[7] & IMPORT_JSON_BIT != 0,
+                    is_defer: buf[7] & IMPORT_DEFER_BIT != 0,
+                },
+                nz!(8),
+            )
+        }
+        109 => {
+            let name = read_u32_at(buf, 1);
+            let ns = read_u16_at(buf, 5);
+            let src_name = read_u32_at(buf, 7);
+            if VALIDATE {
+                bounds.max_reg = bounds.max_reg.max(ns as i32);
+                bounds.max_str = bounds.max_str.max(name as i64);
+                if src_name != MODULE_NAME_ALL && src_name != MODULE_NAME_DEFERRED {
+                    bounds.max_str = bounds.max_str.max(src_name as i64);
+                }
+            }
+            (Instr::ReexportBinding { name, ns, src_name }, nz!(11))
+        }
         _ => unreachable!("non-rare opcode dispatched to decode_rare_instr_into"),
     };
     // SAFETY: Caller guarantees `dst` is valid for writes.
@@ -2844,7 +3411,8 @@ macro_rules! decode_instr_step {
             rare => {
                 $check_wide;
                 let buf = &*p.cast::<[u8; MAX_INSTR_BYTES]>();
-                decode_rare_instr_into(op, buf, dst).get()
+                let mut rare_bounds = RareBounds::new();
+                decode_rare_instr_into::<false>(op, buf, dst, &mut rare_bounds).get()
             },
             invalid => {
                 let $invalid_op = op;
@@ -3008,7 +3576,830 @@ macro_rules! decode_instr_step {
             rare => {
                 $check_wide;
                 let buf = &*p.cast::<[u8; MAX_INSTR_BYTES]>();
-                decode_rare_instr_into(op, buf, dst).get()
+                let mut rare_bounds = RareBounds::new();
+                decode_rare_instr_into::<false>(op, buf, dst, &mut rare_bounds).get()
+            },
+            invalid => {
+                let $invalid_op = op;
+                $on_invalid
+            },
+        )
+    }};
+}
+
+/// Decodes and validates one instruction at `p` into `dst`, updating the running operand bounds
+/// directly from the decoded registers and evaluating to its wire length (`1..=17`).
+#[cfg(target_endian = "little")]
+macro_rules! decode_instr_validate_step {
+    (
+        $p:expr,
+        $dst:expr,
+        fn_idx => $fn_idx:expr,
+        deferred => $deferred:expr,
+        max_reg => $max_reg:expr,
+        max_cell => $max_cell:expr,
+        max_upval => $max_upval:expr,
+        max_str => $max_str:expr,
+        max_pc => $max_pc:expr,
+        max_const => $max_const:expr,
+        max_ic => $max_ic:expr,
+        max_proto => $max_proto:expr,
+        max_site => $max_site:expr,
+        check_wide => $check_wide:expr,
+        on_invalid => |$invalid_op:ident| $on_invalid:expr $(,)?
+    ) => {{
+        let p: *const u8 = $p;
+        let dst: *mut Instr = $dst;
+        let op = *p;
+        let out = dst.cast::<u8>();
+        dispatch_op_decode_validate!(
+            op,
+            empty => {
+                write_instr_tag(out, op);
+                1usize
+            },
+            u16_reg => {
+                let a = read_u16_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
+                $max_reg = $max_reg.max(a as i32);
+                3usize
+            },
+            u16_cell => {
+                let a = read_u16_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
+                $max_cell = $max_cell.max(a as i32);
+                3usize
+            },
+            u32_pc => {
+                let a = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
+                $max_pc = $max_pc.max(a as i64);
+                5usize
+            },
+            u32_str => {
+                let a = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
+                $max_str = $max_str.max(a as i64);
+                5usize
+            },
+            u16x2_reg2 => {
+                let ab = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((ab as u64) << 32));
+                let a = ab as u16;
+                let b = (ab >> 16) as u16;
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                5usize
+            },
+            u16x2_reg1 => {
+                let ab = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((ab as u64) << 32));
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                5usize
+            },
+            u16x2_reg_upval => {
+                let ab = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((ab as u64) << 32));
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                $max_upval = $max_upval.max(((ab >> 16) as u16) as i32);
+                5usize
+            },
+            u16x2_upval_reg => {
+                let ab = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((ab as u64) << 32));
+                $max_upval = $max_upval.max((ab as u16) as i32);
+                $max_reg = $max_reg.max(((ab >> 16) as u16) as i32);
+                5usize
+            },
+            u16x2_reg_cell => {
+                let ab = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((ab as u64) << 32));
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                $max_cell = $max_cell.max(((ab >> 16) as u16) as i32);
+                5usize
+            },
+            u16x2_cell_reg => {
+                let ab = read_u32_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | ((ab as u64) << 32));
+                $max_cell = $max_cell.max((ab as u16) as i32);
+                $max_reg = $max_reg.max(((ab >> 16) as u16) as i32);
+                5usize
+            },
+            u16x3_reg3 => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                $max_reg = $max_reg.max(a.max(b).max(c) as i32);
+                7usize
+            },
+            u16x3_reg2 => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                7usize
+            },
+            u16x3_reg_regs => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                $max_reg = $max_reg.max((a as i32).max(regs_max_reg(b, c)));
+                7usize
+            },
+            u16x3_reg_args => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                $max_reg = $max_reg.max((a as i32).max(args_max_reg(b, c)));
+                7usize
+            },
+            u16x3_reg2_optreg => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                $max_reg = $max_reg.max((a.max(b) as i32).max(opt_reg_max(c)));
+                7usize
+            },
+            u32_u16_str_reg => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u32;
+                let b = (payload >> 32) as u16;
+                $max_str = $max_str.max(a as i64);
+                $max_reg = $max_reg.max(b as i32);
+                7usize
+            },
+            u16_u32_reg_const => {
+                let ab = read_u64_ptr(p, 1);
+                let b = (ab >> 16) as u32;
+                write_instr_u64(out, 0, (op as u64) | (ab << 32));
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                $max_const = $max_const.max(b as i64);
+                7usize
+            },
+            u16_u32_reg1 => {
+                let ab = read_u64_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | (ab << 32));
+                write_instr_u32(out, 8, (ab >> 16) as u32);
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                7usize
+            },
+            u16_u32_reg_str => {
+                let ab = read_u64_ptr(p, 1);
+                let b = (ab >> 16) as u32;
+                write_instr_u64(out, 0, (op as u64) | (ab << 32));
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                $max_str = $max_str.max(b as i64);
+                7usize
+            },
+            u16_u32_reg_pc => {
+                let ab = read_u64_ptr(p, 1);
+                let b = (ab >> 16) as u32;
+                write_instr_u64(out, 0, (op as u64) | (ab << 32));
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                $max_pc = $max_pc.max(b as i64);
+                7usize
+            },
+            u16_u32_reg_proto => {
+                let ab = read_u64_ptr(p, 1);
+                let b = (ab >> 16) as u32;
+                write_instr_u64(out, 0, (op as u64) | (ab << 32));
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                $max_proto = $max_proto.max(b as i64);
+                $deferred.push($fn_idx, b);
+                7usize
+            },
+            u16_u32_reg_site => {
+                let ab = read_u64_ptr(p, 1);
+                let b = (ab >> 16) as u32;
+                write_instr_u64(out, 0, (op as u64) | (ab << 32));
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max((ab as u16) as i32);
+                $max_site = $max_site.max(b as i64);
+                7usize
+            },
+            u16x2_u32_reg2_pc => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u32;
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                $max_pc = $max_pc.max(c as i64);
+                9usize
+            },
+            u16x2_u32_reg1_imm_pc => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let c = (payload >> 32) as u32;
+                $max_reg = $max_reg.max(a as i32);
+                $max_pc = $max_pc.max(c as i64);
+                9usize
+            },
+            u16x2_u32_reg2_str => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u32;
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                $max_str = $max_str.max(c as i64);
+                9usize
+            },
+            u16x4_reg2_args => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                let d = (payload >> 48) as u16;
+                $max_reg = $max_reg.max((a.max(b) as i32).max(args_max_reg(c, d)));
+                9usize
+            },
+            u16x4_reg4 => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                let d = (payload >> 48) as u16;
+                $max_reg = $max_reg.max(a.max(b).max(c.max(d)) as i32);
+                9usize
+            },
+            u16x4_reg3 => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                $max_reg = $max_reg.max(a.max(b).max(c) as i32);
+                9usize
+            },
+            u16x4_super_call_from => {
+                let payload = read_u64_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u64(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u16;
+                let d = (payload >> 48) as u16;
+                $max_reg = $max_reg.max((a as i32).max(b as i32 + 1).max(args_max_reg(c, d)));
+                9usize
+            },
+            u16_u32_u16_reg_str_reg => {
+                let abc = read_u64_ptr(p, 1);
+                write_instr_u64(out, 0, (op as u64) | (abc << 32));
+                write_instr_u64(out, 8, abc >> 16);
+                let a = abc as u16;
+                let b = (abc >> 16) as u32;
+                let c = (abc >> 48) as u16;
+                $max_reg = $max_reg.max(a.max(c) as i32);
+                $max_str = $max_str.max(b as i64);
+                9usize
+            },
+            u16_u32_u16x2_call_known => {
+                let a = read_u16_ptr(p, 1);
+                let bcd = read_u64_ptr(p, 3);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
+                write_instr_u64(out, 8, bcd);
+                let b = bcd as u32;
+                let c = (bcd >> 32) as u16;
+                let d = (bcd >> 48) as u16;
+                $max_reg = $max_reg.max((a as i32).max(args_max_reg(c, d)));
+                $max_proto = $max_proto.max(b as i64);
+                $deferred.push($fn_idx, b);
+                11usize
+            },
+            u16_u32_u16x2_resolve_with => {
+                let a = read_u16_ptr(p, 1);
+                let bcd = read_u64_ptr(p, 3);
+                write_instr_u64(out, 0, (op as u64) | ((a as u64) << 32));
+                write_instr_u64(out, 8, bcd);
+                let b = bcd as u32;
+                let c = (bcd >> 32) as u16;
+                let d = (bcd >> 48) as u16;
+                $max_reg = $max_reg.max((a as i32).max(regs_max_reg(c, d)));
+                $max_str = $max_str.max(b as i64);
+                11usize
+            },
+            get_prop => {
+                $check_wide;
+                let payload = read_u128_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u128(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u32;
+                let d = (payload >> 64) as u32;
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                $max_str = $max_str.max(c as i64);
+                $max_ic = $max_ic.max(d as i64);
+                13usize
+            },
+            set_prop => {
+                $check_wide;
+                let okv = read_u64_ptr(p, 1);
+                let ic = read_u32_ptr(p, 9);
+                write_instr_u64(out, 0, (op as u64) | (okv << 32));
+                write_instr_u64(out, 8, okv >> 16);
+                write_instr_u32(out, 16, ic);
+                let a = okv as u16;
+                let b = (okv >> 16) as u32;
+                let c = (okv >> 48) as u16;
+                $max_reg = $max_reg.max(a.max(c) as i32);
+                $max_str = $max_str.max(b as i64);
+                $max_ic = $max_ic.max(ic as i64);
+                13usize
+            },
+            call_method => {
+                $check_wide;
+                let payload = read_u128_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u128(out, 4, payload);
+                let a = payload as u16;
+                let b = (payload >> 16) as u16;
+                let c = (payload >> 32) as u32;
+                let d = (payload >> 64) as u16;
+                let e = (payload >> 80) as u16;
+                let f = (payload >> 96) as u32;
+                $max_reg = $max_reg.max((a.max(b) as i32).max(args_max_reg(d, e)));
+                $max_str = $max_str.max(c as i64);
+                $max_ic = $max_ic.max(f as i64);
+                17usize
+            },
+            rare => {
+                $check_wide;
+                let buf = &*p.cast::<[u8; MAX_INSTR_BYTES]>();
+                let mut rare_bounds = RareBounds::new();
+                let len = decode_rare_instr_into::<true>(op, buf, dst, &mut rare_bounds).get();
+                $max_reg = $max_reg.max(rare_bounds.max_reg);
+                $max_str = $max_str.max(rare_bounds.max_str);
+                $max_const = $max_const.max(rare_bounds.max_const);
+                len
+            },
+            invalid => {
+                let $invalid_op = op;
+                $on_invalid
+            },
+        )
+    }};
+}
+
+#[cfg(not(target_endian = "little"))]
+macro_rules! decode_instr_validate_step {
+    (
+        $p:expr,
+        $dst:expr,
+        fn_idx => $fn_idx:expr,
+        deferred => $deferred:expr,
+        max_reg => $max_reg:expr,
+        max_cell => $max_cell:expr,
+        max_upval => $max_upval:expr,
+        max_str => $max_str:expr,
+        max_pc => $max_pc:expr,
+        max_const => $max_const:expr,
+        max_ic => $max_ic:expr,
+        max_proto => $max_proto:expr,
+        max_site => $max_site:expr,
+        check_wide => $check_wide:expr,
+        on_invalid => |$invalid_op:ident| $on_invalid:expr $(,)?
+    ) => {{
+        let p: *const u8 = $p;
+        let dst: *mut Instr = $dst;
+        let op = *p;
+        let out = dst.cast::<u8>();
+        dispatch_op_decode_validate!(
+            op,
+            empty => {
+                write_instr_tag(out, op);
+                1usize
+            },
+            u16_reg => {
+                let a = read_u16_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                $max_reg = $max_reg.max(a as i32);
+                3usize
+            },
+            u16_cell => {
+                let a = read_u16_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                $max_cell = $max_cell.max(a as i32);
+                3usize
+            },
+            u32_pc => {
+                let a = read_u32_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a);
+                $max_pc = $max_pc.max(a as i64);
+                5usize
+            },
+            u32_str => {
+                let a = read_u32_ptr(p, 1);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a);
+                $max_str = $max_str.max(a as i64);
+                5usize
+            },
+            u16x2_reg2 => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                5usize
+            },
+            u16x2_reg1 => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                $max_reg = $max_reg.max(a as i32);
+                5usize
+            },
+            u16x2_reg_upval => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                $max_reg = $max_reg.max(a as i32);
+                $max_upval = $max_upval.max(b as i32);
+                5usize
+            },
+            u16x2_upval_reg => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                $max_upval = $max_upval.max(a as i32);
+                $max_reg = $max_reg.max(b as i32);
+                5usize
+            },
+            u16x2_reg_cell => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                $max_reg = $max_reg.max(a as i32);
+                $max_cell = $max_cell.max(b as i32);
+                5usize
+            },
+            u16x2_cell_reg => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                $max_cell = $max_cell.max(a as i32);
+                $max_reg = $max_reg.max(b as i32);
+                5usize
+            },
+            u16x3_reg3 => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                $max_reg = $max_reg.max(a.max(b).max(c) as i32);
+                7usize
+            },
+            u16x3_reg2 => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                7usize
+            },
+            u16x3_reg_regs => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                $max_reg = $max_reg.max((a as i32).max(regs_max_reg(b, c)));
+                7usize
+            },
+            u16x3_reg_args => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                $max_reg = $max_reg.max((a as i32).max(args_max_reg(b, c)));
+                7usize
+            },
+            u16x3_reg2_optreg => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                $max_reg = $max_reg.max((a.max(b) as i32).max(opt_reg_max(c)));
+                7usize
+            },
+            u32_u16_str_reg => {
+                let a = read_u32_ptr(p, 1);
+                let b = read_u16_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u32(out, 4, a);
+                write_instr_u16(out, 8, b);
+                $max_str = $max_str.max(a as i64);
+                $max_reg = $max_reg.max(b as i32);
+                7usize
+            },
+            u16_u32_reg_const => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max(a as i32);
+                $max_const = $max_const.max(b as i64);
+                7usize
+            },
+            u16_u32_reg1 => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max(a as i32);
+                7usize
+            },
+            u16_u32_reg_str => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max(a as i32);
+                $max_str = $max_str.max(b as i64);
+                7usize
+            },
+            u16_u32_reg_pc => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max(a as i32);
+                $max_pc = $max_pc.max(b as i64);
+                7usize
+            },
+            u16_u32_reg_proto => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max(a as i32);
+                $max_proto = $max_proto.max(b as i64);
+                $deferred.push($fn_idx, b);
+                7usize
+            },
+            u16_u32_reg_site => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                $max_reg = $max_reg.max(a as i32);
+                $max_site = $max_site.max(b as i64);
+                7usize
+            },
+            u16x2_u32_reg2_pc => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                $max_pc = $max_pc.max(c as i64);
+                9usize
+            },
+            u16x2_u32_reg1_imm_pc => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                $max_reg = $max_reg.max(a as i32);
+                $max_pc = $max_pc.max(c as i64);
+                9usize
+            },
+            u16x2_u32_reg2_str => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                $max_str = $max_str.max(c as i64);
+                9usize
+            },
+            u16x4_reg2_args => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                let d = read_u16_ptr(p, 7);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                write_instr_u16(out, 10, d);
+                $max_reg = $max_reg.max((a.max(b) as i32).max(args_max_reg(c, d)));
+                9usize
+            },
+            u16x4_reg4 => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                let d = read_u16_ptr(p, 7);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                write_instr_u16(out, 10, d);
+                $max_reg = $max_reg.max(a.max(b).max(c.max(d)) as i32);
+                9usize
+            },
+            u16x4_reg3 => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                let d = read_u16_ptr(p, 7);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                write_instr_u16(out, 10, d);
+                $max_reg = $max_reg.max(a.max(b).max(c) as i32);
+                9usize
+            },
+            u16x4_super_call_from => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u16_ptr(p, 5);
+                let d = read_u16_ptr(p, 7);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u16(out, 8, c);
+                write_instr_u16(out, 10, d);
+                $max_reg = $max_reg.max((a as i32).max(b as i32 + 1).max(args_max_reg(c, d)));
+                9usize
+            },
+            u16_u32_u16_reg_str_reg => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                let c = read_u16_ptr(p, 7);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                write_instr_u16(out, 12, c);
+                $max_reg = $max_reg.max(a.max(c) as i32);
+                $max_str = $max_str.max(b as i64);
+                9usize
+            },
+            u16_u32_u16x2_call_known => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                let c = read_u16_ptr(p, 7);
+                let d = read_u16_ptr(p, 9);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                write_instr_u16(out, 12, c);
+                write_instr_u16(out, 14, d);
+                $max_reg = $max_reg.max((a as i32).max(args_max_reg(c, d)));
+                $max_proto = $max_proto.max(b as i64);
+                $deferred.push($fn_idx, b);
+                11usize
+            },
+            u16_u32_u16x2_resolve_with => {
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                let c = read_u16_ptr(p, 7);
+                let d = read_u16_ptr(p, 9);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                write_instr_u16(out, 12, c);
+                write_instr_u16(out, 14, d);
+                $max_reg = $max_reg.max((a as i32).max(regs_max_reg(c, d)));
+                $max_str = $max_str.max(b as i64);
+                11usize
+            },
+            get_prop => {
+                $check_wide;
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
+                let d = read_u32_ptr(p, 9);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                write_instr_u32(out, 12, d);
+                $max_reg = $max_reg.max(a.max(b) as i32);
+                $max_str = $max_str.max(c as i64);
+                $max_ic = $max_ic.max(d as i64);
+                13usize
+            },
+            set_prop => {
+                $check_wide;
+                let a = read_u16_ptr(p, 1);
+                let b = read_u32_ptr(p, 3);
+                let c = read_u16_ptr(p, 7);
+                let d = read_u32_ptr(p, 9);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u32(out, 8, b);
+                write_instr_u16(out, 12, c);
+                write_instr_u32(out, 16, d);
+                $max_reg = $max_reg.max(a.max(c) as i32);
+                $max_str = $max_str.max(b as i64);
+                $max_ic = $max_ic.max(d as i64);
+                13usize
+            },
+            call_method => {
+                $check_wide;
+                let a = read_u16_ptr(p, 1);
+                let b = read_u16_ptr(p, 3);
+                let c = read_u32_ptr(p, 5);
+                let d = read_u16_ptr(p, 9);
+                let e = read_u16_ptr(p, 11);
+                let f = read_u32_ptr(p, 13);
+                write_instr_tag(out, op);
+                write_instr_u16(out, 4, a);
+                write_instr_u16(out, 6, b);
+                write_instr_u32(out, 8, c);
+                write_instr_u16(out, 12, d);
+                write_instr_u16(out, 14, e);
+                write_instr_u32(out, 16, f);
+                $max_reg = $max_reg.max((a.max(b) as i32).max(args_max_reg(d, e)));
+                $max_str = $max_str.max(c as i64);
+                $max_ic = $max_ic.max(f as i64);
+                17usize
+            },
+            rare => {
+                $check_wide;
+                let buf = &*p.cast::<[u8; MAX_INSTR_BYTES]>();
+                let mut rare_bounds = RareBounds::new();
+                let len = decode_rare_instr_into::<true>(op, buf, dst, &mut rare_bounds).get();
+                $max_reg = $max_reg.max(rare_bounds.max_reg);
+                $max_str = $max_str.max(rare_bounds.max_str);
+                $max_const = $max_const.max(rare_bounds.max_const);
+                len
             },
             invalid => {
                 let $invalid_op = op;
@@ -3024,28 +4415,59 @@ macro_rules! decode_instr_step {
 /// # Safety
 /// `dst` must be valid for writes.
 #[inline(always)]
-unsafe fn decode_instr_into(buf: &[u8; MAX_INSTR_BYTES], dst: *mut Instr) -> Option<NonZeroUsize> {
+unsafe fn decode_instr_into<const VALIDATE: bool>(
+    buf: &[u8; MAX_INSTR_BYTES],
+    dst: *mut Instr,
+    bounds: &mut CodeBounds,
+    fn_idx: u32,
+    deferred: &mut DeferredProtos,
+) -> Option<NonZeroUsize> {
     // SAFETY: `buf` provides `MAX_INSTR_BYTES` readable bytes, `dst` is valid for writes,
     // compile-time assertions verify every opcode's tag and RFC-2195 payload offsets, and every
     // valid arm produces a non-zero length in `1..=MAX_INSTR_BYTES`.
     unsafe {
-        let len = decode_instr_step!(
-            buf.as_ptr(),
-            dst,
-            check_wide => {},
-            on_invalid => |_op| return None,
-        );
+        let len = if VALIDATE {
+            decode_instr_validate_step!(
+                buf.as_ptr(),
+                dst,
+                fn_idx => fn_idx,
+                deferred => deferred,
+                max_reg => bounds.max_reg,
+                max_cell => bounds.max_cell,
+                max_upval => bounds.max_upval,
+                max_str => bounds.max_str,
+                max_pc => bounds.max_pc,
+                max_const => bounds.max_const,
+                max_ic => bounds.max_ic,
+                max_proto => bounds.max_proto,
+                max_site => bounds.max_site,
+                check_wide => {},
+                on_invalid => |_op| return None,
+            )
+        } else {
+            decode_instr_step!(
+                buf.as_ptr(),
+                dst,
+                check_wide => {},
+                on_invalid => |_op| return None,
+            )
+        };
         Some(NonZeroUsize::new_unchecked(len))
     }
 }
 
 #[inline(never)]
-fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, DecodeErr> {
+fn decode_code_validated<const VALIDATE: bool>(
+    cur: &mut Reader<'_>,
+    code_len: usize,
+    fn_idx: u32,
+    deferred: &mut DeferredProtos,
+) -> Result<(Vec<Instr>, CodeBounds), DecodeErr> {
     if cur.rest.len() < code_len {
         return Err(DecodeErr::Eof);
     }
     if code_len == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), CodeBounds::new()));
     }
     const { assert!(!std::mem::needs_drop::<Instr>()) };
     let mut code = Vec::<Instr>::with_capacity(code_len);
@@ -3057,6 +4479,16 @@ fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, Deco
     // SAFETY: `code` has capacity >= `code_len`.
     let dst_end = unsafe { dst.add(code_len) };
 
+    let mut max_reg: i32 = -1;
+    let mut max_cell: i32 = -1;
+    let mut max_upval: i32 = -1;
+    let mut max_str: i64 = -1;
+    let mut max_pc: i64 = -1;
+    let mut max_const: i64 = -1;
+    let mut max_ic: i64 = -1;
+    let mut max_proto: i64 = -1;
+    let mut max_site: i64 = -1;
+
     if cur.rest.len() >= FAST_TAIL_MARGIN {
         // SAFETY: `cur.rest.len() >= FAST_TAIL_MARGIN`, so `end.sub(FAST_TAIL_MARGIN) >= start`.
         let fast_end = unsafe { end.sub(FAST_TAIL_MARGIN) };
@@ -3066,20 +4498,48 @@ fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, Deco
             // `(end as usize - p as usize) < MAX_INSTR_BYTES` before reading beyond 11 bytes,
             // and `dst < dst_end` points into `code`'s spare capacity.
             let len = unsafe {
-                decode_instr_step!(
-                    p,
-                    dst,
-                    check_wide => {
-                        if (end as usize - p as usize) < MAX_INSTR_BYTES {
+                if VALIDATE {
+                    decode_instr_validate_step!(
+                        p,
+                        dst,
+                        fn_idx => fn_idx,
+                        deferred => deferred,
+                        max_reg => max_reg,
+                        max_cell => max_cell,
+                        max_upval => max_upval,
+                        max_str => max_str,
+                        max_pc => max_pc,
+                        max_const => max_const,
+                        max_ic => max_ic,
+                        max_proto => max_proto,
+                        max_site => max_site,
+                        check_wide => {
+                            if (end as usize - p as usize) < MAX_INSTR_BYTES {
+                                cold_path();
+                                break;
+                            }
+                        },
+                        on_invalid => |op| {
                             cold_path();
-                            break;
-                        }
-                    },
-                    on_invalid => |op| {
-                        cold_path();
-                        return Err(DecodeErr::UnknownOpcode(op));
-                    },
-                )
+                            return Err(DecodeErr::UnknownOpcode(op));
+                        },
+                    )
+                } else {
+                    decode_instr_step!(
+                        p,
+                        dst,
+                        check_wide => {
+                            if (end as usize - p as usize) < MAX_INSTR_BYTES {
+                                cold_path();
+                                break;
+                            }
+                        },
+                        on_invalid => |op| {
+                            cold_path();
+                            return Err(DecodeErr::UnknownOpcode(op));
+                        },
+                    )
+                }
             };
             // SAFETY: `len <= FAST_TAIL_MARGIN` for normal shapes (`p <= end - FAST_TAIL_MARGIN`)
             // and `len <= MAX_INSTR_BYTES` for wide shapes (which checked
@@ -3090,6 +4550,18 @@ fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, Deco
         }
     }
 
+    let mut bounds = CodeBounds {
+        max_reg,
+        max_cell,
+        max_upval,
+        max_str,
+        max_pc,
+        max_const,
+        max_ic,
+        max_proto,
+        max_site,
+    };
+
     // SAFETY: `p` is within `start..=end`.
     let consumed = unsafe { p.offset_from(start) as usize };
     // SAFETY: `consumed <= cur.rest.len()`.
@@ -3099,14 +4571,27 @@ fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, Deco
         // SAFETY: `dst..dst_end` lies within `code`'s allocated spare capacity, and exiting the
         // fast loop guarantees `cur.rest.len() < MAX_INSTR_BYTES`.
         unsafe {
-            decode_instr_tail_loop(&mut cur.rest, dst, dst_end)?;
+            decode_instr_tail_loop::<VALIDATE>(
+                &mut cur.rest,
+                dst,
+                dst_end,
+                &mut bounds,
+                fn_idx,
+                deferred,
+            )?;
         }
     }
     // SAFETY: All `code_len` elements were initialized above and `Instr: Copy`.
     unsafe {
         code.set_len(code_len);
     }
-    Ok(code)
+    Ok((code, bounds))
+}
+
+#[cfg(test)]
+fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, DecodeErr> {
+    let mut deferred = DeferredProtos::new();
+    decode_code_validated::<false>(cur, code_len, 0, &mut deferred).map(|(code, _)| code)
 }
 
 /// Decodes the remaining tail instructions (`rest.len() < MAX_INSTR_BYTES`) into `dst..dst_end`.
@@ -3115,10 +4600,13 @@ fn decode_code(cur: &mut Reader<'_>, code_len: usize) -> Result<Vec<Instr>, Deco
 /// `dst..dst_end` must be valid for writes and `dst <= dst_end`.
 #[cold]
 #[inline(never)]
-unsafe fn decode_instr_tail_loop(
+unsafe fn decode_instr_tail_loop<const VALIDATE: bool>(
     rest: &mut &[u8],
     mut dst: *mut Instr,
     dst_end: *mut Instr,
+    bounds: &mut CodeBounds,
+    fn_idx: u32,
+    deferred: &mut DeferredProtos,
 ) -> Result<(), DecodeErr> {
     let rem = rest.len();
     if rem == 0 {
@@ -3163,7 +4651,9 @@ unsafe fn decode_instr_tail_loop(
         // SAFETY: `off < rem <= MAX_INSTR_BYTES - 1`, so `off + MAX_INSTR_BYTES <= TAIL_BUF_LEN`.
         let buf = unsafe { &*tmp.as_ptr().add(off).cast::<[u8; MAX_INSTR_BYTES]>() };
         // SAFETY: Caller guarantees `dst..dst_end` is valid for writes.
-        let Some(len) = (unsafe { decode_instr_into(buf, dst) }) else {
+        let Some(len) =
+            (unsafe { decode_instr_into::<VALIDATE>(buf, dst, bounds, fn_idx, deferred) })
+        else {
             return Err(DecodeErr::UnknownOpcode(buf[0]));
         };
         off += len.get();
@@ -3182,16 +4672,26 @@ unsafe fn decode_instr_tail_loop(
 fn decode_instr_tail(cur: &mut Reader<'_>) -> Result<Instr, DecodeErr> {
     let mut slot = MaybeUninit::<Instr>::uninit();
     let dst = slot.as_mut_ptr();
+    let mut bounds = CodeBounds::new();
+    let mut deferred = DeferredProtos::new();
     // SAFETY: `dst..dst.add(1)` points to `slot`.
     unsafe {
         if cur.rest.len() >= MAX_INSTR_BYTES {
             let buf = &*cur.rest.as_ptr().cast::<[u8; MAX_INSTR_BYTES]>();
-            let Some(len) = decode_instr_into(buf, dst) else {
+            let Some(len) = decode_instr_into::<false>(buf, dst, &mut bounds, 0, &mut deferred)
+            else {
                 return Err(DecodeErr::UnknownOpcode(buf[0]));
             };
             cur.rest = cur.rest.get_unchecked(len.get()..);
         } else {
-            decode_instr_tail_loop(&mut cur.rest, dst, dst.add(1))?;
+            decode_instr_tail_loop::<false>(
+                &mut cur.rest,
+                dst,
+                dst.add(1),
+                &mut bounds,
+                0,
+                &mut deferred,
+            )?;
         }
         Ok(slot.assume_init())
     }
@@ -3234,7 +4734,7 @@ impl<T> Drop for InitGuard<'_, T> {
 #[inline(always)]
 fn decode_table<const STRIDE: usize, T>(
     cur: &mut Reader<'_>,
-    decode: impl Fn(&[u8; STRIDE]) -> T,
+    decode: impl FnMut(&[u8; STRIDE]) -> T,
 ) -> Result<Vec<T>, DecodeErr> {
     let count = cur.read_u32()? as usize;
     if count == 0 {
@@ -3449,7 +4949,7 @@ mod tests {
     /// Structural decode without the cross-table validation of the public `decode_module`: the
     /// wire-format tests below build modules with arbitrary operands.
     fn decode_module(bytes: &[u8]) -> Result<CompiledModule, String> {
-        decode_module_inner(bytes).map_err(DecodeErr::into_string)
+        decode_module_inner::<false>(bytes).map_err(DecodeErr::into_string)
     }
 
     fn assert_module_roundtrip(module: &CompiledModule) {
@@ -4954,7 +6454,7 @@ mod tests {
 
     fn decode_rejection(bytes: &[u8]) -> (Result<(), DecodeErr>, bool) {
         (
-            decode_module_inner(bytes).map(|_| ()),
+            decode_module_inner::<false>(bytes).map(|_| ()),
             decode_module(bytes).is_err(),
         )
     }
@@ -6034,6 +7534,84 @@ mod tests {
             is_defer: false,
         });
         assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.strings.push(String::new());
+        module
+            .constants
+            .push(ConstValue::BigInt(module.strings.len() as u32 - 1));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.strings.push("abcd".to_owned());
+        module
+            .constants
+            .push(ConstValue::Utf16(module.strings.len() as u32 - 1));
+        assert!(super::decode_module(&encode_module(&module)).is_ok());
+
+        let mut module = compiled_script("1;");
+        module.strings.push("abc".to_owned());
+        module
+            .constants
+            .push(ConstValue::Utf16(module.strings.len() as u32 - 1));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.constants.push(ConstValue::Utf16(99));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compile_module_source("export const a = 1;", "t.mjs").unwrap();
+        module.module_record.imports.push(ModuleImportEntry {
+            request: 0,
+            import_name: MODULE_NAME_ALL,
+        });
+        module.module_record.imports.push(ModuleImportEntry {
+            request: 0,
+            import_name: MODULE_NAME_DEFERRED,
+        });
+        assert!(super::decode_module(&encode_module(&module)).is_ok());
+
+        module.module_record.imports.push(ModuleImportEntry {
+            request: 0,
+            import_name: 99,
+        });
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compile_module_source("export const a = 1;", "t.mjs").unwrap();
+        module
+            .module_record
+            .indirect_exports
+            .push(ModuleIndirectExport {
+                export_name: 0,
+                request: 0,
+                import_name: MODULE_NAME_DEFERRED,
+            });
+        assert!(super::decode_module(&encode_module(&module)).is_ok());
+
+        module
+            .module_record
+            .indirect_exports
+            .push(ModuleIndirectExport {
+                export_name: 0,
+                request: 99,
+                import_name: MODULE_NAME_ALL,
+            });
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compile_module_source("export const a = 1;", "t.mjs").unwrap();
+        module.module_record.star_exports.push(99);
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.source = "abc".to_owned();
+        module.functions[0].source = SourceRange { start: 0, end: 3 };
+        assert!(super::decode_module(&encode_module(&module)).is_ok());
+
+        module.functions[0].source = SourceRange { start: 5, end: 3 };
+        assert!(super::decode_module(&encode_module(&module)).is_ok());
+
+        module.functions[0].source = SourceRange { start: 0, end: 4 };
+        assert!(super::decode_module(&encode_module(&module)).is_err());
     }
 
     #[test]
@@ -6110,6 +7688,228 @@ mod tests {
             argc: 3,
         };
         assert!(rejects_instr(OPERAND_SOURCE, call));
+
+        let spread_call = Instr::Call {
+            dst: 0,
+            callee: 0,
+            args_start: 0,
+            argc: u16::MAX,
+        };
+        assert!(!rejects_instr(OPERAND_SOURCE, spread_call));
+
+        let bad_spread_call = Instr::Call {
+            dst: 0,
+            callee: 0,
+            args_start: u16::MAX,
+            argc: u16::MAX,
+        };
+        assert!(rejects_instr(OPERAND_SOURCE, bad_spread_call));
+
+        let num_regs = compiled_script(OPERAND_SOURCE).functions[0].num_regs;
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::SuperCallFrom {
+                dst: 0,
+                func: num_regs - 2,
+                args_start: 0,
+                argc: u16::MAX,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::SuperCallFrom {
+                dst: 0,
+                func: num_regs - 1,
+                args_start: 0,
+                argc: 0,
+            }
+        ));
+
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImport {
+                dst: 0,
+                spec: 0,
+                opts: u16::MAX,
+            }
+        ));
+
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImportSource {
+                dst: 0,
+                spec: 0,
+                opts: u16::MAX,
+            }
+        ));
+
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImportDefer {
+                dst: 0,
+                spec: 0,
+                opts: u16::MAX,
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImport {
+                dst: 0,
+                spec: 0,
+                opts: num_regs,
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImportSource {
+                dst: 0,
+                spec: 0,
+                opts: num_regs,
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DynamicImportDefer {
+                dst: 0,
+                spec: 0,
+                opts: num_regs,
+            }
+        ));
+
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::ReexportBinding {
+                name: 0,
+                ns: 0,
+                src_name: MODULE_NAME_ALL,
+            }
+        ));
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::ReexportBinding {
+                name: 0,
+                ns: 0,
+                src_name: MODULE_NAME_DEFERRED,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::ReexportBinding {
+                name: 0,
+                ns: 0,
+                src_name: 99,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::ReexportBinding {
+                name: 99,
+                ns: 0,
+                src_name: MODULE_NAME_ALL,
+            }
+        ));
+
+        assert!(!rejects_instr(
+            OPERAND_SOURCE,
+            Instr::NewRegExpUtf16 {
+                dst: 0,
+                pattern: 0,
+                flags: 0,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::NewRegExpUtf16 {
+                dst: 0,
+                pattern: 99,
+                flags: 0,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::NewRegExpUtf16 {
+                dst: 0,
+                pattern: 0,
+                flags: 99,
+            }
+        ));
+
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::DirectEval {
+                dst: 0,
+                callee: 0,
+                args_start: 0,
+                argc: 0,
+                ctx: 99,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::CallWithThis {
+                dst: 0,
+                callee: 0,
+                this_reg: num_regs,
+                args_start: 0,
+                argc: 0,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::ResolveWith {
+                dst: 0,
+                name: 0,
+                objs: num_regs,
+                count: 1,
+            }
+        ));
+        assert!(rejects_instr(
+            OPERAND_SOURCE,
+            Instr::GetTemplateObject {
+                dst: 0,
+                site_id: u32::MAX,
+            }
+        ));
+
+        // Zero-register function with a valid Jump terminator vs invalid Return operand.
+        let mut zero_reg = compiled_script("1;");
+        zero_reg.functions[0].num_regs = 0;
+        zero_reg.functions[0].code = vec![Instr::Jump { target: 0 }];
+        assert!(super::decode_module(&encode_module(&zero_reg)).is_ok());
+
+        zero_reg.functions[0].code = vec![Instr::Return { val: 0 }];
+        assert!(super::decode_module(&encode_module(&zero_reg)).is_err());
+
+        // Cross-function upvalue validation (including spilling past the inline deferred cap).
+        let mut closure_mod =
+            compiled_script("function f() { let x = 1; return () => x; }\nf()();");
+        assert!(super::decode_module(&encode_module(&closure_mod)).is_ok());
+
+        for _ in 0..40 {
+            closure_mod.functions[1].code.insert(
+                0,
+                Instr::MakeClosure {
+                    dst: 0,
+                    proto_id: 2,
+                },
+            );
+        }
+        assert!(super::decode_module(&encode_module(&closure_mod)).is_ok());
+
+        closure_mod.functions[2].upvalues[0] = UpvalueDesc {
+            is_local: true,
+            index: 99,
+        };
+        assert!(super::decode_module(&encode_module(&closure_mod)).is_err());
+
+        closure_mod.functions[2].upvalues[0] = UpvalueDesc {
+            is_local: false,
+            index: 0,
+        };
+        assert!(super::decode_module(&encode_module(&closure_mod)).is_err());
     }
 
     #[test]
@@ -6156,6 +7956,33 @@ mod tests {
             catch_pc: 99,
             catch_reg: 0,
         });
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions[0].handlers.push(ExceptionHandler {
+            try_start: 1,
+            try_end: 0,
+            catch_pc: 0,
+            catch_reg: 0,
+        });
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions[0].return_handlers.push(ReturnHandler {
+            try_start: 0,
+            try_end: 99,
+            handler_pc: 0,
+            ret_reg: 0,
+        });
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions[0].captured_params.push((0, 0));
+        assert!(super::decode_module(&encode_module(&module)).is_err());
+
+        let mut module = compiled_script("1;");
+        module.functions[0].num_local_cells = 1;
+        module.functions[0].captured_params.push((99, 0));
         assert!(super::decode_module(&encode_module(&module)).is_err());
 
         let mut module = compiled_script("1;");
