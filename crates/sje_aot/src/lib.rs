@@ -4506,19 +4506,45 @@ mod tests {
             engine.native_fns[idx]
         };
 
-        let classify_src = "function helper() { return 1; }\nfunction leafNoUpval() { return 7; }\nfunction callsKnown() { return helper(); }\nfunction callsDynamic(f) { return f(); }\nfunction callsMethod(o) { return o.m(); }\nfunction callsNew(C) { return new C(); }\nfunction makeLeaf() { let c = 0; return function leafWithUpval() { c += 1; return c; }; }\nmakeLeaf()() + leafNoUpval() + callsKnown() + callsDynamic(helper) + callsMethod({ m: helper }) + (callsNew(function C() { this.x = 1; }).x);";
-        let leaf_no_upval = fn_entry(classify_src, "leafNoUpval");
+        let leaf_no_upval = fn_entry(
+            "function leafNoUpval() { return 7; }\nleafNoUpval();",
+            "leafNoUpval",
+        );
         assert!(!leaf_no_upval.ptr.is_null());
         assert!(!leaf_no_upval.has_upvalues());
         assert!(leaf_no_upval.is_native_leaf());
-        let leaf_with_upval = fn_entry(classify_src, "leafWithUpval");
+
+        let leaf_with_upval = fn_entry(
+            "function makeLeaf() { let c = 0; return function leafWithUpval() { c += 1; return c; }; }\nmakeLeaf()();",
+            "leafWithUpval",
+        );
         assert!(!leaf_with_upval.ptr.is_null());
         assert!(leaf_with_upval.has_upvalues());
         assert!(leaf_with_upval.is_native_leaf());
-        assert!(!fn_entry(classify_src, "callsKnown").is_native_leaf());
-        assert!(!fn_entry(classify_src, "callsDynamic").is_native_leaf());
-        assert!(!fn_entry(classify_src, "callsMethod").is_native_leaf());
-        assert!(!fn_entry(classify_src, "callsNew").is_native_leaf());
+
+        let calls_known = fn_entry(
+            "function helper() { return 1; }\nfunction callsKnown() { return helper(); }\ncallsKnown();",
+            "callsKnown",
+        );
+        assert!(!calls_known.is_native_leaf());
+
+        let calls_dynamic = fn_entry(
+            "function callsDynamic(f) { return f(); }\ncallsDynamic(function () { return 1; });",
+            "callsDynamic",
+        );
+        assert!(!calls_dynamic.is_native_leaf());
+
+        let calls_method = fn_entry(
+            "function callsMethod(o) { return o.m(); }\ncallsMethod({ m() { return 1; } });",
+            "callsMethod",
+        );
+        assert!(!calls_method.is_native_leaf());
+
+        let calls_new = fn_entry(
+            "function callsNew(C) { return new C(); }\ncallsNew(function C() { this.x = 1; });",
+            "callsNew",
+        );
+        assert!(!calls_new.is_native_leaf());
 
         let (vm, aot) = run_both(
             "function leafPlain() { return 41; }\nfunction run(n) { const f = leafPlain; let s = 0; for (let i = 0; i < n; i++) s += f(); return s; }\nrun(200);",
@@ -4533,24 +4559,63 @@ mod tests {
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
-            "function makeOverflow() { let a = 2147483646; let b = -2147483647; return [function incAdd() { a += 1; return a; }, function decSub() { b -= 1; return b; }, function postInc() { return a++; }, function preDec() { return --b; }]; }\nconst fs = makeOverflow(); [fs[0](), fs[0](), fs[0](), fs[1](), fs[1](), fs[1](), fs[2](), fs[2](), fs[3](), fs[3]()].join(',');",
+            "function make() { let a = 2147483646; return function () { a += 1; return a; }; }\nconst f = make(); [f(), f(), f()].join(',');",
         );
-        assert_eq!(
-            vm,
-            "2147483647,2147483648,2147483649,-2147483648,-2147483649,-2147483650,2147483649,2147483650,-2147483651,-2147483652"
-        );
+        assert_eq!(vm, "2147483647,2147483648,2147483649");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
-            "function makeFallback() { let s = 'a'; let n = 1.5; let old = 10; return [function addStr() { s += 1; return s; }, function addFloat() { n += 2; return n; }, function subFloat() { n -= 1; return n; }, function keepOld() { const prev = old; old = prev + 3; return prev + ':' + old; }]; }\nconst fs = makeFallback(); [fs[0](), fs[0](), fs[1](), fs[2](), fs[3](), fs[3]()].join(',');",
+            "function make() { let b = -2147483647; return function () { b -= 1; return b; }; }\nconst f = make(); [f(), f(), f()].join(',');",
         );
-        assert_eq!(vm, "a1,a11,3.5,2.5,10:13,13:16");
+        assert_eq!(vm, "-2147483648,-2147483649,-2147483650");
         assert_eq!(vm, aot);
 
         let (vm, aot) = run_both(
-            "function makeThrow() { let x = { valueOf() { throw new Error('boom'); } }; let y = 10n; return [function badObj() { x += 1; return x; }, function badBig() { y += 1; return y; }, function getX() { return typeof x; }, function getY() { return y.toString(); }]; }\nconst fs = makeThrow(); let e1 = ''; let e2 = ''; try { fs[0](); } catch (e) { e1 = e.message; } try { fs[1](); } catch (e) { e2 = e.name; } [e1, e2, fs[2](), fs[3]()].join(',');",
+            "function make() { let a = 2147483646; return function () { return a++; }; }\nconst f = make(); [f(), f(), f()].join(',');",
         );
-        assert_eq!(vm, "boom,TypeError,object,10");
+        assert_eq!(vm, "2147483646,2147483647,2147483648");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let b = -2147483647; return function () { return --b; }; }\nconst f = make(); [f(), f(), f()].join(',');",
+        );
+        assert_eq!(vm, "-2147483648,-2147483649,-2147483650");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let s = 'a'; return function () { s += 1; return s; }; }\nconst f = make(); [f(), f()].join(',');",
+        );
+        assert_eq!(vm, "a1,a11");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let n = 1.5; return function () { n += 2; return n; }; }\nconst f = make(); [f(), f()].join(',');",
+        );
+        assert_eq!(vm, "3.5,5.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let n = 1.5; return function () { n -= 1; return n; }; }\nconst f = make(); [f(), f()].join(',');",
+        );
+        assert_eq!(vm, "0.5,-0.5");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let old = 10; return function () { const prev = old; old = prev + 3; return prev + ':' + old; }; }\nconst f = make(); [f(), f()].join(',');",
+        );
+        assert_eq!(vm, "10:13,13:16");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let x = { valueOf() { throw new Error('boom'); } }; return [function () { x += 1; return x; }, function () { return typeof x; }]; }\nconst fs = make(); let msg = ''; try { fs[0](); } catch (e) { msg = e.message; } msg + ':' + fs[1]();",
+        );
+        assert_eq!(vm, "boom:object");
+        assert_eq!(vm, aot);
+
+        let (vm, aot) = run_both(
+            "function make() { let y = 10n; return [function () { y += 1; return y; }, function () { return y.toString(); }]; }\nconst fs = make(); let name = ''; try { fs[0](); } catch (e) { name = e.name; } name + ':' + fs[1]();",
+        );
+        assert_eq!(vm, "TypeError:10");
         assert_eq!(vm, aot);
 
         let (out, mut heap) = run_aot_with_eager_gc(
