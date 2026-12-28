@@ -14,6 +14,10 @@ pub struct DeadRegQuery {
 }
 
 const MAX_DEAD_REG_STEPS: usize = 512;
+/// Number of 64-bit words in the stack-allocated visited bitset.
+/// Covers functions up to 320 instructions without heap allocation.
+const STACK_VISITED_WORDS: usize = 5;
+const STACK_VISITED_LEN: usize = STACK_VISITED_WORDS * 64;
 
 impl DeadRegQuery {
     #[inline]
@@ -31,43 +35,74 @@ impl DeadRegQuery {
         start1: usize,
         start2: usize,
     ) -> bool {
+        let len = func.code.len();
+        if len <= STACK_VISITED_LEN {
+            let mut visited = [0u64; STACK_VISITED_WORDS];
+            Self::dfs_dead_from(&mut self.stack, func, reg, start1, start2, |p| {
+                let word = &mut visited[p >> 6];
+                let mask = 1u64 << (p & 63);
+                if (*word & mask) != 0 {
+                    return false;
+                }
+                *word |= mask;
+                true
+            })
+        } else {
+            if self.visited_gen.len() < len {
+                self.visited_gen.resize(len, 0);
+            }
+            if self.gen_id == u32::MAX {
+                self.visited_gen.fill(0);
+                self.gen_id = 1;
+            } else {
+                self.gen_id += 1;
+            }
+            let gen_id = self.gen_id;
+            let visited_gen = &mut self.visited_gen;
+            Self::dfs_dead_from(&mut self.stack, func, reg, start1, start2, |p| {
+                if visited_gen[p] == gen_id {
+                    return false;
+                }
+                visited_gen[p] = gen_id;
+                true
+            })
+        }
+    }
+
+    #[inline(always)]
+    fn dfs_dead_from(
+        stack: &mut SmallVec<[usize; 32]>,
+        func: &FunctionProto,
+        reg: u16,
+        start1: usize,
+        start2: usize,
+        mut mark_visited: impl FnMut(usize) -> bool,
+    ) -> bool {
         let code = &func.code;
         let len = code.len();
-        if self.visited_gen.len() < len {
-            self.visited_gen.resize(len, 0);
-        }
-        if self.gen_id == u32::MAX {
-            self.visited_gen.fill(0);
-            self.gen_id = 1;
-        } else {
-            self.gen_id += 1;
-        }
-        let gen_id = self.gen_id;
-
-        self.stack.clear();
-        self.stack.push(start1);
-        self.stack.push(start2);
+        stack.clear();
+        stack.push(start1);
+        stack.push(start2);
 
         let mut steps = 0usize;
-        while let Some(p) = self.stack.pop() {
-            if p >= len || self.visited_gen[p] == gen_id {
+        while let Some(p) = stack.pop() {
+            if p >= len || !mark_visited(p) {
                 continue;
             }
             steps += 1;
             if steps > MAX_DEAD_REG_STEPS {
                 return false;
             }
-            self.visited_gen[p] = gen_id;
 
             let p_u32 = p as u32;
             for h in &func.handlers {
                 if p_u32 >= h.try_start && p_u32 < h.try_end && h.catch_reg != reg {
-                    self.stack.push(h.catch_pc as usize);
+                    stack.push(h.catch_pc as usize);
                 }
             }
             for rh in &func.return_handlers {
                 if p_u32 >= rh.try_start && p_u32 < rh.try_end && rh.ret_reg != reg {
-                    self.stack.push(rh.handler_pc as usize);
+                    stack.push(rh.handler_pc as usize);
                 }
             }
 
@@ -82,7 +117,7 @@ impl DeadRegQuery {
             match instr {
                 Instr::Return { .. } | Instr::Throw { .. } => {}
                 Instr::Jump { target } => {
-                    self.stack.push(target as usize);
+                    stack.push(target as usize);
                 }
                 Instr::JumpIfFalse { target, .. }
                 | Instr::JumpIfTrue { target, .. }
@@ -91,11 +126,11 @@ impl DeadRegQuery {
                 | Instr::LtJumpFalse { target, .. }
                 | Instr::LeJumpFalse { target, .. }
                 | Instr::LtIntImmJumpFalse { target, .. } => {
-                    self.stack.push(p + 1);
-                    self.stack.push(target as usize);
+                    stack.push(p + 1);
+                    stack.push(target as usize);
                 }
                 _ => {
-                    self.stack.push(p + 1);
+                    stack.push(p + 1);
                 }
             }
         }
@@ -498,5 +533,62 @@ fn instr_kills_reg(instr: Instr, reg: u16) -> bool {
             dst_val, dst_done, ..
         } => reg == dst_val || reg == dst_done,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_proto(code: Vec<Instr>) -> FunctionProto {
+        FunctionProto {
+            name_str: 0,
+            arity: 0,
+            length: 0,
+            has_rest: false,
+            is_arrow: false,
+            is_generator: false,
+            is_async: false,
+            is_method: false,
+            is_class_constructor: false,
+            uses_arguments: false,
+            mapped_arguments: false,
+            strict: false,
+            num_regs: 8,
+            num_local_cells: 0,
+            captured_params: Vec::new(),
+            upvalues: Vec::new(),
+            ic_count: 0,
+            handlers: Vec::new(),
+            return_handlers: Vec::new(),
+            source: Default::default(),
+            code,
+        }
+    }
+
+    fn loop_proto(len: usize, reads_reg: bool) -> FunctionProto {
+        let mut code = vec![Instr::Nop; len];
+        code[len - 2] = Instr::JumpIfTrue { cond: 0, target: 0 };
+        code[len - 1] = Instr::Return {
+            val: if reads_reg { 1 } else { 0 },
+        };
+        make_proto(code)
+    }
+
+    #[test]
+    fn dead_reg_query_stack_and_heap_boundaries() {
+        let mut query = DeadRegQuery::default();
+
+        let exact_dead = loop_proto(STACK_VISITED_LEN, false);
+        assert!(query.is_reg_dead_at(&exact_dead, 1, 0));
+
+        let exact_live = loop_proto(STACK_VISITED_LEN, true);
+        assert!(!query.is_reg_dead_at(&exact_live, 1, 0));
+
+        let heap_dead = loop_proto(STACK_VISITED_LEN + 1, false);
+        assert!(query.is_reg_dead_at(&heap_dead, 1, 0));
+
+        let heap_live = loop_proto(STACK_VISITED_LEN + 1, true);
+        assert!(!query.is_reg_dead_at(&heap_live, 1, 0));
     }
 }

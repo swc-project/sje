@@ -17262,4 +17262,60 @@ const it = g(); it.next(); try { it.return(1); } catch (e) { [e.name, e.error, e
         let out = run_err("u.until('2020-01-02T00:00[+01:00]', { largestUnit: 'day' })");
         assert_eq!(out, "RangeError");
     }
+
+    #[test]
+    fn direct_fused_emission_and_coerce_this_semantics() {
+        let out = run_js("function f(a) { if (a < (a = 2)) return a; return -1; } f(1);");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(a) { if (a < (a = 1)) return a; return -1; } f(2);");
+        assert_eq!(out, "-1");
+
+        let out = run_js("function f(a) { if (a <= (a = 0)) return a; return -1; } f(0);");
+        assert_eq!(out, "0");
+
+        let out =
+            run_js("function f(a) { let n = 0; while (a < (a = 2)) { n++; } return n; } f(1);");
+        assert_eq!(out, "1");
+
+        let out =
+            run_js("function f(a) { let n = 0; for (; a < (a = 2); ) { n++; } return n; } f(1);");
+        assert_eq!(out, "1");
+
+        let out = run_js("function f(a) { return a < (a = 2) ? a : -1; } f(1);");
+        assert_eq!(out, "2");
+
+        let out = run_js("function f(x) { return Object.is(x + -0.0, -0.0); } f(-0.0);");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f(x) { x += -0.0; return Object.is(x, -0.0); } f(-0.0);");
+        assert_eq!(out, "true");
+
+        let out = run_js("function f(x) { return Object.is(x - 0, -0.0); } f(-0.0);");
+        assert_eq!(out, "true");
+
+        let out =
+            run_js("function f(x) { return (x + 32767) + (x + 32768) + (x - -32768); } f(1);");
+        assert_eq!(out, "98306");
+
+        let out = run_js(
+            "let log = ''; function f() { using r = { [Symbol.dispose]() { log += 'd'; } }; return 7; } f() + ':' + log;",
+        );
+        assert_eq!(out, "7:d");
+
+        let out = run_js(
+            "let log = ''; function f() { using r = { [Symbol.dispose]() { log += 'd'; } }; throw 9; } try { f(); } catch (e) { log += e; } log;",
+        );
+        assert_eq!(out, "d9");
+
+        let out = run_js(
+            "function f() { try { return typeof this; } catch (e) { return 'err'; } } f.call(42);",
+        );
+        assert_eq!(out, "object");
+
+        let out = run_js(
+            "let log = ''; function* g() { try { yield typeof this; } finally { log = typeof this; } } const it = g.call(1); const a = it.next().value; it.return(); a + ':' + log;",
+        );
+        assert_eq!(out, "object:object");
+    }
 }
